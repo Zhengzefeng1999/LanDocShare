@@ -1,0 +1,80 @@
+using LanDocShare.Core.Models;
+using LanDocShare.Core.Security;
+using LanDocShare.Server;
+
+namespace LanDocShare.Desktop;
+
+internal static class Program
+{
+    private const string MutexName = @"Local\LanDocShare-Rebuild-SingleInstance";
+    private const string ActivateEventName = @"Local\LanDocShare-Rebuild-Activate";
+
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        // 1) 独立登记中心（Hub）命令行模式：LanDocShare.exe --registry [--port 8767]
+        if (args.Contains("--registry", StringComparer.OrdinalIgnoreCase) ||
+            (args.Length > 0 && args[0].Equals("registry", StringComparison.OrdinalIgnoreCase)))
+        {
+            RunStandaloneRegistryAsync(args).GetAwaiter().GetResult();
+            return 0;
+        }
+
+        // 2) 无界面后台服务模式：LanDocShare.exe --headless
+        if (args.Contains("--headless", StringComparer.OrdinalIgnoreCase))
+        {
+            RunHeadlessAsync().GetAwaiter().GetResult();
+            return 0;
+        }
+
+        // 3) 桌面单实例互斥 + 重复双击唤醒已运行主窗口
+        using var mutex = new Mutex(initiallyOwned: true, MutexName, out bool createdNew);
+        using var activateSignal = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateEventName);
+        if (!createdNew)
+        {
+            activateSignal.Set();
+            return 0;
+        }
+
+        ApplicationConfiguration.Initialize();
+        bool isAutostart = args.Contains("--autostart", StringComparer.OrdinalIgnoreCase);
+
+        var runtime = new LanDocRuntimeHost();
+        try
+        {
+            runtime.StartAsync().GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            runtime.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            MessageBox.Show($"LanDocShare 服务启动失败。\n\n{ex.Message}", "LanDocShare",
+                MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return 1;
+        }
+
+        using var form = new WorkbenchForm(runtime, activateSignal, startHiddenInTray: isAutostart);
+        Application.Run(form);
+        return 0;
+    }
+
+    private static async Task RunStandaloneRegistryAsync(string[] args)
+    {
+        int port = AppConstants.DefaultRegistryPort;
+        int idx = Array.FindIndex(args, a => a.Equals("--port", StringComparison.OrdinalIgnoreCase));
+        if (idx >= 0 && idx + 1 < args.Length && int.TryParse(args[idx + 1], out var p))
+            port = p;
+
+        var cfg = WorkspaceConfig.LoadOrCreate();
+        var identity = NodeIdentityStore.LoadOrCreate();
+        var store = new RegistryHubStore(Path.Combine(WorkspaceConfig.DefaultAppDataDir(), "hub"), identity);
+        await using var hubApp = RegistryHubServerHost.BuildHubApp(store, () => cfg, port);
+        await hubApp.RunAsync();
+    }
+
+    private static async Task RunHeadlessAsync()
+    {
+        await using var runtime = new LanDocRuntimeHost();
+        await runtime.StartAsync();
+        await Task.Delay(Timeout.Infinite);
+    }
+}

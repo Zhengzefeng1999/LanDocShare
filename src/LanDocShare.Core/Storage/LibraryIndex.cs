@@ -1,0 +1,2292 @@
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using LanDocShare.Core.Models;
+using Microsoft.Data.Sqlite;
+
+namespace LanDocShare.Core.Storage;
+
+public sealed record SearchHitDto(
+    string Path,
+    string Title,
+    string Ext,
+    double Score,
+    string Snippet,
+    IReadOnlyList<string> Snippets,
+    int TableCount,
+    bool Withdrawn);
+
+public sealed record TreeNodeDto(string Name, int Count, string Path);
+public sealed record FileRowDto(string Path, string Title, string Ext, long Size, int TableCount, bool Withdrawn);
+public sealed record TableBlockDto(int Index, string Kind, string Context, string Markdown, bool Truncated);
+public sealed record FailureRowDto(string RelPath, string SourcePath, string Reason, int Attempts, string LastTry, bool SourceMissing);
+public sealed record AuditEventDto(long Id, string Ts, string Ip, string Name, string Api, int Status, string Query, string Dir, int Count, bool Fallback);
+public sealed record ZeroHitTermDto(string Query, int MissCount, string LastAskedAt);
+public sealed record AuditQueryFilter(
+    string Range = "7d",
+    string FromDate = "",
+    string ToDate = "",
+    string Visitor = "",
+    string Ip = "",
+    string QueryText = "",
+    string HitFilter = "all",
+    string StatusFilter = "all",
+    int Page = 1,
+    int PageSize = 50,
+    bool IncludeDenied = true);
+public sealed record AuditQueryResult(
+    List<AuditEventDto> Events,
+    int TotalCount,
+    List<string> DistinctVisitors,
+    List<AuditEventDto> DeniedEvents,
+    List<ZeroHitTermDto> ZeroHitTerms);
+
+/// <summary>
+/// 统一 SQLite FTS5 检索引擎：
+/// 1) 支持自建库（SourceFolders 模式，单库统一收口 documents + FTS5 trigram + failures + audit）
+/// 2) 支持非侵入式直接挂载已有知识库（MountedIndex 模式：index.db + markdown 文件夹，绝不改动原 index.db！）
+/// </summary>
+public sealed class LibraryIndex : IDisposable
+{
+    private static readonly Regex SepLineRegex = new(@"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$", RegexOptions.Compiled);
+    private static readonly Regex HtmlTableRegex = new(@"<table[\s\S]*?</table>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex QuotedTermRegex = new(@"""([^""]+)""", RegexOptions.Compiled);
+    private static readonly Regex WhitespaceRegex = new(@"\s+", RegexOptions.Compiled);
+    private static readonly Regex CjkSpaceRegex = new(@"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", RegexOptions.Compiled);
+    private const int MaxIndexedContentChars = 250_000;
+
+    public LibraryProfile Profile { get; private set; }
+    public string PrimaryDbPath { get; private set; } = "";
+    public string MarkdownRootDir { get; private set; } = "";
+    public bool IsReadOnlyDirectTrigramMount { get; private set; }
+    public bool NeedsInitialMountSync { get; private set; }
+    public string MountStatusNote { get; private set; } = "";
+
+    private readonly string _adminDbPath;
+    private readonly object _writeLock = new();
+    private readonly ConcurrentDictionary<(string Query, string Dir, int Limit, bool Withdrawn, string Ext, bool StrictAnd, long Version),
+        (List<SearchHitDto> Rows, bool Fallback, long Tick)> _shortCache = new();
+    private long _searchVersion;
+    private long _mountedSourceVersion;
+    private long _validatedMountVersion;
+    private long _lastMountedSyncTick;
+    private volatile bool _mountedSnapshotReady;
+    private volatile bool _disposed;
+    private bool CanReadDocuments => !_disposed &&
+        (Profile.Mode != LibraryMode.MountedIndex || (_mountedSnapshotReady &&
+            (IsReadOnlyDirectTrigramMount || Interlocked.Read(ref _mountedSourceVersion) == Interlocked.Read(ref _validatedMountVersion)) &&
+            (string.IsNullOrWhiteSpace(Profile.MountedIndexDbPath) || File.Exists(Profile.MountedIndexDbPath.Trim()))));
+    private readonly string _accessLogPath;
+    private readonly object _jsonlLock = new();
+    private long _lastAuditPruneTicks;
+
+    public LibraryIndex(LibraryProfile profile, bool deferInitialMountSync = false)
+    {
+        Profile = profile;
+        var baseDataDir = string.IsNullOrWhiteSpace(profile.DataDir)
+            ? WorkspaceConfig.DefaultLibraryDir(profile.Name)
+            : profile.DataDir;
+        // 保护原知识库目录：若挂载模式下 DataDir 误与原 index.db 所在目录相同，自动迁到独立应用数据目录，保证原知识库目录 0 写入
+        if (profile.Mode == LibraryMode.MountedIndex && !string.IsNullOrWhiteSpace(profile.MountedIndexDbPath))
+        {
+            var srcParent = Path.GetDirectoryName(Path.GetFullPath(profile.MountedIndexDbPath))?.TrimEnd('\\', '/') ?? "";
+            var curFull = Path.GetFullPath(baseDataDir).TrimEnd('\\', '/');
+            if (srcParent.Equals(curFull, StringComparison.OrdinalIgnoreCase))
+                baseDataDir = WorkspaceConfig.DefaultLibraryDir(profile.Name);
+        }
+        Directory.CreateDirectory(baseDataDir);
+        Profile.DataDir = baseDataDir;
+
+        _accessLogPath = Path.Combine(baseDataDir, "logs", "access_log.jsonl");
+        _adminDbPath = Path.Combine(baseDataDir, "landoc_meta.db");
+        EnsureAdminSchema();
+
+        if (profile.Mode == LibraryMode.MountedIndex)
+        {
+            InitializeMountedLibrary(baseDataDir, deferInitialMountSync);
+        }
+        else
+        {
+            PrimaryDbPath = Path.Combine(baseDataDir, "library.db");
+            MarkdownRootDir = Path.Combine(baseDataDir, "md");
+            Directory.CreateDirectory(MarkdownRootDir);
+            EnsureManagedLibrarySchema(PrimaryDbPath);
+            MountStatusNote = "自建知识库（实时监听 + 智能转换）";
+            if (Profile.SourceFolders.Count > 0)
+                WithdrawUnconfiguredSources(Profile.SourceFolders);
+        }
+    }
+
+    public static (string? DetectedMarkdownDir, int DocCount, string ModeHint, string? Error) InspectExistingIndexDb(string dbFilePath)
+    {
+        if (string.IsNullOrWhiteSpace(dbFilePath) || !File.Exists(dbFilePath))
+            return (null, 0, "", "指定的索引数据库文件不存在");
+
+        try
+        {
+            var fullDb = Path.GetFullPath(dbFilePath);
+            var cs = new SqliteConnectionStringBuilder
+            {
+                DataSource = fullDb,
+                Mode = SqliteOpenMode.ReadOnly
+            }.ToString();
+            using var conn = new SqliteConnection(cs);
+            conn.Open();
+
+            bool hasDocs = HasTable(conn, "documents");
+            if (!hasDocs)
+                return (null, 0, "", "该 SQLite 文件中不包含 documents 表，不是有效的个人知识库索引");
+
+            var detectedMd = DetectMarkdownRootForIndexDb(conn, fullDb);
+            int count = Convert.ToInt32(ExecuteScalar(conn, "SELECT COUNT(*) FROM documents") ?? 0);
+            string ftsSql = Convert.ToString(ExecuteScalar(conn, "SELECT sql FROM sqlite_master WHERE type='table' AND name='documents_fts'")) ?? "";
+            bool hasTrigram = ftsSql.Contains("trigram", StringComparison.OrdinalIgnoreCase);
+
+            var hint = hasTrigram
+                ? $"检测到原生 trigram 索引（共 {count} 篇），可直接零拷贝原位只读挂载"
+                : $"检测到已有分词知识库索引（共 {count} 篇），将自动读取原始 Markdown 建立非侵入式旁路 trigram 索引（原 index.db 保持 0 字节改动）";
+
+            return (detectedMd, count, hint, null);
+        }
+        catch (Exception ex)
+        {
+            return (null, 0, "", $"无法读取该数据库文件：{ex.Message}");
+        }
+    }
+
+    private static string? DetectMarkdownRootForIndexDb(SqliteConnection roConn, string fullDbPath)
+    {
+        var parent = Path.GetDirectoryName(fullDbPath) ?? "";
+        var candidates = new List<string>();
+        if (!string.IsNullOrWhiteSpace(parent))
+        {
+            candidates.Add(parent);
+            foreach (var sub in new[] { "markdown", "md", "docs", "articles" })
+                candidates.Add(Path.Combine(parent, sub));
+            var grand = Directory.GetParent(parent)?.FullName;
+            if (!string.IsNullOrWhiteSpace(grand)) candidates.Add(grand);
+        }
+
+        // 用 documents 表里的真实样本相对路径探测哪个目录真正对得上磁盘上的 .md 文件
+        var cols = GetColumns(roConn, "documents");
+        string relCol = cols.Contains("rel_path") ? "rel_path" : (cols.Contains("path") ? "path" : "");
+        if (!string.IsNullOrEmpty(relCol))
+        {
+            var samples = new List<string>();
+            using (var cmd = roConn.CreateCommand())
+            {
+                cmd.CommandText = $"SELECT {relCol} FROM documents WHERE {relCol} IS NOT NULL AND {relCol} <> '' LIMIT 8";
+                using var r = cmd.ExecuteReader();
+                while (r.Read()) samples.Add(NormalizeRelPath(r.GetString(0)));
+            }
+            foreach (var cand in candidates.Where(Directory.Exists))
+            {
+                if (samples.Any(s => File.Exists(Path.Combine(cand, s.Replace('/', Path.DirectorySeparatorChar)))))
+                    return cand;
+            }
+        }
+
+        foreach (var sub in new[] { "markdown", "md", "docs", "articles" })
+        {
+            var cand = Path.Combine(parent, sub);
+            if (Directory.Exists(cand)) return cand;
+        }
+        return Directory.Exists(parent) ? parent : null;
+    }
+
+    private void InitializeMountedLibrary(string overlayDir, bool deferInitialMountSync)
+    {
+        var extDb = (Profile.MountedIndexDbPath ?? "").Trim();
+        var extMd = (Profile.MountedMarkdownDir ?? "").Trim();
+
+        if (!string.IsNullOrWhiteSpace(extDb) && File.Exists(extDb))
+        {
+            var roCs = new SqliteConnectionStringBuilder { DataSource = extDb, Mode = SqliteOpenMode.ReadOnly }.ToString();
+            using var roConn = new SqliteConnection(roCs);
+            roConn.Open();
+            if (string.IsNullOrWhiteSpace(extMd))
+                extMd = DetectMarkdownRootForIndexDb(roConn, Path.GetFullPath(extDb)) ?? "";
+            MarkdownRootDir = extMd;
+
+            var ftsSql = Convert.ToString(ExecuteScalar(roConn, "SELECT sql FROM sqlite_master WHERE type='table' AND name='documents_fts'")) ?? "";
+            var cols = GetColumns(roConn, "documents");
+
+            if (ftsSql.Contains("trigram", StringComparison.OrdinalIgnoreCase) &&
+                cols.Contains("rel_path") && cols.Contains("title") && cols.Contains("ext") && cols.Contains("content"))
+            {
+                PrimaryDbPath = extDb;
+                IsReadOnlyDirectTrigramMount = true;
+                _mountedSnapshotReady = true;
+                MountStatusNote = "原位只读挂载（原生 trigram 索引，0 改动原库）";
+                return;
+            }
+
+            // 非侵入式旁路衍生库：不修改职工原有 index.db，自动同步到独立目录的旁路 trigram 库
+            PrimaryDbPath = Path.Combine(overlayDir, "mounted_overlay.db");
+            IsReadOnlyDirectTrigramMount = false;
+            EnsureManagedLibrarySchema(PrimaryDbPath);
+            NeedsInitialMountSync = true;
+            MountStatusNote = "无损旁路挂载（正在校验源索引）";
+            if (!deferInitialMountSync) RefreshMountedLibrary();
+            return;
+        }
+
+        MarkdownRootDir = extMd;
+        PrimaryDbPath = Path.Combine(overlayDir, "mounted_overlay.db");
+        IsReadOnlyDirectTrigramMount = false;
+        EnsureManagedLibrarySchema(PrimaryDbPath);
+        NeedsInitialMountSync = true;
+        MountStatusNote = "挂载索引（等待校验来源）";
+        if (!deferInitialMountSync) RefreshMountedLibrary();
+    }
+
+    public void InvalidateMountedSnapshot()
+    {
+        if (Profile.Mode == LibraryMode.MountedIndex && !IsReadOnlyDirectTrigramMount)
+            Interlocked.Increment(ref _mountedSourceVersion);
+    }
+
+    public int RefreshMountedLibrary(Action<int, int, string>? onProgress = null, bool force = true)
+    {
+        if (Profile.Mode != LibraryMode.MountedIndex || _disposed) return 0;
+        if (IsReadOnlyDirectTrigramMount) return Stats(includeWithdrawn: true);
+        lock (_writeLock)
+        {
+            if (_disposed) return 0;
+            if (!force && CanReadDocuments && Environment.TickCount64 - _lastMountedSyncTick < 120_000)
+                return Stats(includeWithdrawn: true);
+            var extDb = (Profile.MountedIndexDbPath ?? "").Trim();
+            var sourceVersion = Interlocked.Read(ref _mountedSourceVersion);
+            try
+            {
+                var count = string.IsNullOrEmpty(extDb)
+                    ? SyncMarkdownDirectoryOnly(MarkdownRootDir)
+                    : SyncFromExternalDbAndMarkdown(extDb, MarkdownRootDir, onProgress, force);
+                Interlocked.Exchange(ref _validatedMountVersion, sourceVersion);
+                _lastMountedSyncTick = Environment.TickCount64;
+                _mountedSnapshotReady = true;
+                NeedsInitialMountSync = false;
+                InvalidateShortCache();
+                MountStatusNote = string.IsNullOrEmpty(extDb)
+                    ? $"Markdown 目录直挂（已索引 {count} 篇）"
+                    : $"无损旁路挂载（已就绪 {count} 篇，原 index.db 保持只读）";
+                return count;
+            }
+            catch (Exception ex) when (ex is IOException or SqliteException or InvalidDataException or UnauthorizedAccessException)
+            {
+                _mountedSnapshotReady = false;
+                NeedsInitialMountSync = true;
+                MountStatusNote = "无法校验挂载来源，已暂停此库检索，请检查索引和目录是否可访问。";
+                return 0;
+            }
+        }
+    }
+
+    private static string ComputeExternalDbSignature(string extDbPath, string mdDir)
+    {
+        var fullDb = Path.GetFullPath(extDbPath);
+        var dbInfo = new FileInfo(fullDb);
+        if (!dbInfo.Exists) return "";
+
+        byte[] header = new byte[100];
+        int read;
+        using (var fs = new FileStream(fullDb, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        {
+            read = fs.Read(header, 0, header.Length);
+        }
+        uint changeCounter = read >= 28 ? BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(24, 4)) : 0;
+        uint versionValidFor = read >= 96 ? BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(92, 4)) : 0;
+
+        long walLen = 0;
+        long walTicks = 0;
+        string walHeadHex = "";
+        var walPath = fullDb + "-wal";
+        if (File.Exists(walPath))
+        {
+            var walInfo = new FileInfo(walPath);
+            walLen = walInfo.Length;
+            walTicks = walInfo.LastWriteTimeUtc.Ticks;
+            byte[] walBuf = new byte[32];
+            using var wfs = new FileStream(walPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            int wRead = wfs.Read(walBuf, 0, walBuf.Length);
+            walHeadHex = Convert.ToHexString(walBuf, 0, wRead);
+        }
+
+        var fullMd = string.IsNullOrWhiteSpace(mdDir) ? "" : Path.GetFullPath(mdDir);
+        return $"{fullDb}|{dbInfo.Length}|{dbInfo.LastWriteTimeUtc.Ticks}|{changeCounter}|{versionValidFor}|{walLen}|{walTicks}|{walHeadHex}|{fullMd}";
+    }
+
+    private int SyncFromExternalDbAndMarkdown(string extDbPath, string mdDir, Action<int, int, string>? onProgress = null, bool force = false)
+    {
+        lock (_writeLock)
+        {
+            var currentSig = ComputeExternalDbSignature(extDbPath, mdDir);
+            using var dst = OpenPrimaryConnection(readOnly: false);
+
+            // 热启动极速通道：校验 SQLite 官方 change_counter + 文件长度/mtime + -wal 盐值，源库未发生任何改动时毫秒级就绪
+            if (!force && !string.IsNullOrEmpty(currentSig))
+            {
+                var savedSig = Convert.ToString(ExecuteScalar(dst, "SELECT value FROM meta WHERE key = 'mounted_src_db_sig'"));
+                if (string.Equals(savedSig, currentSig, StringComparison.Ordinal))
+                {
+                    int cachedCount = Convert.ToInt32(ExecuteScalar(dst, "SELECT COUNT(*) FROM documents") ?? 0);
+                    if (cachedCount > 0)
+                        return cachedCount;
+                }
+            }
+
+            var roCs = new SqliteConnectionStringBuilder { DataSource = extDbPath, Mode = SqliteOpenMode.ReadOnly }.ToString();
+            using var src = new SqliteConnection(roCs);
+            src.Open();
+            var cols = GetColumns(src, "documents");
+            string relCol = cols.Contains("rel_path") ? "rel_path" : (cols.Contains("path") ? "path" : "");
+            if (string.IsNullOrEmpty(relCol) || !cols.Contains("content"))
+                throw new InvalidDataException("挂载索引缺少文档路径或正文列。");
+
+            int srcTotal = Convert.ToInt32(ExecuteScalar(src, "SELECT COUNT(*) FROM documents") ?? 0);
+            string titleExpr = cols.Contains("title") ? "COALESCE(title, '')" : "''";
+            string extExpr = cols.Contains("ext") ? "COALESCE(ext, 'md')" : "'md'";
+            string srcPathExpr = cols.Contains("source_path") ? "COALESCE(source_path, '')" : "''";
+            string sizeExpr = cols.Contains("src_size") ? "COALESCE(src_size, length(content))" : "length(content)";
+            string mtimeExpr = cols.Contains("src_mtime") ? "COALESCE(src_mtime, 0)" : "0";
+            string idxAtExpr = cols.Contains("indexed_at") ? "COALESCE(indexed_at, '')" : "''";
+            string withdrawnExpr = cols.Contains("withdrawn") ? "CASE WHEN COALESCE(withdrawn, 0) <> 0 THEN 1 ELSE 0 END" : "0";
+
+            var existing = new Dictionary<string, (string Title, string Ext, string SourcePath, long Size, double Mtime, string IndexedAt, int Withdrawn, int SourceMissing)>(StringComparer.Ordinal);
+            using (var curCmd = dst.CreateCommand())
+            {
+                curCmd.CommandText = "SELECT rel_path, COALESCE(title,''), COALESCE(ext,''), COALESCE(source_path,''), src_size, src_mtime, COALESCE(indexed_at,''), withdrawn, source_missing FROM documents";
+                using var r = curCmd.ExecuteReader();
+                while (r.Read())
+                {
+                    existing[r.GetString(0)] = (
+                        r.GetString(1),
+                        r.GetString(2),
+                        r.GetString(3),
+                        r.GetInt64(4),
+                        r.GetDouble(5),
+                        r.GetString(6),
+                        r.GetInt32(7),
+                        r.GetInt32(8));
+                }
+            }
+            var obsolete = new HashSet<string>(existing.Keys, StringComparer.Ordinal);
+
+            bool bulkRebuildMode = existing.Count == 0 && srcTotal > 200;
+            if (bulkRebuildMode)
+            {
+                ExecuteNonQuery(dst, "PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536; DROP TRIGGER IF EXISTS documents_ai;");
+            }
+
+            var nowStr = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            int scanned = 0;
+            try
+            {
+                using var tx = dst.BeginTransaction();
+                using var insCmd = dst.CreateCommand();
+                insCmd.Transaction = tx;
+                insCmd.CommandText = """
+                    INSERT INTO documents (rel_path, title, ext, source_path, src_size, src_mtime, content, indexed_at, withdrawn, table_count, source_missing)
+                    VALUES ($rel, $title, $ext, $src, $size, $mtime, $content, $now, $withdrawn, $tc, 0)
+                    ON CONFLICT(rel_path) DO UPDATE SET
+                        title=excluded.title, ext=excluded.ext, source_path=excluded.source_path,
+                        src_size=excluded.src_size, src_mtime=excluded.src_mtime,
+                        content=excluded.content, indexed_at=excluded.indexed_at,
+                        withdrawn=excluded.withdrawn, table_count=excluded.table_count, source_missing=0
+                    WHERE documents.title IS NOT excluded.title OR documents.ext IS NOT excluded.ext
+                       OR documents.source_path IS NOT excluded.source_path OR documents.src_size IS NOT excluded.src_size
+                       OR documents.src_mtime IS NOT excluded.src_mtime OR documents.content IS NOT excluded.content
+                       OR documents.withdrawn IS NOT excluded.withdrawn OR documents.table_count IS NOT excluded.table_count
+                       OR documents.source_missing <> 0;
+                    """;
+                var pRel = insCmd.Parameters.Add("$rel", SqliteType.Text);
+                var pTitle = insCmd.Parameters.Add("$title", SqliteType.Text);
+                var pExt = insCmd.Parameters.Add("$ext", SqliteType.Text);
+                var pSrc = insCmd.Parameters.Add("$src", SqliteType.Text);
+                var pSize = insCmd.Parameters.Add("$size", SqliteType.Integer);
+                var pMtime = insCmd.Parameters.Add("$mtime", SqliteType.Real);
+                var pContent = insCmd.Parameters.Add("$content", SqliteType.Text);
+                var pNow = insCmd.Parameters.Add("$now", SqliteType.Text);
+                var pTc = insCmd.Parameters.Add("$tc", SqliteType.Integer);
+                var pWithdrawn = insCmd.Parameters.Add("$withdrawn", SqliteType.Integer);
+
+                using var updWithdrawnCmd = dst.CreateCommand();
+                updWithdrawnCmd.Transaction = tx;
+                updWithdrawnCmd.CommandText = "UPDATE documents SET withdrawn = $w WHERE rel_path = $rel";
+                var pUpdW = updWithdrawnCmd.Parameters.Add("$w", SqliteType.Integer);
+                var pUpdRel = updWithdrawnCmd.Parameters.Add("$rel", SqliteType.Text);
+
+                using var fetchContentCmd = src.CreateCommand();
+                fetchContentCmd.CommandText = $"SELECT content FROM documents WHERE {relCol} = $rawRel LIMIT 1";
+                var pFetchRel = fetchContentCmd.Parameters.Add("$rawRel", SqliteType.Text);
+
+                using var sel = src.CreateCommand();
+                sel.CommandText = bulkRebuildMode
+                    ? $"SELECT {relCol}, {titleExpr}, {extExpr}, {srcPathExpr}, {sizeExpr}, {mtimeExpr}, {idxAtExpr}, {withdrawnExpr}, content FROM documents"
+                    : $"SELECT {relCol}, {titleExpr}, {extExpr}, {srcPathExpr}, {sizeExpr}, {mtimeExpr}, {idxAtExpr}, {withdrawnExpr} FROM documents";
+                using var reader = sel.ExecuteReader();
+                while (reader.Read())
+                {
+                    scanned++;
+                    var rawRel = reader.IsDBNull(0) ? "" : reader.GetString(0);
+                    var rel = NormalizeRelPath(rawRel);
+                    if (string.IsNullOrEmpty(rel)) continue;
+                    var topSeg = rel.Split('/', 2)[0];
+                    if (topSeg.Equals("_state", StringComparison.OrdinalIgnoreCase) || topSeg.Equals("logs", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    var srcPath = reader.IsDBNull(3) ? "" : reader.GetString(3).Trim().Trim('\'', '"');
+                    // 严格贯彻“不纳入独立表格文件 (.xlsx/.xls/.csv/.et)”原则
+                    var srcExtRaw = !string.IsNullOrEmpty(srcPath) ? Path.GetExtension(srcPath) : "";
+                    if (!string.IsNullOrEmpty(srcExtRaw) && AppConstants.SkippedTableExtensions.Contains(srcExtRaw))
+                        continue;
+
+                    var title = reader.IsDBNull(1) ? "" : reader.GetString(1);
+                    if (string.IsNullOrWhiteSpace(title)) title = Path.GetFileNameWithoutExtension(rel);
+
+                    var ext = reader.IsDBNull(2) ? "md" : reader.GetString(2).TrimStart('.').ToLowerInvariant();
+                    if ((ext == "md" || string.IsNullOrEmpty(ext)) && !string.IsNullOrEmpty(srcExtRaw))
+                        ext = srcExtRaw.TrimStart('.').ToLowerInvariant();
+                    if (AppConstants.SkippedTableExtensions.Contains("." + ext)) continue;
+                    obsolete.Remove(rel);
+
+                    long size = reader.IsDBNull(4) ? 0L : reader.GetInt64(4);
+                    double mtime = reader.IsDBNull(5) ? 0.0 : reader.GetDouble(5);
+                    var indexedAt = reader.IsDBNull(6) ? "" : reader.GetString(6);
+                    int withdrawn = reader.GetInt32(7);
+
+                    // 增量元数据 Diff：若已有旁路记录且元数据未变，零磁盘读取、零正文重写；仅撤回状态变化时极速原地更新 withdrawn
+                    if (!bulkRebuildMode && existing.TryGetValue(rel, out var cur))
+                    {
+                        bool metaSame = cur.SourceMissing == 0
+                            && string.Equals(cur.Title, title, StringComparison.Ordinal)
+                            && string.Equals(cur.Ext, ext, StringComparison.Ordinal)
+                            && string.Equals(cur.SourcePath, srcPath, StringComparison.Ordinal)
+                            && cur.Size == size
+                            && Math.Abs(cur.Mtime - mtime) < 0.001
+                            && (string.IsNullOrWhiteSpace(indexedAt) || string.Equals(cur.IndexedAt, indexedAt, StringComparison.Ordinal));
+                        if (metaSame)
+                        {
+                            if (cur.Withdrawn != withdrawn)
+                            {
+                                pUpdW.Value = withdrawn;
+                                pUpdRel.Value = rel;
+                                updWithdrawnCmd.ExecuteNonQuery();
+                            }
+                            if (scanned % 2000 == 0)
+                                onProgress?.Invoke(scanned, srcTotal, rel);
+                            continue;
+                        }
+                    }
+
+                    // 优先直接读取磁盘上的原始未分词 Markdown（避免旧库 jieba 空格切碎“水面线”等专名及破坏表格）
+                    string? rawMd = null;
+                    var diskMd = SafeResolveMarkdownFile(rel);
+                    if (diskMd is not null && File.Exists(diskMd))
+                    {
+                        try { rawMd = File.ReadAllText(diskMd, Encoding.UTF8); } catch { }
+                    }
+                    string cleanBody;
+                    if (!string.IsNullOrWhiteSpace(rawMd))
+                    {
+                        cleanBody = StripFrontmatter(rawMd);
+                    }
+                    else
+                    {
+                        string rawDbContent;
+                        if (bulkRebuildMode)
+                        {
+                            rawDbContent = reader.IsDBNull(8) ? "" : reader.GetString(8);
+                        }
+                        else
+                        {
+                            pFetchRel.Value = rawRel;
+                            rawDbContent = Convert.ToString(fetchContentCmd.ExecuteScalar()) ?? "";
+                        }
+                        var dbContent = StripFrontmatter(rawDbContent);
+                        cleanBody = CjkSpaceRegex.Replace(dbContent, "");
+                    }
+
+                    int tc = CountTablesFast(cleanBody);
+                    if (cleanBody.Length > MaxIndexedContentChars)
+                        cleanBody = cleanBody[..MaxIndexedContentChars];
+
+                    pRel.Value = rel;
+                    pTitle.Value = title;
+                    pExt.Value = ext;
+                    pSrc.Value = srcPath;
+                    pSize.Value = size;
+                    pMtime.Value = mtime;
+                    pContent.Value = cleanBody;
+                    pNow.Value = string.IsNullOrWhiteSpace(indexedAt) ? nowStr : indexedAt;
+                    pTc.Value = tc;
+                    pWithdrawn.Value = withdrawn;
+                    insCmd.ExecuteNonQuery();
+
+                    if (scanned % 400 == 0)
+                        onProgress?.Invoke(scanned, srcTotal, rel);
+                }
+                DeleteObsoleteMountedDocuments(dst, tx, obsolete);
+                if (!string.IsNullOrEmpty(currentSig))
+                {
+                    ExecuteNonQuery(dst, tx,
+                        "INSERT INTO meta (key, value) VALUES ('mounted_src_db_sig', $v) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        ("$v", currentSig));
+                }
+                tx.Commit();
+
+                if (bulkRebuildMode)
+                {
+                    onProgress?.Invoke(srcTotal, srcTotal, "正在构建全文 trigram 倒排索引…");
+                    ExecuteNonQuery(dst, """
+                        INSERT INTO documents_fts(documents_fts) VALUES('rebuild');
+                        CREATE TRIGGER IF NOT EXISTS documents_ai AFTER INSERT ON documents BEGIN
+                            INSERT INTO documents_fts(rowid, title, content) VALUES (new.rowid, new.title, new.content);
+                        END;
+                        PRAGMA synchronous=NORMAL;
+                        """);
+                }
+            }
+            finally
+            {
+                if (bulkRebuildMode)
+                {
+                    try
+                    {
+                        ExecuteNonQuery(dst, """
+                            CREATE TRIGGER IF NOT EXISTS documents_ai AFTER INSERT ON documents BEGIN
+                                INSERT INTO documents_fts(rowid, title, content) VALUES (new.rowid, new.title, new.content);
+                            END;
+                            PRAGMA synchronous=NORMAL;
+                            """);
+                    }
+                    catch { }
+                }
+            }
+
+            return Convert.ToInt32(ExecuteScalar(dst, "SELECT COUNT(*) FROM documents") ?? 0);
+        }
+    }
+
+    private int SyncMarkdownDirectoryOnly(string mdDir)
+    {
+        if (string.IsNullOrWhiteSpace(mdDir) || !Directory.Exists(mdDir))
+            throw new DirectoryNotFoundException("Markdown 目录不可访问。");
+        lock (_writeLock)
+        {
+            using var dst = OpenPrimaryConnection(readOnly: false);
+            SyncMarkdownFiles(dst, mdDir, _mountedSnapshotReady);
+            return Convert.ToInt32(ExecuteScalar(dst, "SELECT COUNT(*) FROM documents") ?? 0);
+        }
+    }
+
+    private static void SyncMarkdownFiles(SqliteConnection dst, string mdDir, bool incremental)
+    {
+        var fullRoot = Path.GetFullPath(mdDir);
+        var known = new Dictionary<string, (long Size, double Mtime)>(StringComparer.OrdinalIgnoreCase);
+        using (var cmd = dst.CreateCommand())
+        {
+            cmd.CommandText = "SELECT rel_path, src_size, src_mtime FROM documents";
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) known[r.GetString(0)] = (r.GetInt64(1), r.GetDouble(2));
+        }
+
+        using var tx = dst.BeginTransaction();
+        foreach (var file in Directory.EnumerateFiles(fullRoot, "*.md", SearchOption.AllDirectories))
+        {
+            var rel = NormalizeRelPath(Path.GetRelativePath(fullRoot, file));
+            var stem = Path.GetFileNameWithoutExtension(rel);
+            var innerExt = Path.GetExtension(stem).TrimStart('.');
+            if (AppConstants.SkippedTableExtensions.Contains("." + innerExt)) continue;
+            var wasKnown = known.Remove(rel, out var prev);
+            var info = new FileInfo(file);
+            var mtime = new DateTimeOffset(info.LastWriteTimeUtc).ToUnixTimeSeconds();
+            if (incremental && wasKnown && prev.Size == info.Length && Math.Abs(prev.Mtime - mtime) < 1.0)
+                continue;
+
+            var raw = File.ReadAllText(file, Encoding.UTF8);
+            var body = StripFrontmatter(raw);
+            if (string.IsNullOrWhiteSpace(body))
+            {
+                if (wasKnown) known[rel] = prev;
+                continue;
+            }
+            if (!string.IsNullOrEmpty(innerExt)) stem = Path.GetFileNameWithoutExtension(stem);
+            UpsertInternal(dst, rel, stem, string.IsNullOrEmpty(innerExt) ? "md" : innerExt, "", info.Length, mtime, body, CountTablesFast(body), null, tx);
+        }
+        DeleteObsoleteMountedDocuments(dst, tx, known.Keys);
+        tx.Commit();
+    }
+
+    private static void DeleteObsoleteMountedDocuments(SqliteConnection connection, SqliteTransaction transaction, IEnumerable<string> obsolete)
+    {
+        using var delete = connection.CreateCommand();
+        delete.Transaction = transaction;
+        delete.CommandText = "DELETE FROM documents WHERE rel_path = $rel";
+        var path = delete.Parameters.Add("$rel", SqliteType.Text);
+        foreach (var rel in obsolete)
+        {
+            path.Value = rel;
+            delete.ExecuteNonQuery();
+        }
+    }
+
+    private static void EnsureManagedLibrarySchema(string dbPath)
+    {
+        using var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath }.ToString());
+        conn.Open();
+        ExecuteNonQuery(conn, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+
+        // 兼容升级旧版 Python LanDocShare 的 library.db
+        bool hadOldNonExternalFts = false;
+        var ftsSql = Convert.ToString(ExecuteScalar(conn, "SELECT sql FROM sqlite_master WHERE type='table' AND name='documents_fts'")) ?? "";
+        if (!string.IsNullOrEmpty(ftsSql) && !ftsSql.Contains("content='documents'", StringComparison.OrdinalIgnoreCase))
+        {
+            ExecuteNonQuery(conn, "DROP TABLE IF EXISTS documents_fts; DROP TRIGGER IF EXISTS documents_ai; DROP TRIGGER IF EXISTS documents_ad; DROP TRIGGER IF EXISTS documents_au;");
+            hadOldNonExternalFts = true;
+        }
+
+        const string schema = """
+            CREATE TABLE IF NOT EXISTS documents (
+                rowid       INTEGER PRIMARY KEY AUTOINCREMENT,
+                rel_path    TEXT UNIQUE NOT NULL,
+                title       TEXT NOT NULL,
+                ext         TEXT,
+                source_path TEXT,
+                src_size    INTEGER NOT NULL,
+                src_mtime   REAL NOT NULL,
+                content     TEXT NOT NULL,
+                indexed_at  TEXT,
+                withdrawn   INTEGER NOT NULL DEFAULT 0,
+                table_count INTEGER NOT NULL DEFAULT 0,
+                source_missing INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
+                title, content,
+                content='documents', content_rowid='rowid',
+                tokenize='trigram'
+            );
+            CREATE TRIGGER IF NOT EXISTS documents_ai AFTER INSERT ON documents BEGIN
+                INSERT INTO documents_fts(rowid, title, content) VALUES (new.rowid, new.title, new.content);
+            END;
+            CREATE TRIGGER IF NOT EXISTS documents_ad AFTER DELETE ON documents BEGIN
+                INSERT INTO documents_fts(documents_fts, rowid, title, content)
+                    VALUES ('delete', old.rowid, old.title, old.content);
+            END;
+            CREATE TRIGGER IF NOT EXISTS documents_au AFTER UPDATE OF title, content ON documents BEGIN
+                INSERT INTO documents_fts(documents_fts, rowid, title, content)
+                    VALUES ('delete', old.rowid, old.title, old.content);
+                INSERT INTO documents_fts(rowid, title, content) VALUES (new.rowid, new.title, new.content);
+            END;
+            CREATE TABLE IF NOT EXISTS failures (
+                rel_path       TEXT PRIMARY KEY,
+                source_path    TEXT,
+                src_size       INTEGER NOT NULL DEFAULT 0,
+                src_mtime      REAL NOT NULL DEFAULT 0,
+                reason         TEXT NOT NULL,
+                attempts       INTEGER NOT NULL DEFAULT 1,
+                last_try       TEXT NOT NULL,
+                ignored        INTEGER NOT NULL DEFAULT 0,
+                source_missing INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS meta (
+                key   TEXT PRIMARY KEY,
+                value TEXT
+            );
+            """;
+        ExecuteNonQuery(conn, schema);
+
+        var cols = GetColumns(conn, "documents");
+        if (!cols.Contains("withdrawn"))
+            ExecuteNonQuery(conn, "ALTER TABLE documents ADD COLUMN withdrawn INTEGER NOT NULL DEFAULT 0;");
+        if (!cols.Contains("table_count"))
+        {
+            ExecuteNonQuery(conn, "ALTER TABLE documents ADD COLUMN table_count INTEGER NOT NULL DEFAULT -1;");
+        }
+        if (!cols.Contains("source_missing"))
+            ExecuteNonQuery(conn, "ALTER TABLE documents ADD COLUMN source_missing INTEGER NOT NULL DEFAULT 0;");
+
+        // 注意：优化 UPDATE 触发器只监听 OF title, content！修改 withdrawn 或 source_missing 再也不会触发全表 FTS 重写（根治原版 2.1 WAL 暴涨 Bug）！
+        if (hadOldNonExternalFts)
+            ExecuteNonQuery(conn, "INSERT INTO documents_fts(documents_fts) VALUES('rebuild');");
+    }
+
+    private void EnsureAdminSchema()
+    {
+        using var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = _adminDbPath }.ToString());
+        conn.Open();
+        ExecuteNonQuery(conn, """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS audit_events (
+                id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts       TEXT NOT NULL,
+                ip       TEXT NOT NULL,
+                name     TEXT NOT NULL,
+                api      TEXT NOT NULL,
+                status   INTEGER NOT NULL,
+                q        TEXT NOT NULL DEFAULT '',
+                dir      TEXT NOT NULL DEFAULT '',
+                count    INTEGER NOT NULL DEFAULT 0,
+                fallback INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_events(id DESC);
+            CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_events(ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_audit_q ON audit_events(api, count);
+            """);
+        PruneOldAuditRecords(AppConstants.AuditRetainDays);
+    }
+
+    private SqliteConnection OpenPrimaryConnection(bool readOnly)
+    {
+        var builder = new SqliteConnectionStringBuilder
+        {
+            DataSource = PrimaryDbPath,
+            Mode = (readOnly && IsReadOnlyDirectTrigramMount) ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWriteCreate,
+            DefaultTimeout = 5
+        };
+        var conn = new SqliteConnection(builder.ToString());
+        conn.Open();
+        return conn;
+    }
+
+    // ---------------- 写入与状态维护（自建库 / 旁路库） ----------------
+
+    public bool UpsertDocument(
+        string relPath,
+        string title,
+        string ext,
+        string sourcePath,
+        long srcSize,
+        double srcMtime,
+        string markdownBody,
+        bool writeMarkdownCopy = false)
+    {
+        if (IsReadOnlyDirectTrigramMount) return false;
+        var cleanRel = NormalizeRelPath(relPath);
+        var cleanBody = StripFrontmatter(markdownBody ?? "");
+        var tableCount = CountTablesFast(cleanBody);
+        lock (_writeLock)
+        {
+            if (_disposed || (writeMarkdownCopy && !IsConfiguredSource(sourcePath, Profile.SourceFolders)))
+                return false;
+            using var conn = OpenPrimaryConnection(readOnly: false);
+            if (writeMarkdownCopy)
+                WriteSourceMarkdownCopy(cleanRel, markdownBody ?? "", sourcePath);
+            UpsertInternal(conn, cleanRel, title, ext, sourcePath, srcSize, srcMtime, cleanBody, tableCount, null);
+            ExecuteNonQuery(conn, "DELETE FROM failures WHERE rel_path = $r", ("$r", cleanRel));
+            InvalidateShortCache();
+            return true;
+        }
+    }
+
+    private void WriteSourceMarkdownCopy(string relPath, string markdownBody, string sourcePath)
+    {
+        var target = SafeResolveMarkdownFile(relPath) ?? throw new IOException("无法解析索引副本路径。");
+        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+        var front = $"---\nsource_path: {sourcePath}\nconverted_at: {DateTime.Now:yyyy-MM-dd HH:mm:ss}\n---\n\n";
+        var temporary = target + $".{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllText(temporary, front + markdownBody, Encoding.UTF8);
+            File.Move(temporary, target, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temporary)) File.Delete(temporary);
+        }
+    }
+
+    public void UpdateProfile(LibraryProfile profile)
+    {
+        lock (_writeLock)
+        {
+            if (profile.Mode == LibraryMode.SourceFolders &&
+                !profile.SourceFolders.SequenceEqual(Profile.SourceFolders, StringComparer.OrdinalIgnoreCase))
+                WithdrawUnconfiguredSources(profile.SourceFolders);
+            Profile = profile;
+        }
+    }
+
+    private void WithdrawUnconfiguredSources(IReadOnlyList<string> folders)
+    {
+        using var connection = OpenPrimaryConnection(readOnly: false);
+        using var transaction = connection.BeginTransaction();
+        var foldersFull = folders.Select(Path.GetFullPath).ToList();
+        foreach (var (rel, row) in ReadKnownStates())
+        {
+            if (!row.Withdrawn && !IsConfiguredSource(row.SourcePath, foldersFull))
+                ExecuteNonQuery(connection, transaction, "UPDATE documents SET withdrawn = 1 WHERE rel_path = $r", ("$r", rel));
+        }
+
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "SELECT rel_path, source_path FROM failures";
+        using var reader = command.ExecuteReader();
+        var obsolete = new List<string>();
+        while (reader.Read())
+            if (!IsConfiguredSource(reader.GetString(1), foldersFull))
+                obsolete.Add(reader.GetString(0));
+        reader.Close();
+        foreach (var rel in obsolete)
+            ExecuteNonQuery(connection, transaction, "DELETE FROM failures WHERE rel_path = $r", ("$r", rel));
+
+        transaction.Commit();
+        InvalidateShortCache();
+    }
+
+    private static bool IsConfiguredSource(string sourcePath, IReadOnlyList<string> folders)
+    {
+        if (!Path.IsPathFullyQualified(sourcePath)) return false;
+        string fullPath;
+        try { fullPath = Path.GetFullPath(sourcePath); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+        return folders.Any(folder =>
+        {
+            var fullFolder = Path.GetFullPath(folder);
+            var prefix = Path.EndsInDirectorySeparator(fullFolder) ? fullFolder : fullFolder + Path.DirectorySeparatorChar;
+            return fullPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+        });
+    }
+
+    private static void UpsertInternal(
+        SqliteConnection conn,
+        string relPath,
+        string title,
+        string ext,
+        string sourcePath,
+        long srcSize,
+        double srcMtime,
+        string content,
+        int tableCount,
+        string? indexedAt,
+        SqliteTransaction? transaction = null)
+    {
+        var now = string.IsNullOrWhiteSpace(indexedAt) ? DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") : indexedAt!;
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = """
+            INSERT INTO documents (rel_path, title, ext, source_path, src_size, src_mtime, content, indexed_at, withdrawn, table_count, source_missing)
+            VALUES ($rel, $title, $ext, $src, $size, $mtime, $content, $now, 0, $tc, 0)
+            ON CONFLICT(rel_path) DO UPDATE SET
+                title=excluded.title, ext=excluded.ext, source_path=excluded.source_path,
+                src_size=excluded.src_size, src_mtime=excluded.src_mtime,
+                content=excluded.content, indexed_at=excluded.indexed_at,
+                withdrawn=0, table_count=excluded.table_count, source_missing=0;
+            """;
+        cmd.Parameters.AddWithValue("$rel", relPath);
+        cmd.Parameters.AddWithValue("$title", title);
+        cmd.Parameters.AddWithValue("$ext", ext.TrimStart('.').ToLowerInvariant());
+        cmd.Parameters.AddWithValue("$src", sourcePath ?? "");
+        cmd.Parameters.AddWithValue("$size", srcSize);
+        cmd.Parameters.AddWithValue("$mtime", srcMtime);
+        cmd.Parameters.AddWithValue("$content", content);
+        cmd.Parameters.AddWithValue("$now", now);
+        cmd.Parameters.AddWithValue("$tc", tableCount);
+        cmd.ExecuteNonQuery();
+    }
+
+    public void RecordFailure(string relPath, string sourcePath, long size, double mtime, string reason)
+    {
+        if (IsReadOnlyDirectTrigramMount) return;
+        var cleanRel = NormalizeRelPath(relPath);
+        lock (_writeLock)
+        {
+            if (_disposed || !IsConfiguredSource(sourcePath, Profile.SourceFolders)) return;
+            using var conn = OpenPrimaryConnection(readOnly: false);
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO failures (rel_path, source_path, src_size, src_mtime, reason, attempts, last_try, ignored, source_missing)
+                VALUES ($rel, $src, $sz, $mt, $reason, 1, $now, 0, 0)
+                ON CONFLICT(rel_path) DO UPDATE SET
+                    source_path=excluded.source_path, src_size=excluded.src_size, src_mtime=excluded.src_mtime,
+                    reason=excluded.reason, attempts=failures.attempts + 1, last_try=excluded.last_try, source_missing=0;
+                """;
+            cmd.Parameters.AddWithValue("$rel", cleanRel);
+            cmd.Parameters.AddWithValue("$src", sourcePath);
+            cmd.Parameters.AddWithValue("$sz", size);
+            cmd.Parameters.AddWithValue("$mt", mtime);
+            cmd.Parameters.AddWithValue("$reason", reason);
+            cmd.Parameters.AddWithValue("$now", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public Dictionary<string, (long Size, double Mtime, bool Withdrawn, bool SourceMissing, string SourcePath)> ReadKnownStates()
+    {
+        var map = new Dictionary<string, (long, double, bool, bool, string)>(StringComparer.OrdinalIgnoreCase);
+        using var conn = OpenPrimaryConnection(readOnly: true);
+        var cols = GetColumns(conn, "documents");
+        string wExpr = cols.Contains("withdrawn") ? "withdrawn" : "0";
+        string mExpr = cols.Contains("source_missing") ? "source_missing" : "0";
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"SELECT rel_path, src_size, src_mtime, {wExpr}, {mExpr}, source_path FROM documents";
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            map[r.GetString(0)] = (
+                r.IsDBNull(1) ? 0L : r.GetInt64(1),
+                r.IsDBNull(2) ? 0.0 : r.GetDouble(2),
+                !r.IsDBNull(3) && r.GetInt32(3) != 0,
+                !r.IsDBNull(4) && r.GetInt32(4) != 0,
+                r.IsDBNull(5) ? "" : r.GetString(5));
+        }
+        return map;
+    }
+
+    public Dictionary<string, (long Size, double Mtime, int Attempts, bool Ignored, string Reason)> ReadFailuresMap()
+    {
+        var map = new Dictionary<string, (long, double, int, bool, string)>(StringComparer.OrdinalIgnoreCase);
+        if (IsReadOnlyDirectTrigramMount) return map;
+        using var conn = OpenPrimaryConnection(readOnly: true);
+        if (!HasTable(conn, "failures")) return map;
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT rel_path, src_size, src_mtime, attempts, ignored, reason FROM failures";
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            map[r.GetString(0)] = (
+                r.GetInt64(1),
+                r.GetDouble(2),
+                r.GetInt32(3),
+                r.GetInt32(4) != 0,
+                r.GetString(5));
+        }
+        return map;
+    }
+
+    public void UpdateMissingAndWithdrawnFlags(IReadOnlySet<string> currentScannedRels, LibraryProfile scannedProfile)
+    {
+        if (IsReadOnlyDirectTrigramMount) return;
+        lock (_writeLock)
+        {
+            if (_disposed || !ReferenceEquals(Profile, scannedProfile)) return;
+            using var conn = OpenPrimaryConnection(readOnly: false);
+            var states = ReadKnownStates();
+            using var tx = conn.BeginTransaction();
+            foreach (var (rel, info) in states)
+            {
+                bool onDisk = currentScannedRels.Contains(rel);
+                bool sourceConfigured = IsConfiguredSource(info.SourcePath, Profile.SourceFolders);
+                bool wantWithdrawn = info.Withdrawn || !sourceConfigured;
+                bool wantMissing = sourceConfigured && !onDisk;
+
+                if (info.Withdrawn != wantWithdrawn || info.SourceMissing != wantMissing)
+                {
+                    ExecuteNonQuery(conn, tx,
+                        "UPDATE documents SET withdrawn = $w, source_missing = $m WHERE rel_path = $r",
+                        ("$w", wantWithdrawn ? 1 : 0),
+                        ("$m", wantMissing ? 1 : 0),
+                        ("$r", rel));
+                }
+            }
+
+            {
+                var failRels = new List<(string Rel, string Source)>();
+                using (var fc = conn.CreateCommand())
+                {
+                    fc.Transaction = tx;
+                    fc.CommandText = "SELECT rel_path, source_path FROM failures";
+                    using var r = fc.ExecuteReader();
+                    while (r.Read()) failRels.Add((r.GetString(0), r.GetString(1)));
+                }
+                foreach (var (fRel, source) in failRels)
+                {
+                    if (!IsConfiguredSource(source, Profile.SourceFolders))
+                        ExecuteNonQuery(conn, tx, "DELETE FROM failures WHERE rel_path = $r", ("$r", fRel));
+                    else if (!currentScannedRels.Contains(fRel))
+                        ExecuteNonQuery(conn, tx, "UPDATE failures SET source_missing = 1 WHERE rel_path = $r", ("$r", fRel));
+                }
+            }
+            tx.Commit();
+            InvalidateShortCache();
+        }
+    }
+
+    public int PruneGoneDocuments()
+    {
+        if (IsReadOnlyDirectTrigramMount) return 0;
+        lock (_writeLock)
+        {
+            using var conn = OpenPrimaryConnection(readOnly: false);
+            var goneRels = new List<string>();
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "SELECT rel_path FROM documents WHERE source_missing = 1 AND withdrawn = 0";
+                using var r = cmd.ExecuteReader();
+                while (r.Read()) goneRels.Add(r.GetString(0));
+            }
+
+            using var tx = conn.BeginTransaction();
+            foreach (var rel in goneRels)
+            {
+                ExecuteNonQuery(conn, tx, "DELETE FROM documents WHERE rel_path = $r", ("$r", rel));
+                var mdFile = SafeResolveMarkdownFile(rel);
+                if (mdFile is not null && File.Exists(mdFile) && Profile.Mode == LibraryMode.SourceFolders)
+                {
+                    try { File.Delete(mdFile); } catch { }
+                }
+            }
+            ExecuteNonQuery(conn, tx, "DELETE FROM failures WHERE source_missing = 1");
+            tx.Commit();
+            InvalidateShortCache();
+            return goneRels.Count;
+        }
+    }
+
+    public void ClearFailureForRetry(string? relPath = null)
+    {
+        if (IsReadOnlyDirectTrigramMount) return;
+        lock (_writeLock)
+        {
+            using var conn = OpenPrimaryConnection(readOnly: false);
+            if (!HasTable(conn, "failures")) return;
+            if (string.IsNullOrWhiteSpace(relPath))
+                ExecuteNonQuery(conn, "DELETE FROM failures WHERE ignored = 0");
+            else
+                ExecuteNonQuery(conn, "DELETE FROM failures WHERE rel_path = $r", ("$r", NormalizeRelPath(relPath)));
+        }
+    }
+
+    public void SetFailureIgnored(string relPath, bool ignored)
+    {
+        if (IsReadOnlyDirectTrigramMount) return;
+        lock (_writeLock)
+        {
+            using var conn = OpenPrimaryConnection(readOnly: false);
+            if (!HasTable(conn, "failures")) return;
+            ExecuteNonQuery(conn, "UPDATE failures SET ignored = $i WHERE rel_path = $r", ("$i", ignored ? 1 : 0), ("$r", NormalizeRelPath(relPath)));
+        }
+    }
+
+    public string? GetOwnerSourcePath(string relPath)
+    {
+        if (!CanReadDocuments) return null;
+        using var conn = OpenPrimaryConnection(readOnly: true);
+        var cols = GetColumns(conn, "documents");
+        if (!cols.Contains("source_path")) return null;
+        return Convert.ToString(ExecuteScalar(conn, "SELECT source_path FROM documents WHERE rel_path = $r", ("$r", NormalizeRelPath(relPath))));
+    }
+
+    public void SetMeta(string key, string value)
+    {
+        if (IsReadOnlyDirectTrigramMount) return;
+        lock (_writeLock)
+        {
+            using var conn = OpenPrimaryConnection(readOnly: false);
+            ExecuteNonQuery(conn,
+                "INSERT INTO meta (key, value) VALUES ($k, $v) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                ("$k", key), ("$v", value));
+        }
+    }
+
+    public string GetMeta(string key, string defaultValue = "")
+    {
+        using var conn = OpenPrimaryConnection(readOnly: true);
+        if (!HasTable(conn, "meta")) return defaultValue;
+        return Convert.ToString(ExecuteScalar(conn, "SELECT value FROM meta WHERE key = $k", ("$k", key))) ?? defaultValue;
+    }
+
+    // ---------------- 只读检索接口（严格安全边界：仅片段与表格） ----------------
+
+    public int Stats(bool includeWithdrawn = false)
+    {
+        if (!CanReadDocuments) return 0;
+        using var conn = OpenPrimaryConnection(readOnly: true);
+        var cols = GetColumns(conn, "documents");
+        var where = (!includeWithdrawn && cols.Contains("withdrawn")) ? " WHERE withdrawn = 0" : "";
+        return Convert.ToInt32(ExecuteScalar(conn, $"SELECT COUNT(*) FROM documents{where}") ?? 0);
+    }
+
+    public (int Total, int Visible, int Withdrawn, int Gone, int Failed, List<FailureRowDto> Failures) DetailedCounts()
+    {
+        if (!CanReadDocuments) return (0, 0, 0, 0, 0, []);
+        using var conn = OpenPrimaryConnection(readOnly: true);
+        var cols = GetColumns(conn, "documents");
+        int total = Convert.ToInt32(ExecuteScalar(conn, "SELECT COUNT(*) FROM documents") ?? 0);
+        int visible = cols.Contains("withdrawn")
+            ? Convert.ToInt32(ExecuteScalar(conn, "SELECT COUNT(*) FROM documents WHERE withdrawn = 0") ?? 0)
+            : total;
+        int gone = cols.Contains("source_missing")
+            ? Convert.ToInt32(ExecuteScalar(conn, "SELECT COUNT(*) FROM documents WHERE source_missing = 1 AND withdrawn = 0") ?? 0)
+            : 0;
+
+        var failRows = new List<FailureRowDto>();
+        if (!IsReadOnlyDirectTrigramMount && HasTable(conn, "failures"))
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT rel_path, COALESCE(source_path,''), reason, attempts, last_try, source_missing FROM failures WHERE ignored = 0 AND source_missing = 0 ORDER BY last_try DESC LIMIT 200";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                failRows.Add(new FailureRowDto(
+                    r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt32(3), r.GetString(4), r.GetInt32(5) != 0));
+            }
+        }
+        return (total, visible, Math.Max(0, total - visible), gone, failRows.Count, failRows);
+    }
+
+    public sealed record ParsedSearchQuery(IReadOnlyList<string> IncludeTerms, IReadOnlyList<string> ExcludeTerms);
+
+    public static ParsedSearchQuery ParseSearchQuery(string? query)
+    {
+        var raw = query ?? "";
+        var include = new List<string>();
+        var exclude = new List<string>();
+        var seenInc = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenExc = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        int i = 0;
+        while (i < raw.Length)
+        {
+            while (i < raw.Length && IsQueryWhitespace(raw[i])) i++;
+            if (i >= raw.Length) break;
+
+            bool isExclude = false;
+            if (raw[i] == '-' && i + 1 < raw.Length && !IsQueryWhitespace(raw[i + 1]))
+            {
+                isExclude = true;
+                i++;
+            }
+
+            string token;
+            if (i < raw.Length && IsOpenQuote(raw[i]))
+            {
+                char openQ = raw[i];
+                char closeQ = openQ == '“' ? '”' : openQ;
+                i++;
+                int start = i;
+                while (i < raw.Length && raw[i] != closeQ && raw[i] != '"') i++;
+                token = raw[start..i].Trim();
+                if (i < raw.Length) i++;
+            }
+            else
+            {
+                int start = i;
+                while (i < raw.Length && !IsQueryWhitespace(raw[i]) && !IsOpenQuote(raw[i]) && raw[i] != '”') i++;
+                token = raw[start..i].Trim();
+                if (i < raw.Length && (raw[i] == '"' || raw[i] == '”')) i++;
+            }
+
+            if (string.IsNullOrEmpty(token) || token == "-") continue;
+            if (isExclude)
+            {
+                if (seenExc.Add(token)) exclude.Add(token);
+            }
+            else
+            {
+                if (seenInc.Add(token)) include.Add(token);
+            }
+        }
+
+        return new ParsedSearchQuery(include, exclude);
+    }
+
+    private static bool IsQueryWhitespace(char ch) => char.IsWhiteSpace(ch) || ch == '\u3000';
+    private static bool IsOpenQuote(char ch) => ch is '"' or '“';
+
+    public (List<SearchHitDto> Results, bool FellBack) Search(
+        string query,
+        string dirFilter = "",
+        int limit = 20,
+        bool includeWithdrawn = false,
+        string? extFilter = null,
+        bool strictAnd = false)
+    {
+        if (!CanReadDocuments) return ([], false);
+        limit = Math.Clamp(limit, 1, AppConstants.MaxSearchLimit);
+        var extension = (extFilter ?? "").Trim().TrimStart('.').ToLowerInvariant();
+        var parsed = ParseSearchQuery(query);
+        if (parsed.IncludeTerms.Count == 0) return ([], false);
+
+        var include = parsed.IncludeTerms.ToArray();
+        var exclude = parsed.ExcludeTerms.ToArray();
+        var longTerms = include.Where(t => t.Length >= 3).ToArray();
+        var shortTerms = include.Where(t => t.Length < 3).ToArray();
+
+        if (longTerms.Length == 0)
+        {
+            bool useCache = Profile.Mode == LibraryMode.SourceFolders;
+            var cacheKey = ((query ?? "").Trim(), dirFilter, limit, includeWithdrawn, extension, strictAnd, Interlocked.Read(ref _searchVersion));
+            if (useCache && _shortCache.TryGetValue(cacheKey, out var cached) && Environment.TickCount64 - cached.Tick < 120_000)
+                return (cached.Rows, cached.Fallback);
+
+            var andRows = RunSubstringSearch(include, exclude, dirFilter, limit, useOr: false, includeWithdrawn, extension);
+            (List<SearchHitDto> Rows, bool Fallback) res;
+            if (andRows.Count > 0 || include.Length == 1 || strictAnd)
+            {
+                res = (andRows, false);
+            }
+            else
+            {
+                res = (RunSubstringSearch(include, exclude, dirFilter, limit, useOr: true, includeWithdrawn, extension), true);
+            }
+
+            if (useCache)
+            {
+                if (_shortCache.Count > 128) _shortCache.Clear();
+                _shortCache[cacheKey] = (res.Rows, res.Fallback, Environment.TickCount64);
+            }
+            return res;
+        }
+
+        int candidateCap = Math.Max(limit * 6, 120);
+        var collected = new Dictionary<string, (string Title, string Ext, double Score, string Content, bool Withdrawn, int TableCount)>(StringComparer.OrdinalIgnoreCase);
+
+        static string FtsPhrase(string term) => $"\"{term.Replace("\"", "\"\"")}\"";
+
+        // 1) FTS5 主索引精确 AND 查询（并叠加短词、路径和排除词 SQL 精确过滤）
+        var matchAnd = string.Join(" AND ", longTerms.Select(FtsPhrase));
+        foreach (var row in RunFtsCandidateQuery(matchAnd, include, exclude, dirFilter, candidateCap, includeWithdrawn, extension))
+            collected.TryAdd(row.RelPath, (row.Title, row.Ext, row.Score, row.Content, row.Withdrawn, row.TableCount));
+
+        // 2) 若有长词出现在文件夹路径（rel_path，不在 FTS 正文表里）中且命中不足，补跑一次 FTS5 OR 候选 + 全词（含路径）AND 过滤
+        if (collected.Count < limit && longTerms.Length >= 2)
+        {
+            var matchOrForAnd = string.Join(" OR ", longTerms.Select(FtsPhrase));
+            foreach (var row in RunFtsCandidateQuery(matchOrForAnd, include, exclude, dirFilter, Math.Max(limit * 20, 400), includeWithdrawn, extension))
+                collected.TryAdd(row.RelPath, (row.Title, row.Ext, row.Score, row.Content, row.Withdrawn, row.TableCount));
+        }
+
+        // 3) 即使已有正文命中但未达到 limit，仍需补查“长词仅命中文件夹路径(rel_path)”的文档（例如单/多词仅在目录名出现时，确保与正文命中一并召回！）
+        if (collected.Count < limit)
+        {
+            foreach (var row in RunPathMatchedCandidateQuery(longTerms, include, exclude, dirFilter, limit, includeWithdrawn, extension))
+                collected.TryAdd(row.RelPath, (row.Title, row.Ext, row.Score, row.Content, row.Withdrawn, row.TableCount));
+        }
+
+        if (collected.Count > 0)
+        {
+            var ranked = RankCandidates(collected, include, limit);
+            return (ranked, false);
+        }
+
+        if (include.Length == 1 || strictAnd)
+            return ([], false);
+
+        // 4) 仅在非精确模式（strictAnd == false）且全命中为空时，允许放宽为任一词 OR 匹配（仍严格应用 -排除词）
+        var fallbackCollected = new Dictionary<string, (string Title, string Ext, double Score, string Content, bool Withdrawn, int TableCount)>(StringComparer.OrdinalIgnoreCase);
+        var matchOr = string.Join(" OR ", longTerms.Select(FtsPhrase));
+        foreach (var row in RunFtsCandidateQuery(matchOr, [], exclude, dirFilter, candidateCap, includeWithdrawn, extension))
+            fallbackCollected.TryAdd(row.RelPath, (row.Title, row.Ext, row.Score, row.Content, row.Withdrawn, row.TableCount));
+
+        if (shortTerms.Length > 0 && fallbackCollected.Count < limit)
+        {
+            foreach (var hit in RunSubstringSearch(shortTerms, exclude, dirFilter, limit, useOr: true, includeWithdrawn, extension))
+                fallbackCollected.TryAdd(hit.Path, (hit.Title, hit.Ext, hit.Score, hit.Snippet, hit.Withdrawn, hit.TableCount));
+        }
+
+        var orRanked = RankCandidates(fallbackCollected, include, limit);
+        return (orRanked, true);
+    }
+
+    private List<FtsCandidateRow> RunPathMatchedCandidateQuery(
+        string[] longTerms,
+        string[] requiredAllTerms,
+        string[] excludeTerms,
+        string dirFilter,
+        int limit,
+        bool includeWithdrawn,
+        string extension)
+    {
+        var outList = new List<FtsCandidateRow>();
+        if (longTerms.Length == 0) return outList;
+
+        using var conn = OpenPrimaryConnection(readOnly: true);
+        var cols = GetColumns(conn, "documents");
+        bool hasWithdrawn = cols.Contains("withdrawn");
+        bool hasTableCount = cols.Contains("table_count");
+
+        using var cmd = conn.CreateCommand();
+        var pathLongClauses = new List<string>();
+        for (int i = 0; i < longTerms.Length; i++)
+        {
+            var p = $"$pl{i}";
+            pathLongClauses.Add($"instr(lower(documents.rel_path), lower({p})) > 0");
+            cmd.Parameters.AddWithValue(p, longTerms[i]);
+        }
+
+        var sbWhere = new StringBuilder("(" + string.Join(" OR ", pathLongClauses) + ")");
+        for (int i = 0; i < requiredAllTerms.Length; i++)
+        {
+            var p = $"$req{i}";
+            sbWhere.Append($" AND (instr(lower(documents.title), lower({p})) > 0 OR instr(lower(documents.rel_path), lower({p})) > 0 OR instr(lower(documents.content), lower({p})) > 0)");
+            cmd.Parameters.AddWithValue(p, requiredAllTerms[i]);
+        }
+        for (int i = 0; i < excludeTerms.Length; i++)
+        {
+            var p = $"$exc{i}";
+            sbWhere.Append($" AND NOT (instr(lower(documents.title), lower({p})) > 0 OR instr(lower(documents.rel_path), lower({p})) > 0 OR instr(lower(documents.content), lower({p})) > 0)");
+            cmd.Parameters.AddWithValue(p, excludeTerms[i]);
+        }
+        if (!string.IsNullOrWhiteSpace(dirFilter))
+        {
+            sbWhere.Append(" AND instr(documents.rel_path, $dir) = 1");
+            cmd.Parameters.AddWithValue("$dir", dirFilter.Trim('/', '\\') + "/");
+        }
+        if (!includeWithdrawn && hasWithdrawn)
+            sbWhere.Append(" AND documents.withdrawn = 0");
+        AddExtensionFilter(cmd, sbWhere, extension);
+
+        string wCol = hasWithdrawn ? "documents.withdrawn" : "0";
+        string tcCol = hasTableCount ? "documents.table_count" : "-1";
+
+        cmd.CommandText = $"""
+            SELECT documents.rel_path, documents.title, COALESCE(documents.ext, ''),
+                   documents.content, {wCol}, {tcCol}
+            FROM documents
+            WHERE {sbWhere}
+            ORDER BY length(documents.rel_path) ASC
+            LIMIT $limit
+            """;
+        cmd.Parameters.AddWithValue("$limit", Math.Max(limit * 4, 80));
+
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            var rawContent = r.IsDBNull(3) ? "" : r.GetString(3);
+            int tc = r.GetInt32(5);
+            if (tc < 0) tc = CountTablesFast(rawContent);
+            outList.Add(new FtsCandidateRow(
+                r.GetString(0),
+                r.GetString(1),
+                r.GetString(2),
+                -2.0,
+                rawContent,
+                r.GetInt32(4) != 0,
+                tc));
+        }
+        return outList;
+    }
+
+    private sealed record FtsCandidateRow(string RelPath, string Title, string Ext, double Score, string Content, bool Withdrawn, int TableCount);
+
+    private List<FtsCandidateRow> RunFtsCandidateQuery(
+        string matchExpr,
+        string[] requiredAllTerms,
+        string[] excludeTerms,
+        string dirFilter,
+        int limit,
+        bool includeWithdrawn,
+        string extension)
+    {
+        var outList = new List<FtsCandidateRow>();
+        try
+        {
+            using var conn = OpenPrimaryConnection(readOnly: true);
+            var cols = GetColumns(conn, "documents");
+            bool hasWithdrawn = cols.Contains("withdrawn");
+            bool hasTableCount = cols.Contains("table_count");
+
+            var sbWhere = new StringBuilder("documents_fts MATCH $match");
+            using var cmd = conn.CreateCommand();
+            cmd.Parameters.AddWithValue("$match", matchExpr);
+
+            for (int i = 0; i < requiredAllTerms.Length; i++)
+            {
+                var p = $"$req{i}";
+                sbWhere.Append($" AND (instr(lower(documents.title), lower({p})) > 0 OR instr(lower(documents.rel_path), lower({p})) > 0 OR instr(lower(documents.content), lower({p})) > 0)");
+                cmd.Parameters.AddWithValue(p, requiredAllTerms[i]);
+            }
+            for (int i = 0; i < excludeTerms.Length; i++)
+            {
+                var p = $"$exc{i}";
+                sbWhere.Append($" AND NOT (instr(lower(documents.title), lower({p})) > 0 OR instr(lower(documents.rel_path), lower({p})) > 0 OR instr(lower(documents.content), lower({p})) > 0)");
+                cmd.Parameters.AddWithValue(p, excludeTerms[i]);
+            }
+
+            if (!string.IsNullOrWhiteSpace(dirFilter))
+            {
+                sbWhere.Append(" AND instr(documents.rel_path, $dir) = 1");
+                cmd.Parameters.AddWithValue("$dir", dirFilter.Trim('/', '\\') + "/");
+            }
+            if (!includeWithdrawn && hasWithdrawn)
+                sbWhere.Append(" AND documents.withdrawn = 0");
+            AddExtensionFilter(cmd, sbWhere, extension);
+
+            string wCol = hasWithdrawn ? "documents.withdrawn" : "0";
+            string tcCol = hasTableCount ? "documents.table_count" : "-1";
+
+            cmd.CommandText = $"""
+                SELECT documents.rel_path, documents.title, COALESCE(documents.ext, ''),
+                       bm25(documents_fts, 10.0, 1.0) AS score,
+                       documents.content,
+                       {wCol},
+                       {tcCol}
+                FROM documents_fts
+                JOIN documents ON documents.rowid = documents_fts.rowid
+                WHERE {sbWhere}
+                ORDER BY score
+                LIMIT $limit
+                """;
+            cmd.Parameters.AddWithValue("$limit", limit);
+
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var rawContent = r.IsDBNull(4) ? "" : r.GetString(4);
+                int tc = r.GetInt32(6);
+                if (tc < 0) tc = CountTablesFast(rawContent);
+                outList.Add(new FtsCandidateRow(
+                    r.GetString(0),
+                    r.GetString(1),
+                    r.GetString(2),
+                    r.GetDouble(3),
+                    rawContent,
+                    r.GetInt32(5) != 0,
+                    tc));
+            }
+        }
+        catch (SqliteException)
+        {
+            return [];
+        }
+        return outList;
+    }
+
+    private static List<SearchHitDto> RankCandidates(
+        Dictionary<string, (string Title, string Ext, double Score, string Content, bool Withdrawn, int TableCount)> candidates,
+        string[] includeTerms,
+        int limit)
+    {
+        var scored = new List<SearchHitDto>(candidates.Count);
+        foreach (var (rel, info) in candidates)
+        {
+            double adjusted = info.Score;
+            if (includeTerms.Length > 0)
+            {
+                foreach (var t in includeTerms)
+                {
+                    if (info.Title.Contains(t, StringComparison.OrdinalIgnoreCase)) adjusted -= 3.0;
+                    else if (rel.Contains(t, StringComparison.OrdinalIgnoreCase)) adjusted -= 1.5;
+                }
+                int maxCooccur = ComputeMaxWindowDistinctTerms(info.Content, includeTerms, windowChars: 220);
+                if (maxCooccur >= 2)
+                    adjusted -= 4.5 * (maxCooccur - 1);
+            }
+
+            var snippets = BuildMultiWindowSnippets(info.Content, includeTerms);
+            scored.Add(new SearchHitDto(
+                rel,
+                info.Title,
+                info.Ext,
+                Math.Round(adjusted, 2),
+                string.Join(" … ", snippets),
+                snippets,
+                info.TableCount,
+                info.Withdrawn));
+        }
+
+        return scored
+            .OrderBy(x => x.Score)
+            .Take(limit)
+            .ToList();
+    }
+
+    private static int ComputeMaxWindowDistinctTerms(string content, string[] terms, int windowChars)
+    {
+        if (string.IsNullOrEmpty(content) || terms.Length < 2) return 0;
+        var hits = new List<(int Pos, int TermIdx)>();
+        for (int ti = 0; ti < terms.Length; ti++)
+        {
+            var term = terms[ti];
+            if (string.IsNullOrEmpty(term)) continue;
+            int idx = 0, perTerm = 0;
+            while (perTerm < 20 && idx < content.Length)
+            {
+                int found = content.IndexOf(term, idx, StringComparison.OrdinalIgnoreCase);
+                if (found < 0) break;
+                hits.Add((found, ti));
+                perTerm++;
+                idx = found + Math.Max(1, term.Length);
+            }
+        }
+        if (hits.Count < 2) return 0;
+        hits.Sort((a, b) => a.Pos.CompareTo(b.Pos));
+
+        int maxDistinct = 1;
+        var counts = new int[terms.Length];
+        int distinct = 0;
+        int left = 0;
+        for (int right = 0; right < hits.Count; right++)
+        {
+            if (counts[hits[right].TermIdx]++ == 0) distinct++;
+            while (hits[right].Pos - hits[left].Pos > windowChars)
+            {
+                if (--counts[hits[left].TermIdx] == 0) distinct--;
+                left++;
+            }
+            if (distinct > maxDistinct) maxDistinct = distinct;
+        }
+        return maxDistinct;
+    }
+
+    /// <summary>
+    /// 1~2 字短词及路径子串检索：支持标题/文件夹路径/正文混合命中、-排除词过滤，以及同段共现与标题密度加权排序
+    /// </summary>
+    private List<SearchHitDto> RunSubstringSearch(string[] terms, string[] excludeTerms, string dirFilter, int limit, bool useOr, bool includeWithdrawn, string extension)
+    {
+        using var conn = OpenPrimaryConnection(readOnly: true);
+        var cols = GetColumns(conn, "documents");
+        bool hasWithdrawn = cols.Contains("withdrawn");
+        bool hasTableCount = cols.Contains("table_count");
+
+        using var cmd = conn.CreateCommand();
+        var termClauses = new List<string>();
+        for (int i = 0; i < terms.Length; i++)
+        {
+            var p = $"$t{i}";
+            termClauses.Add($"(instr(lower(documents.title), lower({p})) > 0 OR instr(lower(documents.rel_path), lower({p})) > 0 OR instr(lower(documents.content), lower({p})) > 0)");
+            cmd.Parameters.AddWithValue(p, terms[i]);
+        }
+
+        var where = new StringBuilder("(" + string.Join(useOr ? " OR " : " AND ", termClauses) + ")");
+        for (int i = 0; i < excludeTerms.Length; i++)
+        {
+            var p = $"$ex{i}";
+            where.Append($" AND NOT (instr(lower(documents.title), lower({p})) > 0 OR instr(lower(documents.rel_path), lower({p})) > 0 OR instr(lower(documents.content), lower({p})) > 0)");
+            cmd.Parameters.AddWithValue(p, excludeTerms[i]);
+        }
+        if (!string.IsNullOrWhiteSpace(dirFilter))
+        {
+            where.Append(" AND instr(documents.rel_path, $dir) = 1");
+            cmd.Parameters.AddWithValue("$dir", dirFilter.Trim('/', '\\') + "/");
+        }
+        if (!includeWithdrawn && hasWithdrawn)
+            where.Append(" AND documents.withdrawn = 0");
+        AddExtensionFilter(cmd, where, extension);
+
+        string wCol = hasWithdrawn ? "documents.withdrawn" : "0";
+        string tcCol = hasTableCount ? "documents.table_count" : "-1";
+
+        cmd.CommandText = $"""
+            SELECT documents.rel_path, documents.title, COALESCE(documents.ext, ''),
+                   documents.content, {wCol}, {tcCol}
+            FROM documents
+            WHERE {where}
+            ORDER BY (instr(lower(documents.title), lower($t0)) > 0) DESC, length(documents.content) ASC
+            LIMIT $scanCap
+            """;
+        cmd.Parameters.AddWithValue("$scanCap", Math.Max(limit * 8, 200));
+
+        var scored = new List<SearchHitDto>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            var rel = r.GetString(0);
+            var title = r.GetString(1);
+            var ext = r.GetString(2);
+            var raw = r.IsDBNull(3) ? "" : r.GetString(3);
+            bool withdrawn = r.GetInt32(4) != 0;
+            int tc = r.GetInt32(5);
+            if (tc < 0) tc = CountTablesFast(raw);
+
+            double relevance = 0;
+            foreach (var term in terms)
+            {
+                if (title.Equals(term, StringComparison.OrdinalIgnoreCase)) relevance += 18.0;
+                else if (title.Contains(term, StringComparison.OrdinalIgnoreCase)) relevance += 10.0;
+                else if (rel.Contains(term, StringComparison.OrdinalIgnoreCase)) relevance += 5.0;
+                int bodyHits = CountOccurrencesBounded(raw, term, maxCount: 25);
+                relevance += Math.Log2(1 + bodyHits) * 2.5;
+            }
+            int maxCooccur = ComputeMaxWindowDistinctTerms(raw, terms, windowChars: 220);
+            if (maxCooccur >= 2) relevance += 4.5 * (maxCooccur - 1);
+
+            double bm25LikeScore = -Math.Round(Math.Max(1.0, relevance), 2);
+            var snippets = BuildMultiWindowSnippets(raw, terms);
+            scored.Add(new SearchHitDto(rel, title, ext, bm25LikeScore, string.Join(" … ", snippets), snippets, tc, withdrawn));
+        }
+
+        return scored
+            .OrderBy(x => x.Score)
+            .Take(limit)
+            .ToList();
+    }
+
+    private static void AddExtensionFilter(SqliteCommand cmd, StringBuilder where, string extension)
+    {
+        if (extension.Length == 0) return;
+        where.Append(" AND ltrim(lower(documents.ext), '.') = $ext");
+        cmd.Parameters.AddWithValue("$ext", extension);
+    }
+
+    /// <summary>
+    /// 同篇多处命中窗口抽取（最多 3 处不重叠高密度窗口，严格总长度封顶防拼凑全文，且支持 GIS / HEC-RAS 全大写高亮）
+    /// </summary>
+    public static List<string> BuildMultiWindowSnippets(string rawContent, IReadOnlyList<string> terms, int windowChars = AppConstants.DefaultSnippetWindowChars)
+    {
+        var cleanText = WhitespaceRegex.Replace(StripHeadingHashes(StripFrontmatter(rawContent ?? "")), " ").Trim();
+        if (string.IsNullOrEmpty(cleanText)) return [""];
+
+        var validTerms = terms.Where(t => !string.IsNullOrWhiteSpace(t)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (validTerms.Count == 0)
+        {
+            var head = cleanText.Length <= windowChars * 2 ? cleanText : cleanText[..(windowChars * 2)] + "…";
+            return [head];
+        }
+
+        // 收集所有命中区间并按窗口密度选最多 3 段不重叠区间
+        var hitPositions = new List<(int Pos, int Len, int TermIdx)>();
+        for (int ti = 0; ti < validTerms.Count; ti++)
+        {
+            var term = validTerms[ti];
+            int idx = 0;
+            while (idx < cleanText.Length && hitPositions.Count < 160)
+            {
+                int found = cleanText.IndexOf(term, idx, StringComparison.OrdinalIgnoreCase);
+                if (found < 0) break;
+                hitPositions.Add((found, term.Length, ti));
+                idx = found + Math.Max(1, term.Length);
+            }
+        }
+
+        if (hitPositions.Count == 0)
+        {
+            var head = cleanText.Length <= windowChars * 2 ? cleanText : cleanText[..(windowChars * 2)] + "…";
+            return [head];
+        }
+
+        hitPositions.Sort((a, b) => a.Pos.CompareTo(b.Pos));
+        var windows = new List<(int Start, int End, int DistinctTerms, int Density)>();
+        foreach (var h in hitPositions)
+        {
+            int wStart = Math.Max(0, h.Pos - windowChars);
+            int wEnd = Math.Min(cleanText.Length, h.Pos + h.Len + windowChars);
+            int density = 0;
+            long mask = 0;
+            foreach (var x in hitPositions)
+            {
+                if (x.Pos >= wStart && x.Pos < wEnd)
+                {
+                    density++;
+                    if (x.TermIdx < 63) mask |= 1L << x.TermIdx;
+                }
+            }
+            int distinctCount = System.Numerics.BitOperations.PopCount((ulong)mask);
+            windows.Add((wStart, wEnd, distinctCount, density));
+        }
+
+        // 优先展示同时覆盖最多不同关键词的段落，其次按密度选取不重叠区间
+        var chosenRanges = new List<(int Start, int End)>();
+        foreach (var cand in windows.OrderByDescending(w => w.DistinctTerms).ThenByDescending(w => w.Density).ThenBy(w => w.Start))
+        {
+            if (chosenRanges.Count >= AppConstants.MaxSnippetsPerDoc) break;
+            if (chosenRanges.Any(r => !(cand.End <= r.Start || cand.Start >= r.End)))
+                continue;
+            chosenRanges.Add((cand.Start, cand.End));
+        }
+        chosenRanges.Sort((a, b) => a.Start.CompareTo(b.Start));
+
+        var regexPattern = string.Join("|", validTerms.OrderByDescending(t => t.Length).Select(Regex.Escape));
+        var hlRegex = new Regex(regexPattern, RegexOptions.IgnoreCase);
+
+        var result = new List<string>();
+        int totalChars = 0;
+        foreach (var (start, end) in chosenRanges)
+        {
+            int allowedLen = Math.Min(end - start, AppConstants.MaxTotalSnippetCharsPerDoc - totalChars);
+            if (allowedLen <= 16) break;
+            var slice = cleanText.Substring(start, allowedLen);
+            totalChars += slice.Length;
+            var highlighted = hlRegex.Replace(slice, m => $"<<{m.Value}>>");
+            var prefix = start > 0 ? "…" : "";
+            var suffix = (start + allowedLen) < cleanText.Length ? "…" : "";
+            result.Add($"{prefix}{highlighted}{suffix}");
+        }
+
+        return result.Count > 0 ? result : [cleanText[..Math.Min(cleanText.Length, 120)]];
+    }
+
+    public List<TreeNodeDto> GetTree(string relPrefix = "", bool includeWithdrawn = false)
+    {
+        if (!CanReadDocuments) return [];
+        using var conn = OpenPrimaryConnection(readOnly: true);
+        var cols = GetColumns(conn, "documents");
+        var prefix = (relPrefix ?? "").Replace('\\', '/').Trim('/');
+        var needle = string.IsNullOrEmpty(prefix) ? "" : prefix + "/";
+
+        using var cmd = conn.CreateCommand();
+        var where = "instr(rel_path, $needle) = 1";
+        if (!includeWithdrawn && cols.Contains("withdrawn"))
+            where += " AND withdrawn = 0";
+        cmd.CommandText = $"SELECT rel_path FROM documents WHERE {where}";
+        cmd.Parameters.AddWithValue("$needle", needle);
+
+        var counts = new SortedDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        int offset = string.IsNullOrEmpty(prefix) ? 0 : prefix.Length + 1;
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            var rp = r.GetString(0);
+            if (rp.Length <= offset) continue;
+            var rest = rp[offset..];
+            var slash = rest.IndexOf('/');
+            if (slash > 0)
+            {
+                var childName = rest[..slash];
+                counts[childName] = counts.GetValueOrDefault(childName) + 1;
+            }
+        }
+
+        return counts
+            .Select(kv => new TreeNodeDto(kv.Key, kv.Value, string.IsNullOrEmpty(prefix) ? kv.Key : $"{prefix}/{kv.Key}"))
+            .ToList();
+    }
+
+    public List<FileRowDto> ListDirectory(string relPrefix = "", int limit = AppConstants.MaxListLimit, bool includeWithdrawn = false)
+    {
+        if (!CanReadDocuments) return [];
+        limit = Math.Clamp(limit, 1, AppConstants.MaxListLimit);
+        using var conn = OpenPrimaryConnection(readOnly: true);
+        var cols = GetColumns(conn, "documents");
+        bool hasW = cols.Contains("withdrawn");
+        bool hasTc = cols.Contains("table_count");
+
+        var prefix = (relPrefix ?? "").Replace('\\', '/').Trim('/');
+        var needle = string.IsNullOrEmpty(prefix) ? "" : prefix + "/";
+        int subStart = string.IsNullOrEmpty(prefix) ? 1 : prefix.Length + 2;
+
+        var cond = "instr(rel_path, $needle) = 1 AND instr(substr(rel_path, $sub), '/') = 0";
+        if (!includeWithdrawn && hasW) cond += " AND withdrawn = 0";
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"""
+            SELECT rel_path, title, COALESCE(ext,''), COALESCE(src_size,0), {(hasTc ? "table_count" : "0")}, {(hasW ? "withdrawn" : "0")}
+            FROM documents
+            WHERE rowid IN (SELECT rowid FROM documents WHERE {cond})
+            ORDER BY title
+            LIMIT $lim
+            """;
+        cmd.Parameters.AddWithValue("$needle", needle);
+        cmd.Parameters.AddWithValue("$sub", subStart);
+        cmd.Parameters.AddWithValue("$lim", limit);
+
+        var list = new List<FileRowDto>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            list.Add(new FileRowDto(r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt64(3), Math.Max(0, r.GetInt32(4)), r.GetInt32(5) != 0));
+        }
+        return list;
+    }
+
+    public List<FileRowDto> GetRecent(int limit = 50, bool includeWithdrawn = false)
+    {
+        if (!CanReadDocuments) return [];
+        limit = Math.Clamp(limit, 1, 100);
+        using var conn = OpenPrimaryConnection(readOnly: true);
+        var cols = GetColumns(conn, "documents");
+        bool hasW = cols.Contains("withdrawn");
+        bool hasTc = cols.Contains("table_count");
+        bool hasIdx = cols.Contains("indexed_at");
+
+        var cond = (!includeWithdrawn && hasW) ? "withdrawn = 0" : "1=1";
+        var order = hasIdx ? "COALESCE(indexed_at, '') DESC, rowid DESC" : "rowid DESC";
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"""
+            SELECT rel_path, title, COALESCE(ext,''), COALESCE(src_size,0), {(hasTc ? "table_count" : "0")}, {(hasW ? "withdrawn" : "0")}
+            FROM documents
+            WHERE {cond}
+            ORDER BY {order}
+            LIMIT $lim
+            """;
+        cmd.Parameters.AddWithValue("$lim", limit);
+
+        var list = new List<FileRowDto>();
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            list.Add(new FileRowDto(r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt64(3), Math.Max(0, r.GetInt32(4)), r.GetInt32(5) != 0));
+        }
+        return list;
+    }
+
+    public List<TableBlockDto>? ExtractTables(string relPath, bool includeWithdrawn = false)
+    {
+        if (!CanReadDocuments) return null;
+        var cleanRel = NormalizeRelPath(relPath);
+        if (string.IsNullOrEmpty(cleanRel)) return null;
+
+        using var conn = OpenPrimaryConnection(readOnly: true);
+        var cols = GetColumns(conn, "documents");
+        var cond = (!includeWithdrawn && cols.Contains("withdrawn"))
+            ? "rel_path = $r AND withdrawn = 0"
+            : "rel_path = $r";
+
+        // 兼容处理：调用方漏写 .md 后缀时自动尝试补 .md
+        string? matchedRel = ExecuteScalar(conn, $"SELECT rel_path FROM documents WHERE {cond}", ("$r", cleanRel)) as string;
+        if (matchedRel is null && !cleanRel.EndsWith(".md", StringComparison.OrdinalIgnoreCase))
+        {
+            matchedRel = ExecuteScalar(conn, $"SELECT rel_path FROM documents WHERE {cond}", ("$r", cleanRel + ".md")) as string;
+        }
+        if (matchedRel is null) return null;
+
+        string? text = null;
+        var mdFile = Profile.Mode == LibraryMode.MountedIndex ? SafeResolveMarkdownFile(matchedRel) : null;
+        if (mdFile is not null && File.Exists(mdFile))
+        {
+            try { text = File.ReadAllText(mdFile, Encoding.UTF8); } catch { }
+        }
+        if (text is null)
+        {
+            text = ExecuteScalar(conn, $"SELECT COALESCE(content, '') FROM documents WHERE {cond}", ("$r", matchedRel)) as string;
+        }
+        if (text is null) return null;
+
+        return ParseTablesFromMarkdown(StripFrontmatter(text), AppConstants.MaxTablesBytes);
+    }
+
+    public static List<TableBlockDto> ParseTablesFromMarkdown(string text, int maxBytes = AppConstants.MaxTablesBytes)
+    {
+        var rawFound = new List<(string Kind, string Context, string Markdown)>();
+        foreach (Match m in HtmlTableRegex.Matches(text))
+            rawFound.Add(("html", "", m.Value));
+
+        var lines = text.Replace("\r\n", "\n").Split('\n');
+        string context = "";
+        int i = 0;
+        while (i < lines.Length)
+        {
+            var line = lines[i];
+            if (line.TrimStart().StartsWith('#'))
+                context = line.Trim();
+            if (line.Contains('|') && i + 1 < lines.Length && SepLineRegex.IsMatch(lines[i + 1]))
+            {
+                var block = new List<string> { line, lines[i + 1] };
+                int j = i + 2;
+                while (j < lines.Length && !string.IsNullOrWhiteSpace(lines[j]) && lines[j].Contains('|'))
+                {
+                    block.Add(lines[j]);
+                    j++;
+                }
+                rawFound.Add(("gfm", context, string.Join("\n", block)));
+                i = j;
+                continue;
+            }
+            i++;
+        }
+
+        var result = new List<TableBlockDto>();
+        int total = 0;
+        int idx = 1;
+        foreach (var item in rawFound)
+        {
+            if (total + item.Markdown.Length > maxBytes)
+            {
+                var cut = item.Markdown[..Math.Max(0, maxBytes - total)];
+                result.Add(new TableBlockDto(idx++, item.Kind, item.Context, cut, Truncated: true));
+                break;
+            }
+            result.Add(new TableBlockDto(idx++, item.Kind, item.Context, item.Markdown, Truncated: false));
+            total += item.Markdown.Length;
+        }
+        return result;
+    }
+
+    public static int CountTablesFast(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return 0;
+        int count = HtmlTableRegex.Matches(text).Count;
+        var lines = text.Replace("\r\n", "\n").Split('\n');
+        for (int i = 0; i + 1 < lines.Length; i++)
+        {
+            if (lines[i].Contains('|') && SepLineRegex.IsMatch(lines[i + 1]))
+            {
+                count++;
+                i += 2;
+                while (i < lines.Length && !string.IsNullOrWhiteSpace(lines[i]) && lines[i].Contains('|'))
+                    i++;
+            }
+        }
+        return count;
+    }
+
+    // ---------------- 审计日志与资料缺口统计 ----------------
+
+    public void RecordAudit(string ip, string name, string api, int status, string query = "", string dir = "", int count = 0, bool fallback = false)
+    {
+        var now = DateTime.Now;
+        var ts = now.ToString("yyyy-MM-dd HH:mm:ss");
+        // 1) 按天写 JSONL 归档（最多保留 30 天）
+        try
+        {
+            var payload = new Dictionary<string, object?>
+            {
+                ["ts"] = ts,
+                ["ip"] = ip,
+                ["name"] = string.IsNullOrWhiteSpace(name) ? "-" : name,
+                ["api"] = api,
+                ["status"] = status,
+                ["count"] = count
+            };
+            if (!string.IsNullOrEmpty(query))
+            {
+                payload["q"] = query;
+                payload["dir"] = dir ?? "";
+                payload["fallback"] = fallback;
+            }
+            var line = JsonSerializer.Serialize(payload) + "\n";
+            var logDir = Path.GetDirectoryName(_accessLogPath)!;
+            var dailyPath = Path.Combine(logDir, $"access_log-{now:yyyyMMdd}.jsonl");
+            lock (_jsonlLock)
+            {
+                Directory.CreateDirectory(logDir);
+                File.AppendAllText(dailyPath, line, Encoding.UTF8);
+            }
+        }
+        catch { }
+
+        // 2) 写结构化 SQLite 审计表供工作台秒级可视化
+        try
+        {
+            using var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = _adminDbPath }.ToString());
+            conn.Open();
+            ExecuteNonQuery(conn, """
+                INSERT INTO audit_events (ts, ip, name, api, status, q, dir, count, fallback)
+                VALUES ($ts, $ip, $nm, $api, $st, $q, $dir, $cnt, $fb)
+                """,
+                ("$ts", ts), ("$ip", ip), ("$nm", string.IsNullOrWhiteSpace(name) ? "-" : name),
+                ("$api", api), ("$st", status), ("$q", query ?? ""), ("$dir", dir ?? ""),
+                ("$cnt", count), ("$fb", fallback ? 1 : 0));
+        }
+        catch { }
+
+        var tickNow = Environment.TickCount64;
+        var lastTick = Interlocked.Read(ref _lastAuditPruneTicks);
+        if (lastTick == 0 || tickNow - lastTick >= 3_600_000)
+        {
+            if (Interlocked.CompareExchange(ref _lastAuditPruneTicks, tickNow, lastTick) == lastTick)
+                PruneOldAuditRecords(AppConstants.AuditRetainDays);
+        }
+    }
+
+    public int PruneOldAuditRecords(int retainDays = AppConstants.AuditRetainDays)
+    {
+        retainDays = Math.Clamp(retainDays, 1, 365);
+        int deletedRows = 0;
+        var cutoff = DateTime.Now.Date.AddDays(-(retainDays - 1)).ToString("yyyy-MM-dd 00:00:00");
+        try
+        {
+            using var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = _adminDbPath }.ToString());
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM audit_events WHERE ts < $cutoff";
+            cmd.Parameters.AddWithValue("$cutoff", cutoff);
+            deletedRows = cmd.ExecuteNonQuery();
+        }
+        catch { }
+
+        try
+        {
+            var logDir = Path.GetDirectoryName(_accessLogPath);
+            if (!string.IsNullOrEmpty(logDir) && Directory.Exists(logDir))
+            {
+                var fileCutoffUtc = DateTime.UtcNow.AddDays(-retainDays);
+                foreach (var file in Directory.EnumerateFiles(logDir, "access_log*.jsonl"))
+                {
+                    try
+                    {
+                        if (File.GetLastWriteTimeUtc(file) < fileCutoffUtc)
+                            File.Delete(file);
+                    }
+                    catch { }
+                }
+            }
+        }
+        catch { }
+
+        Interlocked.Exchange(ref _lastAuditPruneTicks, Environment.TickCount64);
+        return deletedRows;
+    }
+
+    public AuditQueryResult QueryAudit(AuditQueryFilter filter)
+    {
+        var events = new List<AuditEventDto>();
+        var denied = new List<AuditEventDto>();
+        var zeroHits = new List<ZeroHitTermDto>();
+        var visitors = new List<string>();
+        int totalCount = 0;
+
+        var today = DateTime.Now.Date;
+        var earliestDate = today.AddDays(-(AppConstants.AuditRetainDays - 1));
+        DateTime startDate = (filter.Range ?? "7d").Trim().ToLowerInvariant() switch
+        {
+            "today" or "1d" => today,
+            "3d" => today.AddDays(-2),
+            "7d" => today.AddDays(-6),
+            "30d" => earliestDate,
+            "custom" => DateTime.TryParse(filter.FromDate, out var fd) ? (fd.Date < earliestDate ? earliestDate : fd.Date) : today.AddDays(-6),
+            _ => today.AddDays(-6)
+        };
+        DateTime endDate = (filter.Range ?? "").Equals("custom", StringComparison.OrdinalIgnoreCase) &&
+                           DateTime.TryParse(filter.ToDate, out var td)
+            ? td.Date
+            : today;
+        if (endDate < startDate) endDate = startDate;
+        var fromTs = startDate.ToString("yyyy-MM-dd 00:00:00");
+        var toTs = endDate.ToString("yyyy-MM-dd 23:59:59");
+        var earliestTs = earliestDate.ToString("yyyy-MM-dd 00:00:00");
+
+        int pageSize = Math.Clamp(filter.PageSize, 10, 200);
+        int page = Math.Max(1, filter.Page);
+        int offset = (page - 1) * pageSize;
+
+        try
+        {
+            using var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = _adminDbPath, Mode = SqliteOpenMode.ReadOnly }.ToString());
+            conn.Open();
+
+            var clauses = new List<string> { "ts >= $fromTs", "ts <= $toTs" };
+            var parameters = new List<(string Name, object Value)>
+            {
+                ("$fromTs", fromTs),
+                ("$toTs", toTs),
+                ("$earliestTs", earliestTs)
+            };
+
+            if (filter.IncludeDenied)
+            {
+                clauses.Add("(api = '/api/search' OR status >= 400)");
+            }
+            else
+            {
+                clauses.Add("api = '/api/search' AND status < 400");
+            }
+
+            if (!string.IsNullOrWhiteSpace(filter.Visitor))
+            {
+                clauses.Add("name LIKE $visitor ESCAPE '\\'");
+                parameters.Add(("$visitor", $"%{EscapeLikePattern(filter.Visitor.Trim())}%"));
+            }
+
+            if (filter.IncludeDenied && !string.IsNullOrWhiteSpace(filter.Ip))
+            {
+                clauses.Add("ip LIKE $ip ESCAPE '\\'");
+                parameters.Add(("$ip", $"%{EscapeLikePattern(filter.Ip.Trim())}%"));
+            }
+
+            if (!string.IsNullOrWhiteSpace(filter.QueryText))
+            {
+                clauses.Add("(q LIKE $qt ESCAPE '\\' OR api LIKE $qt ESCAPE '\\')");
+                parameters.Add(("$qt", $"%{EscapeLikePattern(filter.QueryText.Trim())}%"));
+            }
+
+            switch ((filter.HitFilter ?? "all").Trim().ToLowerInvariant())
+            {
+                case "hits":
+                    clauses.Add("api = '/api/search' AND status < 400 AND count > 0");
+                    break;
+                case "zero":
+                    clauses.Add("api = '/api/search' AND status < 400 AND count = 0");
+                    break;
+            }
+
+            if (filter.IncludeDenied)
+            {
+                switch ((filter.StatusFilter ?? "all").Trim().ToLowerInvariant())
+                {
+                    case "ok":
+                        clauses.Add("status < 400");
+                        break;
+                    case "denied":
+                    case "error":
+                        clauses.Add("status >= 400");
+                        break;
+                }
+            }
+
+            var whereSql = string.Join(" AND ", clauses);
+
+            using (var cntCmd = conn.CreateCommand())
+            {
+                cntCmd.CommandText = $"SELECT COUNT(*) FROM audit_events WHERE {whereSql}";
+                foreach (var (pn, pv) in parameters) cntCmd.Parameters.AddWithValue(pn, pv);
+                totalCount = Convert.ToInt32(cntCmd.ExecuteScalar() ?? 0);
+            }
+
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = $"SELECT id, ts, ip, name, api, status, q, dir, count, fallback FROM audit_events WHERE {whereSql} ORDER BY id DESC LIMIT $lim OFFSET $off";
+                foreach (var (pn, pv) in parameters) cmd.Parameters.AddWithValue(pn, pv);
+                cmd.Parameters.AddWithValue("$lim", pageSize);
+                cmd.Parameters.AddWithValue("$off", offset);
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    events.Add(new AuditEventDto(
+                        r.GetInt64(0),
+                        r.GetString(1),
+                        filter.IncludeDenied ? r.GetString(2) : "",
+                        r.GetString(3),
+                        r.GetString(4),
+                        r.GetInt32(5),
+                        r.GetString(6),
+                        r.GetString(7),
+                        r.GetInt32(8),
+                        r.GetInt32(9) != 0));
+                }
+            }
+
+            using (var visCmd = conn.CreateCommand())
+            {
+                visCmd.CommandText = "SELECT DISTINCT name FROM audit_events WHERE ts >= $earliestTs AND name <> '-' AND name <> '' ORDER BY name LIMIT 200";
+                visCmd.Parameters.AddWithValue("$earliestTs", earliestTs);
+                using var r = visCmd.ExecuteReader();
+                while (r.Read()) visitors.Add(r.GetString(0));
+            }
+
+            if (filter.IncludeDenied)
+            {
+                using var dCmd = conn.CreateCommand();
+                dCmd.CommandText = "SELECT id, ts, ip, name, api, status, q, dir, count, fallback FROM audit_events WHERE ts >= $earliestTs AND status IN (401, 403, 429) ORDER BY id DESC LIMIT 40";
+                dCmd.Parameters.AddWithValue("$earliestTs", earliestTs);
+                using var r = dCmd.ExecuteReader();
+                while (r.Read())
+                    denied.Add(new AuditEventDto(r.GetInt64(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetInt32(5), r.GetString(6), r.GetString(7), r.GetInt32(8), r.GetInt32(9) != 0));
+            }
+
+            using (var zCmd = conn.CreateCommand())
+            {
+                zCmd.CommandText = """
+                    SELECT q, COUNT(*) AS misses, MAX(ts) AS last_ts
+                    FROM audit_events
+                    WHERE ts >= $fromTs AND ts <= $toTs AND api = '/api/search' AND status = 200 AND count = 0 AND q <> ''
+                    GROUP BY q
+                    ORDER BY misses DESC, last_ts DESC
+                    LIMIT 25
+                    """;
+                zCmd.Parameters.AddWithValue("$fromTs", fromTs);
+                zCmd.Parameters.AddWithValue("$toTs", toTs);
+                using var r = zCmd.ExecuteReader();
+                while (r.Read())
+                    zeroHits.Add(new ZeroHitTermDto(r.GetString(0), r.GetInt32(1), r.GetString(2)));
+            }
+        }
+        catch { }
+
+        return new AuditQueryResult(events, totalCount, visitors, denied, zeroHits);
+    }
+
+    public (List<AuditEventDto> RecentEvents, List<AuditEventDto> DeniedEvents, List<ZeroHitTermDto> ZeroHitTerms) GetAuditSummary(int limit = 80)
+    {
+        var res = QueryAudit(new AuditQueryFilter(Range: "30d", Page: 1, PageSize: limit, IncludeDenied: true));
+        return (res.Events, res.DeniedEvents, res.ZeroHitTerms);
+    }
+
+    private static string EscapeLikePattern(string s)
+        => (s ?? "").Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+
+    // ---------------- 工具辅助 ----------------
+
+    public string? SafeResolveMarkdownFile(string relPath)
+    {
+        if (string.IsNullOrWhiteSpace(MarkdownRootDir) || !Directory.Exists(MarkdownRootDir))
+            return null;
+        var parts = (relPath ?? "").Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0 || parts.Any(p => p is "." or ".." || p.Contains(':')))
+            return null;
+
+        try
+        {
+            var rootFull = Path.GetFullPath(MarkdownRootDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var combined = Path.GetFullPath(Path.Combine([rootFull, .. parts]));
+            if (!combined.StartsWith(rootFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                return null;
+            if (File.Exists(combined)) return combined;
+            if (!combined.EndsWith(".md", StringComparison.OrdinalIgnoreCase) && File.Exists(combined + ".md"))
+                return combined + ".md";
+            return combined;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static string NormalizeRelPath(string raw)
+    {
+        var parts = (raw ?? "").Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return string.Join("/", parts.Where(p => p != "." && p != ".."));
+    }
+
+    public static string StripFrontmatter(string text)
+    {
+        if (string.IsNullOrEmpty(text) || !text.StartsWith("---")) return text ?? "";
+        var lines = text.Split('\n');
+        for (int i = 1; i < Math.Min(lines.Length, 35); i++)
+        {
+            if (lines[i].Trim() == "---")
+                return string.Join("\n", lines[(i + 1)..]).TrimStart('\r', '\n');
+        }
+        return text;
+    }
+
+    private static string StripHeadingHashes(string text)
+        => Regex.Replace(text, @"(^|\s)#{1,6}\s+", " ");
+
+    private static int CountOccurrencesBounded(string haystack, string needle, int maxCount)
+    {
+        if (string.IsNullOrEmpty(haystack) || string.IsNullOrEmpty(needle)) return 0;
+        int count = 0, idx = 0;
+        while (count < maxCount && (idx = haystack.IndexOf(needle, idx, StringComparison.OrdinalIgnoreCase)) >= 0)
+        {
+            count++;
+            idx += needle.Length;
+        }
+        return count;
+    }
+
+    private static bool HasTable(SqliteConnection conn, string tableName)
+        => ExecuteScalar(conn, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=$n", ("$n", tableName)) is not null;
+
+    private static HashSet<string> GetColumns(SqliteConnection conn, string tableName)
+    {
+        var cols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"PRAGMA table_info({tableName})";
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) cols.Add(r.GetString(1));
+        return cols;
+    }
+
+    private static object? ExecuteScalar(SqliteConnection conn, string sql, params (string Name, object Value)[] parameters)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        foreach (var (name, val) in parameters) cmd.Parameters.AddWithValue(name, val);
+        return cmd.ExecuteScalar();
+    }
+
+    private static int ExecuteNonQuery(SqliteConnection conn, string sql, params (string Name, object Value)[] parameters)
+        => ExecuteNonQuery(conn, null, sql, parameters);
+
+    private static int ExecuteNonQuery(SqliteConnection conn, SqliteTransaction? transaction, string sql, params (string Name, object Value)[] parameters)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = sql;
+        foreach (var (name, val) in parameters) cmd.Parameters.AddWithValue(name, val);
+        return cmd.ExecuteNonQuery();
+    }
+
+    public void Dispose()
+    {
+        lock (_writeLock)
+        {
+            _disposed = true;
+            InvalidateShortCache();
+        }
+    }
+
+    private void InvalidateShortCache()
+    {
+        Interlocked.Increment(ref _searchVersion);
+        _shortCache.Clear();
+    }
+}

@@ -1,0 +1,644 @@
+import React, { useState } from 'react';
+import {
+  Plus,
+  Database,
+  RefreshCw,
+  Square,
+  Trash2,
+  AlertTriangle,
+  CheckCircle2,
+  FolderOpen,
+  X
+} from 'lucide-react';
+import { AdminDashboard, apiFetch, DashboardLibraryItem, getEffectiveShareScope, LibraryProfile, pickNativePath } from '../api';
+
+interface Props {
+  dashboard: AdminDashboard;
+  onRefresh: () => void;
+  onNotify: (msg: string) => void;
+}
+
+const REASON_LABELS: Record<string, string> = {
+  password_protected: '文档带打开口令（加密锁）',
+  no_office: '本机未检测到可用 WPS/Word COM',
+  no_reader: '透明加密 PDF 需安装 Adobe Acrobat',
+  no_ocr: '扫描件 PDF（本机缺少中文 OCR 包）',
+  no_text_layer: '空白或纯图形 PDF（无有效文字）',
+  timeout: '单篇解析超过 120 秒超时',
+  unreadable: '源文件无法读取或为 0 字节',
+  empty_text: '文档未提取出有效正文',
+};
+
+const SCOPE_LABELS: Record<LibraryProfile['scope'], string> = {
+  LocalOnly: '仅本机自用',
+  Department: '部门共享',
+  People: '仅指定同事可查',
+  Lan: '单位内网全员可查',
+};
+
+export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify }) => {
+  const [editing, setEditing] = useState<LibraryProfile | null>(null);
+  const [folderInput, setFolderInput] = useState('');
+  const [dbInspect, setDbInspect] = useState<{ count: number; hint: string; error: string } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [expandedFailures, setExpandedFailures] = useState<Record<string, boolean>>({});
+
+  const isAdmin = dashboard.account?.isAdmin ?? true;
+  const anyBuilding = dashboard.libraries.some((l) => l.progress.phase === 'converting');
+  const hasLibraries = dashboard.libraries.length > 0;
+
+  const openNewModal = (mode: 'SourceFolders' | 'MountedIndex') => {
+    setDbInspect(null);
+    setFolderInput('');
+    const defaultScope: LibraryProfile['scope'] = !isAdmin
+      ? (dashboard.config.defaultScope === 'LocalOnly' ? 'LocalOnly' : 'Department')
+      : dashboard.config.defaultScope;
+    setEditing({
+      id: '',
+      name:
+        mode === 'MountedIndex'
+          ? `${dashboard.config.ownerName}的既有知识库`
+          : `${dashboard.config.ownerName}的资料库`,
+      mode,
+      dataDir: '',
+      sourceFolders: [],
+      mountedIndexDbPath: '',
+      mountedMarkdownDir: '',
+      enabled: true,
+      scope: defaultScope,
+      useCustomAccess: false,
+      customAllowedPeers: [],
+    });
+  };
+
+  const inspectDbPath = async (dbPath: string) => {
+    if (!dbPath.trim()) {
+      setDbInspect(null);
+      return;
+    }
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        detectedMarkdownDir: string;
+        docCount: number;
+        hint: string;
+        error: string;
+      }>('/api/v2/admin/inspect-index-db', {
+        method: 'POST',
+        body: JSON.stringify({ dbPath }),
+      });
+      setDbInspect({ count: res.docCount, hint: res.hint, error: res.error });
+      if (res.ok && res.detectedMarkdownDir && editing && !editing.mountedMarkdownDir) {
+        setEditing((prev) => (prev ? { ...prev, mountedMarkdownDir: res.detectedMarkdownDir } : null));
+      }
+    } catch (err: any) {
+      setDbInspect({ count: 0, hint: '', error: err.message });
+    }
+  };
+
+  const handleBrowseSourceFolder = async () => {
+    const picked = await pickNativePath('folder', '选择要纳入知识库的文档文件夹（自动排除 Excel/CSV）');
+    if (picked && editing) {
+      if (!editing.sourceFolders.includes(picked)) {
+        setEditing({ ...editing, sourceFolders: [...editing.sourceFolders, picked] });
+      }
+    }
+  };
+
+  const handleBrowseIndexDb = async () => {
+    const picked = await pickNativePath('db', '选择已有的个人知识库 index.db / library.db 文件');
+    if (picked && editing) {
+      setEditing({ ...editing, mountedIndexDbPath: picked });
+      inspectDbPath(picked);
+    }
+  };
+
+  const handleBrowseMarkdownDir = async () => {
+    const picked = await pickNativePath('folder', '选择对应的 markdown 文件夹');
+    if (picked && editing) {
+      setEditing({ ...editing, mountedMarkdownDir: picked });
+    }
+  };
+
+  const saveLibrary = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editing) return;
+    setSaving(true);
+    try {
+      await apiFetch('/api/v2/admin/libraries/save', {
+        method: 'POST',
+        body: JSON.stringify(editing),
+      });
+      onNotify(
+        editing.mode === 'MountedIndex'
+          ? '已保存挂载配置，索引进度可在知识库列表查看'
+          : '知识库保存成功，已启动增量扫描与实时监听'
+      );
+      setEditing(null);
+      onRefresh();
+    } catch (err: any) {
+      onNotify(err.message || '保存失败');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const toggleScan = async (action: 'start' | 'stop') => {
+    try {
+      await apiFetch('/api/v2/admin/libraries/scan', {
+        method: 'POST',
+        body: JSON.stringify({ action }),
+      });
+      onNotify(action === 'stop' ? '已请求停止扫描' : '已触发立即增量扫描');
+      onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '更改扫描状态失败');
+    }
+  };
+
+  const pruneGone = async (item: DashboardLibraryItem) => {
+    if (!confirm(`确定要从库「${item.profile.name}」中清理 ${item.progress.goneDocs} 篇源文件已移除的索引副本吗？`)) {
+      return;
+    }
+    const res = await apiFetch<{ removed: number }>('/api/v2/admin/libraries/prune', {
+      method: 'POST',
+      body: JSON.stringify({ libId: item.profile.id }),
+    });
+    onNotify(`已清理 ${res.removed} 篇缺失源文件的记录`);
+    onRefresh();
+  };
+
+  const removeLibrary = async (item: DashboardLibraryItem) => {
+    if (
+      !confirm(
+        `确定从工作台中移除知识库「${item.profile.name}」吗？（不会删除你的任何原始办公文档或原有 index.db）`
+      )
+    ) {
+      return;
+    }
+    await apiFetch('/api/v2/admin/libraries/delete', {
+      method: 'POST',
+      body: JSON.stringify({ id: item.profile.id }),
+    });
+    onNotify('已移除知识库配置');
+    onRefresh();
+  };
+
+  const handleFailureAction = async (libId: string, action: 'retry' | 'retry-all' | 'ignore', relPath?: string) => {
+    await apiFetch('/api/v2/admin/libraries/failures', {
+      method: 'POST',
+      body: JSON.stringify({ libId, action, relPath }),
+    });
+    onNotify(action === 'ignore' ? '已忽略该条异常文件' : '已重新加入转换队列');
+    onRefresh();
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+        <div>
+          <h2 className="text-xl font-semibold text-slate-900 dark:text-zinc-100">
+            {hasLibraries ? '我的知识库' : '创建第一个知识库'}
+          </h2>
+          <p className="mt-1 max-w-xl text-sm leading-relaxed text-slate-600 dark:text-zinc-400">
+            {hasLibraries
+              ? '在这里管理文档目录、更新索引和设置各库的共享范围。'
+              : isAdmin
+                ? '选择存放 Word、PPT、PDF 或 Markdown 的目录。已有索引文件时，可以直接挂载。'
+                : '选择存放 Word、PPT、PDF 或 Markdown 的办公文档文件夹，系统自动建立可检索资料库（不改动原文件）。'}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => openNewModal('SourceFolders')}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xs hover:bg-blue-700"
+          >
+            <Plus className="h-4 w-4" />
+            选择文件夹建库
+          </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => openNewModal('MountedIndex')}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
+            >
+              <Database className="h-4 w-4" />
+              挂载已有知识库
+            </button>
+          )}
+          {hasLibraries && (
+          <button
+            type="button"
+            onClick={() => toggleScan(anyBuilding ? 'stop' : 'start')}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition ${
+              anyBuilding
+                ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200'
+            }`}
+          >
+            {anyBuilding ? <Square className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />}
+            {anyBuilding ? '停止扫描' : '立即扫描更新'}
+          </button>
+          )}
+        </div>
+      </div>
+
+      {/* 库卡片列表 */}
+      <div className="space-y-4">
+        {dashboard.libraries.map((item) => {
+          const { profile, progress, failures } = item;
+          const isBuilding = progress.phase === 'converting';
+          const totalWork = progress.convertedThisRun + progress.pendingDocs;
+          const pct = isBuilding && totalWork > 0 ? Math.min(98, Math.round((progress.convertedThisRun / totalWork) * 100)) : 100;
+          const showFails = !!expandedFailures[profile.id];
+
+          return (
+            <div
+              key={profile.id}
+              className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="break-words text-base font-semibold text-slate-900 dark:text-zinc-100">{profile.name}</h3>
+                    <span
+                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                        profile.mode === 'MountedIndex'
+                          ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                          : 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
+                      }`}
+                    >
+                      {profile.mode === 'MountedIndex' ? '挂载既有 index.db' : '源目录自动转换'}
+                    </span>
+                    <span className="text-xs font-medium text-slate-500">
+                      共 <strong className="text-slate-900 dark:text-zinc-100">{progress.visibleDocs}</strong> 篇可检索
+                    </span>
+                  </div>
+                  <p className="mt-1 text-xs font-medium text-slate-700 dark:text-zinc-300">{SCOPE_LABELS[getEffectiveShareScope(profile, dashboard)]}</p>
+                  <p className="mt-1 text-xs text-slate-500">{item.mountNote}</p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {progress.goneDocs > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => pruneGone(item)}
+                      className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100"
+                    >
+                      清理缺失源 ({progress.goneDocs} 篇)
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDbInspect(null);
+                      setEditing({ ...profile });
+                    }}
+                    className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-200"
+                  >
+                    修改配置
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => removeLibrary(item)}
+                    className="rounded-lg border border-slate-200 p-1.5 text-slate-400 hover:border-rose-200 hover:text-rose-600 dark:border-zinc-700"
+                    title="移除该库配置"
+                    aria-label="移除该库配置"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+
+              {/* 实时建库进度条 */}
+              {isBuilding && (
+                <div className="mt-4 rounded-xl bg-blue-50/70 p-3.5 dark:bg-blue-950/30">
+                  <div className="mb-1.5 flex items-center justify-between text-xs">
+                    <span className="font-medium text-blue-800 dark:text-blue-300">
+                      正在解析：{progress.currentFile || '扫描中…'}
+                    </span>
+                    <span className="text-blue-700 dark:text-blue-300">
+                      本轮已转 {progress.convertedThisRun} 篇 · 剩余 {progress.pendingDocs} 篇（预计{' '}
+                      {Math.max(1, Math.round(progress.etaSeconds / 60))} 分钟）
+                    </span>
+                  </div>
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-blue-200/70 dark:bg-blue-900/50">
+                    <div className="h-full rounded-full bg-blue-600 transition-all" style={{ width: `${pct}%` }} />
+                  </div>
+                </div>
+              )}
+
+              {/* 路径信息 */}
+              <div className="mt-3.5 break-all rounded-xl bg-slate-50/80 p-3 text-xs text-slate-600 dark:bg-zinc-800/50 dark:text-zinc-300">
+                {profile.mode === 'MountedIndex' ? (
+                  <div className="space-y-1 font-mono">
+                    <div>索引文件：{profile.mountedIndexDbPath || '（直接由 Markdown 目录生成）'}</div>
+                    <div>Markdown 目录：{profile.mountedMarkdownDir || item.markdownRootDir || '—'}</div>
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    <div className="font-medium text-slate-500">已监控的源文档目录（实时监听明文改动）：</div>
+                    {profile.sourceFolders.map((f, fi) => (
+                      <div key={fi} className="font-mono text-slate-700 dark:text-zinc-200">
+                        • {f}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* 状态脚注与转换异常抽屉 */}
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+                <div className="flex items-center gap-3">
+                  <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    上次同步：{progress.lastScanAt || '刚刚'}
+                  </span>
+                  {progress.withdrawnDocs > 0 && <span>已撤回目录保留：{progress.withdrawnDocs} 篇</span>}
+                </div>
+
+                {failures.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setExpandedFailures((p) => ({ ...p, [profile.id]: !p[profile.id] }))
+                    }
+                    className="inline-flex items-center gap-1 font-medium text-amber-600 hover:underline"
+                  >
+                    <AlertTriangle className="h-3.5 w-3.5" />
+                    {failures.length} 篇文档未成功转换（点击{showFails ? '收起' : '查看原因与重试'}）
+                  </button>
+                )}
+              </div>
+
+              {showFails && failures.length > 0 && (
+                <div className="mt-3 overflow-hidden rounded-xl border border-amber-200/80 bg-amber-50/30 dark:border-amber-900/50 dark:bg-amber-950/10">
+                  <div className="flex items-center justify-between border-b border-amber-200/60 px-4 py-2 text-xs">
+                    <span className="font-semibold text-amber-900 dark:text-amber-200">转换异常明细</span>
+                    <button
+                      type="button"
+                      onClick={() => handleFailureAction(profile.id, 'retry-all')}
+                      className="font-medium text-blue-600 hover:underline"
+                    >
+                      全部重新尝试
+                    </button>
+                  </div>
+                  <div className="max-h-60 divide-y divide-amber-100 overflow-y-auto px-4 text-xs dark:divide-zinc-800">
+                    {failures.map((f, fi) => (
+                      <div key={fi} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate font-mono text-slate-800 dark:text-zinc-200">{f.relPath}</div>
+                          <div className="text-amber-700 dark:text-amber-400">
+                            原因：{REASON_LABELS[f.reason] || f.reason}（已试 {f.attempts} 次 · {f.lastTry}）
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          {f.sourcePath && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                apiFetch('/api/v2/admin/open-local', {
+                                  method: 'POST',
+                                  body: JSON.stringify({ fullPath: f.sourcePath, reveal: true }),
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-slate-600 hover:bg-slate-50"
+                            >
+                              <FolderOpen className="h-3 w-3" />
+                              定位
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleFailureAction(profile.id, 'retry', f.relPath)}
+                            className="rounded border border-blue-200 bg-white px-2 py-1 text-blue-600 hover:bg-blue-50"
+                          >
+                            重试
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleFailureAction(profile.id, 'ignore', f.relPath)}
+                            className="rounded border border-slate-200 bg-white px-2 py-1 text-slate-500 hover:bg-slate-50"
+                          >
+                            忽略
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* 新建 / 编辑 / 挂载已有 index.db 模态框 */}
+      {editing && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[1px]">
+          <form
+            onSubmit={saveLibrary}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="edit-library-title"
+            className="max-h-full w-full max-w-xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl sm:p-6 dark:border-zinc-800 dark:bg-zinc-900"
+          >
+            <div className="mb-4 flex items-center justify-between">
+              <h3 id="edit-library-title" className="text-base font-semibold text-slate-900 dark:text-zinc-100">
+                {editing.id ? '编辑知识库配置' : editing.mode === 'MountedIndex' ? '挂载已有知识库' : '选择文件夹建库'}
+              </h3>
+              <button
+                type="button"
+                aria-label="关闭知识库配置"
+                onClick={() => setEditing(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="space-y-4 text-sm">
+              <div>
+                <label htmlFor="library-name" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                  知识库名称（同事在列表里看到的名称）
+                </label>
+                <input
+                  type="text"
+                  id="library-name"
+                  required
+                  value={editing.name}
+                  onChange={(e) => setEditing({ ...editing, name: e.target.value })}
+                  className="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-sm focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
+                />
+              </div>
+
+              {editing.mode === 'MountedIndex' ? (
+                <>
+                  <div>
+                    <label htmlFor="library-index-path" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                      已有知识库索引文件路径（index.db / library.db）
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        id="library-index-path"
+                        value={editing.mountedIndexDbPath}
+                        onChange={(e) => setEditing({ ...editing, mountedIndexDbPath: e.target.value })}
+                        onBlur={(e) => inspectDbPath(e.target.value)}
+                        placeholder="例如：E:\Jeff-KB\index.db"
+                        className="min-w-0 flex-1 rounded-xl border border-slate-200 px-3.5 py-2 font-mono text-xs focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleBrowseIndexDb}
+                        className="rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-medium hover:bg-slate-50 dark:border-zinc-700"
+                      >
+                        浏览选择…
+                      </button>
+                    </div>
+                    {dbInspect && (
+                      <div
+                        className={`mt-2 rounded-lg p-2.5 text-xs ${
+                          dbInspect.error
+                            ? 'bg-rose-50 text-rose-700'
+                            : 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                        }`}
+                      >
+                        {dbInspect.error || dbInspect.hint}
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <label htmlFor="library-markdown-path" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                      对应的 Markdown 文件夹路径（用于提取文档内表格及监听新增 .md）
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        id="library-markdown-path"
+                        value={editing.mountedMarkdownDir}
+                        onChange={(e) => setEditing({ ...editing, mountedMarkdownDir: e.target.value })}
+                        placeholder="选完 index.db 会自动探测同级 markdown/ 目录，也可手动指定"
+                        className="min-w-0 flex-1 rounded-xl border border-slate-200 px-3.5 py-2 font-mono text-xs focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleBrowseMarkdownDir}
+                        className="rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-medium hover:bg-slate-50 dark:border-zinc-700"
+                      >
+                        选择目录…
+                      </button>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div>
+                  <div className="mb-1 flex items-center justify-between">
+                    <label htmlFor="library-source-path" className="text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                      要纳入共享检索的文档文件夹（可多选，不移动/不修改任何源文件）
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handleBrowseSourceFolder}
+                      className="text-xs font-semibold text-blue-600 hover:underline"
+                    >
+                      + 浏览添加文件夹
+                    </button>
+                  </div>
+
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      id="library-source-path"
+                      value={folderInput}
+                      onChange={(e) => setFolderInput(e.target.value)}
+                      placeholder="也可直接粘贴本机文件夹路径后点右侧添加，如 D:\2026年工作\成果报告"
+                      className="min-w-0 flex-1 rounded-xl border border-slate-200 px-3 py-1.5 font-mono text-xs focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const v = folderInput.trim();
+                        if (v && !editing.sourceFolders.includes(v)) {
+                          setEditing({ ...editing, sourceFolders: [...editing.sourceFolders, v] });
+                          setFolderInput('');
+                        }
+                      }}
+                      className="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-zinc-700"
+                    >
+                      添加路径
+                    </button>
+                  </div>
+
+                  <div className="mt-2 max-h-40 space-y-1.5 overflow-y-auto rounded-xl border border-slate-200/80 bg-slate-50 p-2.5 dark:border-zinc-800 dark:bg-zinc-800/50">
+                    {editing.sourceFolders.length === 0 && (
+                      <div className="py-4 text-center text-xs text-slate-400">尚未添加任何文件夹</div>
+                    )}
+                    {editing.sourceFolders.map((f, idx) => (
+                      <div
+                        key={idx}
+                        className="flex items-center justify-between rounded-lg bg-white px-3 py-1.5 font-mono text-xs shadow-2xs dark:bg-zinc-900"
+                      >
+                        <span className="truncate">{f}</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditing({
+                              ...editing,
+                              sourceFolders: editing.sourceFolders.filter((_, i) => i !== idx),
+                            })
+                          }
+                          className="ml-2 text-slate-400 hover:text-rose-600"
+                        >
+                          移除
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label htmlFor="library-scope" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">本库共享范围</label>
+                <select
+                  id="library-scope"
+                  value={!isAdmin && (editing.scope === 'Lan' || editing.scope === 'People') ? 'LocalOnly' : editing.scope}
+                  onChange={(e) => setEditing({ ...editing, scope: e.target.value as LibraryProfile['scope'] })}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-800"
+                >
+                  <option value="LocalOnly">仅本机自用</option>
+                  <option value="Department">部门共享</option>
+                  {isAdmin && <option value="People">仅指定同事可查</option>}
+                  {isAdmin && <option value="Lan">单位内网全员</option>}
+                </select>
+                <p className="mt-2 text-xs text-slate-600 dark:text-zinc-400">
+                  实际共享取决于工作区共享上限、共享暂停状态和内网围栏。当前为{SCOPE_LABELS[getEffectiveShareScope(editing, dashboard)]}。
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-6 flex justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setEditing(null)}
+                className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-300"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="rounded-xl bg-blue-600 px-5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+              >
+                {saving ? '保存中…' : '保存配置'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};

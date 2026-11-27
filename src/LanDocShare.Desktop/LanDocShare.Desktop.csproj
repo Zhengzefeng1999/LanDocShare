@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <ApplicationIcon>..\..\packaging\landoc.ico</ApplicationIcon>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <AssemblyName>LanDocShare</AssemblyName>
+    <Version>1.0.0</Version>
+    <NoWarn>$(NoWarn);MSB3277</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="..\LanDocShare.Core\LanDocShare.Core.csproj" />
+    <ProjectReference Include="..\LanDocShare.Converters\LanDocShare.Converters.csproj" />
+    <ProjectReference Include="..\LanDocShare.Server\LanDocShare.Server.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="..\LanDocShare.Server\wwwroot\**\*" CopyToOutputDirectory="PreserveNewest" LinkBase="wwwroot" />
+    <Content Include="..\..\skill\**\*" CopyToOutputDirectory="PreserveNewest" LinkBase="skill" />
+    <Content Include="..\..\packaging\landoc.ico" CopyToOutputDirectory="PreserveNewest" Link="landoc.ico" />
+  </ItemGroup>
+</Project>

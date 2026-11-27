@@ -1,0 +1,130 @@
+using LanDocShare.Core.Models;
+using LanDocShare.Core.Network;
+
+namespace LanDocShare.Server;
+
+internal sealed class WorkspaceSettingsPatch
+{
+    public string? OwnerName { get; init; }
+    public string? Department { get; init; }
+    public bool? Paused { get; init; }
+    public ShareScope? DefaultScope { get; init; }
+    public bool? StrictStaticIpOnly { get; init; }
+    public bool? AllowIntranetHttpPairing { get; init; }
+    public string? RegistryUrl { get; init; }
+    public string? BackupRegistryUrlsText { get; init; }
+    public List<string>? BackupRegistryUrls { get; init; }
+    public bool? EnableLanDiscovery { get; init; }
+    public bool? OcrScannedPdfs { get; init; }
+    public bool? IdleOnlyHeavyConversion { get; init; }
+    public string? AcrobatToolDir { get; init; }
+    public bool? Autostart { get; init; }
+    public FenceSettingsPatch? Fence { get; init; }
+    public bool? EnableHubServer { get; init; }
+    public int? HubPort { get; init; }
+    public bool? HubRosterPublic { get; init; }
+    public string? HubPackageZipPath { get; init; }
+
+    public (WorkspaceConfig? Config, string? Field, string? Error) Prepare(
+        WorkspaceConfig current,
+        bool isAdmin = true,
+        bool isSuperAdmin = true)
+    {
+        if (DefaultScope is { } scope && !Enum.IsDefined(scope))
+            return (null, "defaultScope", "共享范围无效。");
+        if (!isAdmin)
+        {
+            if (DefaultScope is ShareScope.Lan or ShareScope.People)
+                return (null, "defaultScope", "普通成员仅支持「部门共享」或「仅本机自用」。");
+            if (!string.IsNullOrWhiteSpace(OwnerName) &&
+                !OwnerName.Trim().Equals(current.OwnerName, StringComparison.OrdinalIgnoreCase))
+                return (null, "ownerName", "普通成员姓名由院内登录账号决定，不可自行修改。");
+        }
+        if (!isSuperAdmin)
+        {
+            if (RegistryUrl is not null || BackupRegistryUrlsText is not null || BackupRegistryUrls is not null ||
+                AllowIntranetHttpPairing.HasValue || EnableHubServer.HasValue || HubPort.HasValue ||
+                HubRosterPublic.HasValue || HubPackageZipPath is not null ||
+                Fence is not null || EnableLanDiscovery.HasValue || AcrobatToolDir is not null)
+                return (null, "role", "仅超级管理员可修改内网围栏、登记中心与高级系统设置。");
+        }
+        if (HubPort is < 1 or > 65535)
+            return (null, "hubPort", "登记中心端口须在 1 到 65535 之间。");
+
+        var registryUrl = RegistryUrl?.Trim().TrimEnd('/');
+        if (!string.IsNullOrEmpty(registryUrl) && !IsValidHttpUrl(registryUrl))
+            return (null, "registryUrl", "请填写有效的 HTTP 或 HTTPS 登记中心地址。");
+
+        List<string>? parsedBackups = null;
+        if (BackupRegistryUrlsText is not null || BackupRegistryUrls is not null)
+        {
+            var rawItems = BackupRegistryUrls ??
+                (BackupRegistryUrlsText ?? "")
+                .Split(new[] { '\r', '\n', ',', '，', ';', '；' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .ToList();
+            parsedBackups = [];
+            foreach (var raw in rawItems)
+            {
+                var u = raw.Trim().TrimEnd('/');
+                if (string.IsNullOrEmpty(u)) continue;
+                if (!IsValidHttpUrl(u))
+                    return (null, "backupRegistryUrlsText", $"备用登记中心地址无效：{u}");
+                if (!parsedBackups.Contains(u, StringComparer.OrdinalIgnoreCase))
+                    parsedBackups.Add(u);
+            }
+        }
+
+        var next = current.CopyForSettings();
+        if (Fence?.AllowedCidrsText is { } allowed)
+        {
+            var (cidrs, error) = NetworkUtils.ParseCidrInput(allowed);
+            if (error is not null) return (null, "fence.allowedCidrsText", error);
+            if (cidrs.Count == 0) return (null, "fence.allowedCidrsText", "请至少填写一个允许的内网网段。");
+            next.Fence.AllowedIntranetCidrs = cidrs;
+        }
+        if (Fence?.DeniedCidrsText is { } denied)
+        {
+            var (cidrs, error) = NetworkUtils.ParseCidrInput(denied);
+            if (error is not null) return (null, "fence.deniedCidrsText", error);
+            next.Fence.DeniedCidrs = cidrs;
+        }
+
+        if (!string.IsNullOrWhiteSpace(OwnerName)) next.OwnerName = OwnerName.Trim();
+        next.Department = Department?.Trim() ?? current.Department;
+        next.Paused = Paused ?? current.Paused;
+        next.DefaultScope = DefaultScope ?? current.DefaultScope;
+        next.StrictStaticIpOnly = StrictStaticIpOnly ?? current.StrictStaticIpOnly;
+        next.AllowIntranetHttpPairing = AllowIntranetHttpPairing ?? current.AllowIntranetHttpPairing;
+        next.RegistryUrl = registryUrl ?? current.RegistryUrl;
+        next.BackupRegistryUrls = parsedBackups ?? current.BackupRegistryUrls.ToList();
+        next.EnableLanDiscovery = EnableLanDiscovery ?? current.EnableLanDiscovery;
+        next.OcrScannedPdfs = OcrScannedPdfs ?? current.OcrScannedPdfs;
+        next.IdleOnlyHeavyConversion = IdleOnlyHeavyConversion ?? current.IdleOnlyHeavyConversion;
+        next.AcrobatToolDir = AcrobatToolDir?.Trim() ?? current.AcrobatToolDir;
+        next.Fence.EnforceIntranetOnly = !isSuperAdmin ? true : (Fence?.EnforceIntranetOnly ?? current.Fence.EnforceIntranetOnly);
+        next.Fence.RequireAnchorProbe = (!isSuperAdmin && !string.IsNullOrWhiteSpace(next.RegistryUrl))
+            ? true
+            : (Fence?.RequireAnchorProbe ?? current.Fence.RequireAnchorProbe);
+        next.EnableHubServer = EnableHubServer ?? current.EnableHubServer;
+        next.HubPort = HubPort ?? current.HubPort;
+        next.HubRosterPublic = HubRosterPublic ?? current.HubRosterPublic;
+        next.HubPackageZipPath = HubPackageZipPath?.Trim() ?? current.HubPackageZipPath;
+        return (next, null, null);
+    }
+
+    private static bool IsValidHttpUrl(string value) =>
+        Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
+        uri.Scheme is "http" or "https" &&
+        uri.Host.Length > 0 &&
+        uri.UserInfo.Length == 0 &&
+        uri.Query.Length == 0 &&
+        uri.Fragment.Length == 0;
+}
+
+internal sealed class FenceSettingsPatch
+{
+    public bool? EnforceIntranetOnly { get; init; }
+    public bool? RequireAnchorProbe { get; init; }
+    public string? AllowedCidrsText { get; init; }
+    public string? DeniedCidrsText { get; init; }
+}

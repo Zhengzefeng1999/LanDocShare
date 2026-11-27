@@ -1,0 +1,1953 @@
+using System.Collections.Concurrent;
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using LanDocShare.Core.Models;
+using LanDocShare.Core.Network;
+using LanDocShare.Core.Security;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
+
+namespace LanDocShare.Server;
+
+public sealed class RegisteredLibraryEntry
+{
+    public string Key { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string Ip { get; set; } = "";
+    public int Port { get; set; }
+    public bool Https { get; set; }
+    public string LibName { get; set; } = "";
+    public int DocCount { get; set; }
+    public string Version { get; set; } = "";
+    public string Department { get; set; } = "";
+    public string Scope { get; set; } = "";
+    public List<string>? AllowCidrs { get; set; }
+    public List<string>? DenyCidrs { get; set; }
+    public Dictionary<string, string>? AllowPeople { get; set; }
+    public double LastSeenUnix { get; set; }
+    public bool BridgedFromPeer { get; set; }
+}
+
+/// <summary>
+/// 院内登记中心（Hub，默认端口 8767）：
+/// - 100% 兼容原版 v0.2.x 的 /register、/libraries、/health、/api/info、/api/update、/download、/skill.zip、/roster.csv
+/// - 新增 /api/anchor-challenge 院内锚点公私钥签名握手，供全院客户端验证确实处于单位内网
+/// - 可在任意一台常开电脑的工作台设置里一键开启，也支持命令行 --registry 独立守护运行
+/// </summary>
+public sealed class RegistryHubStore
+{
+    public const double OnlineTtlSeconds = 300.0;
+    public const double ForgetTtlSeconds = 1800.0;
+
+    private readonly string _stateDir;
+    private readonly string _registryFile;
+    private readonly string _rosterFile;
+    private readonly string _usersFile;
+    private readonly string _rosterMetaFile;
+    private readonly NodeIdentityStore _identity;
+    private readonly ConcurrentDictionary<string, RegisteredLibraryEntry> _entries = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, HubUserAccount> _users = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, PendingActivationCode> _activationCodes = new();
+    private readonly ConcurrentDictionary<string, long> _syncNonces = new(StringComparer.Ordinal);
+    private readonly SlidingWindowRateLimiter _loginRateLimiter = new(30, 300);
+    private readonly object _saveLock = new();
+    private readonly object _usersLock = new();
+    private readonly object _releaseCacheLock = new();
+    private long _rosterVersion;
+    private (string CacheKey, ReleaseManifestDto Manifest)? _releaseCache;
+
+    private static readonly JsonSerializerOptions HubJsonOpts = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true
+    };
+
+    public RegistryHubStore(string stateDir, NodeIdentityStore identity)
+    {
+        _stateDir = stateDir;
+        Directory.CreateDirectory(_stateDir);
+        _registryFile = Path.Combine(_stateDir, "registry.json");
+        _rosterFile = Path.Combine(_stateDir, "roster.csv");
+        _usersFile = Path.Combine(_stateDir, "users.json");
+        _rosterMetaFile = Path.Combine(_stateDir, "roster_meta.json");
+        _identity = identity;
+        LoadRosterMeta();
+        LoadFromDisk();
+        LoadUsersFromDisk();
+    }
+
+    public string RosterFilePath => _rosterFile;
+    public string UsersFilePath => _usersFile;
+    public NodeIdentityStore Identity => _identity;
+    public long RosterVersion => Interlocked.Read(ref _rosterVersion);
+
+    private void LoadRosterMeta()
+    {
+        try
+        {
+            if (File.Exists(_rosterMetaFile))
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(_rosterMetaFile, Encoding.UTF8));
+                if (doc.RootElement.TryGetProperty("rosterVersion", out var rv) && rv.TryGetInt64(out var val))
+                    _rosterVersion = Math.Max(1, val);
+            }
+        }
+        catch { }
+        if (_rosterVersion <= 0) _rosterVersion = 1;
+    }
+
+    private void SaveRosterMetaUnsafe()
+    {
+        try
+        {
+            var tmp = _rosterMetaFile + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(new { rosterVersion = _rosterVersion }, HubJsonOpts), Encoding.UTF8);
+            File.Move(tmp, _rosterMetaFile, overwrite: true);
+        }
+        catch { }
+    }
+
+    private void LoadFromDisk()
+    {
+        if (!File.Exists(_registryFile)) return;
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(_registryFile, Encoding.UTF8));
+            if (!doc.RootElement.TryGetProperty("libraries", out var arr) || arr.ValueKind != JsonValueKind.Array)
+                return;
+            double now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            foreach (var item in arr.EnumerateArray())
+            {
+                var entry = JsonSerializer.Deserialize<RegisteredLibraryEntry>(item.GetRawText(), new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                if (entry is null || string.IsNullOrEmpty(entry.Key)) continue;
+                if (now - entry.LastSeenUnix > ForgetTtlSeconds) continue;
+                _entries[entry.Key] = entry;
+            }
+        }
+        catch { }
+    }
+
+    private void SaveToDisk()
+    {
+        lock (_saveLock)
+        {
+            try
+            {
+                var payload = new
+                {
+                    saved_at = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                    libraries = _entries.Values.ToList()
+                };
+                var tmp = _registryFile + ".tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }), Encoding.UTF8);
+                File.Move(tmp, _registryFile, overwrite: true);
+            }
+            catch { }
+        }
+    }
+
+    public RegisteredLibraryEntry Register(string peerIp, JsonElement payload)
+    {
+        int port = payload.TryGetProperty("port", out var pProp) && pProp.TryGetInt32(out var pv) ? pv : 0;
+        if (port <= 0 || port >= 65536)
+            throw new ArgumentException("port 不合法");
+
+        string name = (payload.TryGetProperty("name", out var nm) ? nm.GetString() ?? "" : "").Trim();
+        if (name.Length > 40) name = name[..40];
+        string libName = (payload.TryGetProperty("lib_name", out var lb) ? lb.GetString() ?? "" : "").Trim();
+        if (libName.Length > 60) libName = libName[..60];
+        if (string.IsNullOrEmpty(libName)) libName = $"{(string.IsNullOrEmpty(name) ? peerIp : name)}的资料库";
+
+        int docCount = payload.TryGetProperty("doc_count", out var dc) && dc.TryGetInt32(out var dv) ? Math.Max(0, dv) : 0;
+        string version = payload.TryGetProperty("version", out var ver) ? ver.GetString() ?? "" : "";
+        string department = (payload.TryGetProperty("department", out var deptP) ? deptP.GetString() ?? "" : "").Trim();
+        string scope = (payload.TryGetProperty("scope", out var scP) ? scP.GetString() ?? "" : "").Trim();
+
+        List<string>? allowCidrs = null;
+        if (payload.TryGetProperty("allow_cidrs", out var ac) && ac.ValueKind == JsonValueKind.Array)
+            allowCidrs = ac.EnumerateArray().Select(x => x.GetString() ?? "").Where(x => x.Length > 0).Take(64).ToList();
+
+        List<string>? denyCidrs = null;
+        if (payload.TryGetProperty("deny_cidrs", out var dnc) && dnc.ValueKind == JsonValueKind.Array)
+            denyCidrs = dnc.EnumerateArray().Select(x => x.GetString() ?? "").Where(x => x.Length > 0).Take(64).ToList();
+
+        Dictionary<string, string>? allowPeople = null;
+        if (payload.TryGetProperty("allow_people", out var ap) && ap.ValueKind == JsonValueKind.Object)
+        {
+            allowPeople = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var prop in ap.EnumerateObject().Take(512))
+                allowPeople[prop.Name.Trim()] = (prop.Value.GetString() ?? "").Trim();
+        }
+
+        var normIp = NetworkUtils.NormalizeIp(peerIp);
+        if (string.IsNullOrEmpty(department))
+        {
+            lock (_usersLock)
+            {
+                var matchedUser = FindUserByNameUnsafe(name) ??
+                    _users.Values.FirstOrDefault(u => u.DeletedAtUnix == 0 && u.Enabled &&
+                        u.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normIp));
+                if (matchedUser is not null)
+                    department = matchedUser.Department.Trim();
+            }
+        }
+        var key = $"{normIp}:{port}";
+        var entry = new RegisteredLibraryEntry
+        {
+            Key = key,
+            Name = name,
+            Ip = normIp,
+            Port = port,
+            Https = payload.TryGetProperty("https", out var scheme) && scheme.ValueKind == JsonValueKind.True,
+            LibName = libName,
+            DocCount = docCount,
+            Version = version,
+            Department = department,
+            Scope = scope,
+            AllowCidrs = allowCidrs,
+            DenyCidrs = denyCidrs,
+            AllowPeople = allowPeople,
+            LastSeenUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            BridgedFromPeer = false
+        };
+
+        _entries[key] = entry;
+        PruneExpired();
+        SaveToDisk();
+        return entry;
+    }
+
+    public List<Dictionary<string, object>> GetVisibleLibraries(
+        string? viewerIp,
+        string viewerName = "",
+        IReadOnlyDictionary<string, string>? headers = null,
+        string method = "GET",
+        string pathAndQuery = "/libraries")
+    {
+        if (PruneExpired() > 0) SaveToDisk();
+        double now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var normViewer = viewerIp is not null ? NetworkUtils.NormalizeIp(viewerIp) : null;
+        string viewerDept = "";
+        string resolvedViewerName = viewerName;
+
+        if (normViewer is not null)
+        {
+            lock (_usersLock)
+            {
+                HubUserAccount? viewerAccount = null;
+                if (headers is not null)
+                {
+                    viewerAccount = _users.Values
+                        .Where(u => u.DeletedAtUnix == 0 && u.Enabled)
+                        .FirstOrDefault(u => VerifyUserDeviceHeadersUnsafe(u, method, pathAndQuery, headers, out _));
+                }
+                viewerAccount ??= _users.Values.FirstOrDefault(u =>
+                    u.DeletedAtUnix == 0 && u.Enabled &&
+                    u.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normViewer));
+                viewerAccount ??= FindUserByNameUnsafe(viewerName);
+                if (viewerAccount is not null)
+                {
+                    viewerDept = viewerAccount.Department.Trim();
+                    if (string.IsNullOrWhiteSpace(resolvedViewerName))
+                        resolvedViewerName = viewerAccount.Username;
+                }
+            }
+        }
+
+        var list = new List<Dictionary<string, object>>();
+        foreach (var e in _entries.Values)
+        {
+            if (normViewer is not null && !AudienceAllows(e, normViewer, resolvedViewerName, viewerDept))
+                continue;
+
+            double age = Math.Max(0, now - e.LastSeenUnix);
+            var dt = DateTimeOffset.FromUnixTimeSeconds((long)e.LastSeenUnix).ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+            list.Add(new Dictionary<string, object>
+            {
+                ["key"] = e.Key,
+                ["name"] = e.Name,
+                ["ip"] = e.Ip,
+                ["port"] = e.Port,
+                ["lib_name"] = e.LibName,
+                ["doc_count"] = e.DocCount,
+                ["version"] = e.Version,
+                ["department"] = e.Department ?? "",
+                ["scope"] = e.Scope ?? "",
+                ["last_seen"] = dt,
+                ["age_seconds"] = Math.Round(age, 1),
+                ["online"] = age <= OnlineTtlSeconds,
+                ["https"] = e.Https,
+                ["url"] = new UriBuilder(e.Https ? "https" : "http", e.Ip, e.Port).Uri.AbsoluteUri
+            });
+        }
+
+        return list
+            .OrderByDescending(x => (bool)x["online"])
+            .ThenBy(x => (string)x["name"], StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    private static bool AudienceAllows(RegisteredLibraryEntry entry, string viewerIp, string viewerName, string viewerDept = "")
+    {
+        if (entry.Ip == viewerIp || viewerIp is "127.0.0.1" or "::1")
+            return true;
+        // 协同中心/兼容旧中心桥接过来的在线库：允许内网用户发现入口，具体资料访问仍由目标节点自己验权
+        if (entry.BridgedFromPeer && (entry.AllowCidrs is null || entry.AllowCidrs.Count == 0))
+            return true;
+        if (entry.AllowCidrs is null || entry.AllowCidrs.Count == 0)
+            return false;
+        if (entry.DenyCidrs is { Count: > 0 } && NetworkUtils.IpMatchesCidrs(viewerIp, entry.DenyCidrs))
+            return false;
+        if (!NetworkUtils.IpMatchesCidrs(viewerIp, entry.AllowCidrs))
+            return false;
+
+        if (entry.Scope.Equals("Department", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!string.IsNullOrWhiteSpace(entry.Department) &&
+                !string.IsNullOrWhiteSpace(viewerDept) &&
+                entry.Department.Trim().Equals(viewerDept.Trim(), StringComparison.OrdinalIgnoreCase))
+                return true;
+            return false;
+        }
+
+        if (entry.AllowPeople is { Count: > 0 })
+        {
+            // 在登记中心侧：如果命中登记 IP 则可见；或者如果处于允许的办公 Wi-Fi 网段且报了名单内姓名，也允许发现库地址（具体内容鉴权由库端验签决定！）
+            bool ipHit = entry.AllowPeople.Values.Any(v => !string.IsNullOrWhiteSpace(v) && NetworkUtils.NormalizeIp(v) == viewerIp);
+            if (ipHit) return true;
+            if (!string.IsNullOrWhiteSpace(viewerName) && entry.AllowPeople.ContainsKey(viewerName.Trim()))
+                return true;
+            return false;
+        }
+
+        return true;
+    }
+
+    public int MergePeerHubLibraries(IEnumerable<RegisteredLibraryEntry> peerLibs, string? selfActiveIp = null, int selfPort = 0)
+    {
+        double now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        int merged = 0;
+        var normSelfIp = string.IsNullOrWhiteSpace(selfActiveIp) ? "" : NetworkUtils.NormalizeIp(selfActiveIp);
+
+        foreach (var item in peerLibs ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(item.Key) || string.IsNullOrWhiteSpace(item.Ip) || item.Port <= 0)
+                continue;
+            var normIp = NetworkUtils.NormalizeIp(item.Ip);
+            var key = $"{normIp}:{item.Port}";
+            if (!string.IsNullOrEmpty(normSelfIp) && normIp == normSelfIp && item.Port == selfPort)
+                continue;
+
+            if (_entries.TryGetValue(key, out var existing) &&
+                !existing.BridgedFromPeer &&
+                now - existing.LastSeenUnix <= OnlineTtlSeconds)
+            {
+                // 已经直接向本中心注册且活跃的节点不覆盖
+                continue;
+            }
+
+            _entries[key] = new RegisteredLibraryEntry
+            {
+                Key = key,
+                Name = item.Name,
+                Ip = normIp,
+                Port = item.Port,
+                Https = item.Https,
+                LibName = string.IsNullOrWhiteSpace(item.LibName) ? $"{item.Name}的资料库" : item.LibName,
+                DocCount = item.DocCount,
+                Version = item.Version,
+                Department = item.Department ?? "",
+                Scope = item.Scope ?? "",
+                AllowCidrs = item.AllowCidrs,
+                DenyCidrs = item.DenyCidrs,
+                AllowPeople = item.AllowPeople,
+                LastSeenUnix = now,
+                BridgedFromPeer = true
+            };
+            merged++;
+        }
+
+        if (merged > 0) SaveToDisk();
+        return merged;
+    }
+
+    private int PruneExpired()
+    {
+        double now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        int removed = 0;
+        foreach (var kv in _entries)
+        {
+            if (now - kv.Value.LastSeenUnix > ForgetTtlSeconds && _entries.TryRemove(kv.Key, out _))
+                removed++;
+        }
+        return removed;
+    }
+
+    // ==================== 全院用户目录与登录鉴权 ====================
+
+    private void LoadUsersFromDisk()
+    {
+        lock (_usersLock)
+        {
+            if (File.Exists(_usersFile))
+            {
+                try
+                {
+                    var list = JsonSerializer.Deserialize<List<HubUserAccount>>(File.ReadAllText(_usersFile, Encoding.UTF8), HubJsonOpts);
+                    if (list is not null)
+                    {
+                        foreach (var u in list)
+                        {
+                            if (!string.IsNullOrWhiteSpace(u.Username))
+                                _users[u.Username.Trim()] = u;
+                        }
+                    }
+                    return;
+                }
+                catch { }
+            }
+
+            if (File.Exists(_rosterFile))
+            {
+                try
+                {
+                    var csv = File.ReadAllText(_rosterFile, Encoding.UTF8);
+                    ImportUsersFromCsv(csv);
+                }
+                catch { }
+            }
+        }
+    }
+
+    private void SaveUsersToDisk()
+    {
+        lock (_usersLock)
+        {
+            try
+            {
+                var ordered = _users.Values
+                    .OrderByDescending(u => u.Role == UserRole.SuperAdmin)
+                    .ThenByDescending(u => u.Role == UserRole.Admin)
+                    .ThenBy(u => u.Department, StringComparer.OrdinalIgnoreCase)
+                    .ThenBy(u => u.Username, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                var tmp = _usersFile + ".tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(ordered, HubJsonOpts), Encoding.UTF8);
+                File.Move(tmp, _usersFile, overwrite: true);
+                Interlocked.Increment(ref _rosterVersion);
+                SaveRosterMetaUnsafe();
+
+                // 同步导出标准 roster.csv，保持旧版客户端 /roster.csv 拉取 100% 兼容
+                var rosterEntries = ordered
+                    .Where(u => u.DeletedAtUnix == 0 && u.Enabled && u.StaticIps.Count > 0)
+                    .Select(u => new RosterEntry
+                    {
+                        Name = u.Username,
+                        Ip = u.StaticIps[0],
+                        Department = u.Department
+                    })
+                    .ToList();
+                if (rosterEntries.Count > 0)
+                {
+                    var csvTmp = _rosterFile + ".tmp";
+                    File.WriteAllText(csvTmp, RosterBookHelper.FormatCsv(rosterEntries), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+                    File.Move(csvTmp, _rosterFile, overwrite: true);
+                }
+            }
+            catch { }
+        }
+    }
+
+    public void EnsureBootstrapAdmin(string ownerName, string department, string? activeIp, NodeIdentityStore localIdentity)
+    {
+        var name = string.IsNullOrWhiteSpace(ownerName) ? "超级管理员" : ownerName.Trim();
+        lock (_usersLock)
+        {
+            var hasAnySuperAdmin = _users.Values.Any(u => u.DeletedAtUnix == 0 && u.Enabled && u.Role == UserRole.SuperAdmin);
+            var existing = FindUserByNameUnsafe(name);
+            if (existing is null)
+            {
+                existing = new HubUserAccount
+                {
+                    Username = name,
+                    Department = department?.Trim() ?? "",
+                    Role = hasAnySuperAdmin ? UserRole.Admin : UserRole.SuperAdmin,
+                    Enabled = true,
+                    UpdatedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+                };
+                _users[name] = existing;
+            }
+            else if (!hasAnySuperAdmin)
+            {
+                existing.Role = UserRole.SuperAdmin;
+                existing.Enabled = true;
+                existing.DeletedAtUnix = 0;
+                existing.UpdatedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            }
+
+            if (!string.IsNullOrWhiteSpace(activeIp) &&
+                !NetworkUtils.IsLoopbackOrLocal(activeIp) &&
+                !existing.StaticIps.Contains(activeIp.Trim(), StringComparer.OrdinalIgnoreCase))
+            {
+                existing.StaticIps.Add(activeIp.Trim());
+                existing.UpdatedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            }
+
+            if (!string.IsNullOrWhiteSpace(localIdentity.DeviceId) &&
+                !string.IsNullOrWhiteSpace(localIdentity.PublicKeyPem))
+            {
+                BindDeviceToUserUnsafe(existing, localIdentity.DeviceId, $"{name}的登记中心主机", localIdentity.PublicKeyPem, activeIp ?? "127.0.0.1");
+            }
+            SaveUsersToDisk();
+        }
+    }
+
+    public List<HubUserAccount> ListUsers()
+    {
+        lock (_usersLock)
+        {
+            return _users.Values
+                .Where(u => u.DeletedAtUnix == 0)
+                .OrderByDescending(u => u.Role == UserRole.SuperAdmin)
+                .ThenByDescending(u => u.Role == UserRole.Admin)
+                .ThenBy(u => u.Department, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(u => u.Username, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+    }
+
+    public List<HubUserAccount> ListUsersIncludingTombstones()
+    {
+        lock (_usersLock)
+        {
+            return _users.Values.ToList();
+        }
+    }
+
+    public List<object> GetDirectoryNames()
+    {
+        lock (_usersLock)
+        {
+            return _users.Values
+                .Where(u => u.DeletedAtUnix == 0 && u.Enabled)
+                .OrderBy(u => u.Department, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(u => u.Username, StringComparer.OrdinalIgnoreCase)
+                .Select(u => (object)new { username = u.Username, department = u.Department })
+                .ToList();
+        }
+    }
+
+    public List<RosterEntry> GetAddressBookEntries()
+    {
+        lock (_usersLock)
+        {
+            return _users.Values
+                .Where(u => u.DeletedAtUnix == 0 && u.Enabled && u.StaticIps.Count > 0)
+                .OrderBy(u => u.Department, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(u => u.Username, StringComparer.OrdinalIgnoreCase)
+                .Select(u => new RosterEntry
+                {
+                    Name = u.Username,
+                    Ip = u.StaticIps[0],
+                    Department = u.Department
+                })
+                .ToList();
+        }
+    }
+
+    public (bool Ok, string Error, HubUserAccount? User) UpsertUser(
+        string username,
+        string department,
+        UserRole role,
+        IEnumerable<string> staticIps,
+        bool enabled = true,
+        UserRole actorRole = UserRole.SuperAdmin)
+    {
+        if (actorRole == UserRole.Member)
+            return (false, "普通成员无权修改全院账号", null);
+
+        var cleanName = (username ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(cleanName))
+            return (false, "用户名不能为空", null);
+
+        var cleanIps = new List<string>();
+        foreach (var raw in staticIps ?? [])
+        {
+            var ip = raw.Trim();
+            if (string.IsNullOrEmpty(ip)) continue;
+            if (!System.Net.IPAddress.TryParse(ip, out _))
+                return (false, $"IP 地址格式不正确：{ip}", null);
+            var norm = NetworkUtils.NormalizeIp(ip);
+            if (!cleanIps.Contains(norm, StringComparer.OrdinalIgnoreCase))
+                cleanIps.Add(norm);
+        }
+
+        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        lock (_usersLock)
+        {
+            if (_users.TryGetValue(cleanName, out var existing) && existing.DeletedAtUnix == 0)
+            {
+                if (actorRole != UserRole.SuperAdmin)
+                {
+                    if (existing.Role is UserRole.Admin or UserRole.SuperAdmin)
+                        return (false, "仅超级管理员可修改或调整管理员账号", null);
+                    if (role is UserRole.Admin or UserRole.SuperAdmin)
+                        return (false, "仅超级管理员可任命管理员角色", null);
+                }
+
+                bool wasActiveSuper = existing.Enabled && existing.Role == UserRole.SuperAdmin;
+                bool willBeActiveSuper = enabled && role == UserRole.SuperAdmin;
+                if (wasActiveSuper && !willBeActiveSuper)
+                {
+                    int otherSupers = _users.Values.Count(u =>
+                        u.DeletedAtUnix == 0 &&
+                        !u.Username.Equals(existing.Username, StringComparison.OrdinalIgnoreCase) &&
+                        u.Enabled && u.Role == UserRole.SuperAdmin);
+                    if (otherSupers == 0)
+                        return (false, "系统至少需要保留一名启用的超级管理员，无法降级或停用最后一位超管。", null);
+                }
+
+                existing.Department = (department ?? "").Trim();
+                existing.Role = role;
+                existing.StaticIps = cleanIps;
+                existing.Enabled = enabled;
+                existing.DeletedAtUnix = 0;
+                existing.UpdatedAtUnix = Math.Max(nowUnix, existing.UpdatedAtUnix + 1);
+                SaveUsersToDisk();
+                return (true, "", existing);
+            }
+
+            if (actorRole != UserRole.SuperAdmin && role is UserRole.Admin or UserRole.SuperAdmin)
+                return (false, "仅超级管理员可任命管理员角色", null);
+
+            var prevTs = _users.TryGetValue(cleanName, out var tomb) ? tomb.UpdatedAtUnix : 0;
+            var created = new HubUserAccount
+            {
+                Username = cleanName,
+                Department = (department ?? "").Trim(),
+                Role = role,
+                StaticIps = cleanIps,
+                Enabled = enabled,
+                UpdatedAtUnix = Math.Max(nowUnix, prevTs + 1),
+                DeletedAtUnix = 0
+            };
+            _users[cleanName] = created;
+            SaveUsersToDisk();
+            return (true, "", created);
+        }
+    }
+
+    public (bool Ok, string Error, int Removed) DeleteUsers(IEnumerable<string> usernames, UserRole actorRole = UserRole.SuperAdmin)
+    {
+        if (actorRole == UserRole.Member)
+            return (false, "普通成员无权删除账号", 0);
+
+        var targets = new HashSet<string>(
+            (usernames ?? []).Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()),
+            StringComparer.OrdinalIgnoreCase);
+        if (targets.Count == 0) return (true, "", 0);
+
+        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        lock (_usersLock)
+        {
+            if (actorRole != UserRole.SuperAdmin &&
+                _users.Values.Any(u => u.DeletedAtUnix == 0 && targets.Contains(u.Username) && u.Role is UserRole.Admin or UserRole.SuperAdmin))
+            {
+                return (false, "仅超级管理员可删除管理员或超管账号", 0);
+            }
+
+            int remainingSupers = _users.Values.Count(u => u.DeletedAtUnix == 0 && u.Enabled && u.Role == UserRole.SuperAdmin && !targets.Contains(u.Username));
+            bool deletingSuper = _users.Values.Any(u => u.DeletedAtUnix == 0 && u.Enabled && u.Role == UserRole.SuperAdmin && targets.Contains(u.Username));
+            if (deletingSuper && remainingSupers == 0)
+                return (false, "系统至少需要保留一名超级管理员账号，不能删除最后一位超管。", 0);
+
+            int removed = 0;
+            foreach (var name in targets)
+            {
+                if (_users.TryGetValue(name, out var u) && u.DeletedAtUnix == 0)
+                {
+                    var ts = Math.Max(nowUnix, u.UpdatedAtUnix + 1);
+                    u.DeletedAtUnix = ts;
+                    u.UpdatedAtUnix = ts;
+                    u.Enabled = false;
+                    u.StaticIps.Clear();
+                    u.BoundDevices.Clear();
+                    removed++;
+                }
+            }
+            if (removed > 0) SaveUsersToDisk();
+            return (true, "", removed);
+        }
+    }
+
+    public int MergePeerUsers(IEnumerable<HubUserAccount> incoming)
+    {
+        int changed = 0;
+        lock (_usersLock)
+        {
+            foreach (var remote in incoming ?? [])
+            {
+                var name = (remote.Username ?? "").Trim();
+                if (string.IsNullOrEmpty(name)) continue;
+
+                if (!_users.TryGetValue(name, out var local))
+                {
+                    var created = new HubUserAccount
+                    {
+                        Username = name,
+                        Department = (remote.Department ?? "").Trim(),
+                        Role = remote.Role,
+                        StaticIps = remote.DeletedAtUnix > 0 ? [] : (remote.StaticIps?.Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? []),
+                        BoundDevices = remote.DeletedAtUnix > 0 ? [] : (remote.BoundDevices?.ToList() ?? []),
+                        RevokedDevices = remote.RevokedDevices is not null
+                            ? new Dictionary<string, long>(remote.RevokedDevices, StringComparer.OrdinalIgnoreCase)
+                            : new(StringComparer.OrdinalIgnoreCase),
+                        Enabled = remote.DeletedAtUnix == 0 && remote.Enabled,
+                        LastLoginIp = remote.LastLoginIp ?? "",
+                        LastLoginAt = remote.LastLoginAt ?? "",
+                        UpdatedAtUnix = remote.UpdatedAtUnix,
+                        DeletedAtUnix = remote.DeletedAtUnix
+                    };
+                    ApplyDeviceRevocationTombstones(created);
+                    _users[name] = created;
+                    changed++;
+                    continue;
+                }
+
+                // 合并设备撤销墓碑（取最新撤销时间戳），并阻止旧副本复活已撤销设备
+                if (remote.RevokedDevices is { Count: > 0 })
+                {
+                    foreach (var (devId, revAt) in remote.RevokedDevices)
+                    {
+                        if (!local.RevokedDevices.TryGetValue(devId, out var curRev) || revAt > curRev)
+                        {
+                            local.RevokedDevices[devId] = revAt;
+                            changed++;
+                        }
+                    }
+                }
+
+                if (local.DeletedAtUnix == 0 && remote.DeletedAtUnix == 0)
+                {
+                    foreach (var dev in remote.BoundDevices ?? [])
+                    {
+                        if (string.IsNullOrWhiteSpace(dev.DeviceId) || string.IsNullOrWhiteSpace(dev.PublicKeyPem)) continue;
+                        if (IsDeviceRevoked(local, dev)) continue;
+                        if (!local.BoundDevices.Any(d => d.DeviceId.Equals(dev.DeviceId, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            local.BoundDevices.Add(dev);
+                            changed++;
+                        }
+                    }
+                }
+
+                if (ApplyDeviceRevocationTombstones(local) > 0)
+                    changed++;
+
+                // 按时间戳同步更新较新的删号墓碑、角色、部门、IP 与启用状态（绝不清空最后一位超管）
+                if (remote.UpdatedAtUnix > local.UpdatedAtUnix)
+                {
+                    bool protectLastSuper = local.DeletedAtUnix == 0 && local.Enabled && local.Role == UserRole.SuperAdmin &&
+                        (remote.DeletedAtUnix > 0 || !remote.Enabled || remote.Role != UserRole.SuperAdmin) &&
+                        _users.Values.Count(u => u.DeletedAtUnix == 0 && !u.Username.Equals(local.Username, StringComparison.OrdinalIgnoreCase) &&
+                            u.Enabled && u.Role == UserRole.SuperAdmin) == 0;
+                    if (!protectLastSuper)
+                    {
+                        local.Role = remote.Role;
+                        local.Enabled = remote.DeletedAtUnix == 0 && remote.Enabled;
+                        local.DeletedAtUnix = remote.DeletedAtUnix;
+                        if (remote.DeletedAtUnix > 0)
+                        {
+                            local.StaticIps.Clear();
+                            local.BoundDevices.Clear();
+                        }
+                    }
+                    if (!string.IsNullOrWhiteSpace(remote.Department)) local.Department = remote.Department.Trim();
+                    if (local.DeletedAtUnix == 0)
+                        local.StaticIps = remote.StaticIps?.Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? local.StaticIps;
+                    local.UpdatedAtUnix = remote.UpdatedAtUnix;
+                    changed++;
+                }
+            }
+            if (changed > 0) SaveUsersToDisk();
+        }
+        return changed;
+    }
+
+    private static bool IsDeviceRevoked(HubUserAccount user, BoundDevice dev)
+    {
+        if (!user.RevokedDevices.TryGetValue(dev.DeviceId, out var revokedAtUnix))
+            return false;
+        long revokedMs = revokedAtUnix < 10_000_000_000L ? revokedAtUnix * 1000L : revokedAtUnix;
+        if (DateTimeOffset.TryParse(dev.BoundAt, out var boundAt))
+            return boundAt.ToUnixTimeMilliseconds() <= revokedMs;
+        return true;
+    }
+
+    private static int ApplyDeviceRevocationTombstones(HubUserAccount user)
+        => user.BoundDevices.RemoveAll(d => IsDeviceRevoked(user, d));
+
+    public (int Imported, int Total, List<string> Warnings) ImportUsersFromCsv(string csvText, UserRole actorRole = UserRole.SuperAdmin)
+    {
+        if (actorRole == UserRole.Member)
+            return (0, ListUsers().Count, ["普通成员无权批量导入全院账号"]);
+
+        var (entries, warnings) = RosterBookHelper.ParseCsv(csvText);
+        int imported = 0;
+        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        lock (_usersLock)
+        {
+            foreach (var entry in entries)
+            {
+                var name = entry.Name.Trim();
+                if (string.IsNullOrEmpty(name)) continue;
+                var baseName = StripNote(name);
+                var existing = _users.TryGetValue(name, out var exact) ? exact : FindUserByNameUnsafe(baseName);
+                if (existing is not null && existing.DeletedAtUnix == 0)
+                {
+                    if (actorRole != UserRole.SuperAdmin && existing.Role is UserRole.Admin or UserRole.SuperAdmin)
+                    {
+                        warnings.Add($"已跳过管理员账号「{existing.Username}」（仅超级管理员可修改管理员 IP 或资料）");
+                        continue;
+                    }
+                    if (!string.IsNullOrWhiteSpace(entry.Ip) &&
+                        !existing.StaticIps.Contains(entry.Ip, StringComparer.OrdinalIgnoreCase))
+                    {
+                        existing.StaticIps.Add(entry.Ip);
+                        existing.UpdatedAtUnix = Math.Max(nowUnix, existing.UpdatedAtUnix + 1);
+                    }
+                    if (!string.IsNullOrWhiteSpace(entry.Department) && string.IsNullOrWhiteSpace(existing.Department))
+                    {
+                        existing.Department = entry.Department;
+                        existing.UpdatedAtUnix = Math.Max(nowUnix, existing.UpdatedAtUnix + 1);
+                    }
+                }
+                else
+                {
+                    var prevTs = existing?.UpdatedAtUnix ?? 0;
+                    _users[baseName] = new HubUserAccount
+                    {
+                        Username = baseName,
+                        Department = entry.Department,
+                        Role = UserRole.Member,
+                        StaticIps = string.IsNullOrWhiteSpace(entry.Ip) ? [] : [entry.Ip],
+                        Enabled = true,
+                        UpdatedAtUnix = Math.Max(nowUnix, prevTs + 1),
+                        DeletedAtUnix = 0
+                    };
+                }
+                imported++;
+            }
+            if (imported > 0) SaveUsersToDisk();
+            return (imported, _users.Values.Count(u => u.DeletedAtUnix == 0), warnings);
+        }
+    }
+
+    public (bool Ok, string Error, PendingActivationCode? Code) CreateActivationCode(string username, UserRole actorRole = UserRole.SuperAdmin)
+    {
+        var clean = (username ?? "").Trim();
+        lock (_usersLock)
+        {
+            var user = FindUserByNameUnsafe(clean);
+            if (user is null) return (false, $"未在全院账号列表中找到「{clean}」", null);
+            if (!user.Enabled) return (false, $"账号「{user.Username}」已被停用", null);
+            if (actorRole != UserRole.SuperAdmin && user.Role is UserRole.Admin or UserRole.SuperAdmin)
+                return (false, "仅超级管理员可为管理员账号签发设备激活码", null);
+
+            foreach (var kv in _activationCodes)
+            {
+                if (kv.Value.ExpiresAt <= DateTime.UtcNow || kv.Value.Username.Equals(user.Username, StringComparison.OrdinalIgnoreCase))
+                    _activationCodes.TryRemove(kv.Key, out _);
+            }
+
+            var code = RandomNumberGenerator.GetInt32(100000, 999999).ToString();
+            var pending = new PendingActivationCode(code, user.Username, DateTime.UtcNow.AddMinutes(10));
+            _activationCodes[code] = pending;
+            return (true, "", pending);
+        }
+    }
+
+    public List<object> GetActiveActivationSummaries(UserRole actorRole)
+    {
+        var now = DateTime.UtcNow;
+        lock (_usersLock)
+        {
+            var list = new List<object>();
+            foreach (var x in _activationCodes.Values.Where(x => x.ExpiresAt > now).OrderByDescending(x => x.ExpiresAt))
+            {
+                var target = FindUserByNameUnsafe(x.Username);
+                if (target is null || target.DeletedAtUnix > 0) continue;
+                if (actorRole != UserRole.SuperAdmin && target.Role is UserRole.Admin or UserRole.SuperAdmin)
+                    continue;
+                list.Add(new { username = x.Username, expiresAt = x.ExpiresAt.ToString("O") });
+            }
+            return list;
+        }
+    }
+
+    public (bool Ok, string Error) RevokeUserDevice(string username, string deviceId, UserRole actorRole = UserRole.SuperAdmin)
+    {
+        lock (_usersLock)
+        {
+            var user = FindUserByNameUnsafe(username);
+            if (user is null) return (false, "未找到该账号");
+            if (actorRole != UserRole.SuperAdmin && user.Role is UserRole.Admin or UserRole.SuperAdmin)
+                return (false, "仅超级管理员可解绑管理员设备");
+            int removed = user.BoundDevices.RemoveAll(d => d.DeviceId.Equals(deviceId, StringComparison.OrdinalIgnoreCase));
+            var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (removed > 0)
+            {
+                var ts = Math.Max(nowUnix, user.UpdatedAtUnix + 1);
+                user.RevokedDevices[deviceId.Trim()] = ts;
+                user.UpdatedAtUnix = ts;
+                SaveUsersToDisk();
+            }
+            return (removed > 0, removed > 0 ? "" : "未找到该设备记录");
+        }
+    }
+
+    public (bool Ok, bool NeedsActivationCode, string Message, UserAccountSession? Session) AuthenticateUser(
+        string clientIp,
+        string username,
+        string deviceId,
+        string publicKeyPem,
+        string deviceLabel,
+        string activationCode,
+        IReadOnlyDictionary<string, string>? headers,
+        string method,
+        string pathAndQuery,
+        string hubUrl)
+    {
+        var normIp = NetworkUtils.NormalizeIp(clientIp);
+        if (!_loginRateLimiter.Allow(normIp))
+            return (false, false, "登录尝试过于频繁，请稍后再试", null);
+
+        var cleanName = (username ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(cleanName))
+            return (false, false, "请输入您的姓名", null);
+
+        lock (_usersLock)
+        {
+            var user = FindUserByNameUnsafe(cleanName);
+            if (user is null)
+                return (false, false, $"全院花名册中未找到「{cleanName}」，请联系管理员添加账号", null);
+            if (!user.Enabled)
+                return (false, false, $"账号「{user.Username}」已被停用，请联系管理员", null);
+
+            string? authMode = null;
+            bool isLoopback = NetworkUtils.IsLoopbackOrLocal(normIp);
+
+            // 1) 固定 IP 一致（台式机有线网 / 中心本机）
+            if (isLoopback || user.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normIp))
+            {
+                authMode = isLoopback ? "LocalHubBootstrap" : "StaticIp";
+                if (!string.IsNullOrWhiteSpace(deviceId) && !string.IsNullOrWhiteSpace(publicKeyPem))
+                    BindDeviceToUserUnsafe(user, deviceId, string.IsNullOrWhiteSpace(deviceLabel) ? "固定IP办公机" : deviceLabel, publicKeyPem, normIp);
+            }
+            // 2) 已绑定漫游设备的 ECDSA 签名验证（办公 Wi-Fi 动态 IP 笔记本）
+            else if (VerifyUserDeviceHeadersUnsafe(user, method, pathAndQuery, headers, out var matchedDev))
+            {
+                authMode = "DeviceKey";
+                matchedDev!.LastIp = normIp;
+                matchedDev.LastUsedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            }
+            // 3) 首次办公 Wi-Fi 笔记本使用管理员签发的 6 位激活码绑定设备公钥
+            else if (!string.IsNullOrWhiteSpace(activationCode))
+            {
+                var cleanCode = activationCode.Trim();
+                if (!_activationCodes.TryGetValue(cleanCode, out var pending) ||
+                    pending.ExpiresAt <= DateTime.UtcNow ||
+                    !pending.Username.Equals(user.Username, StringComparison.OrdinalIgnoreCase))
+                {
+                    return (false, true, "6 位设备激活码无效、已过期或与当前姓名不匹配，请联系管理员重新生成", null);
+                }
+                if (string.IsNullOrWhiteSpace(deviceId) || string.IsNullOrWhiteSpace(publicKeyPem))
+                    return (false, true, "缺少客户端设备公钥，无法完成设备绑定", null);
+
+                _activationCodes.TryRemove(cleanCode, out _);
+                BindDeviceToUserUnsafe(user, deviceId, string.IsNullOrWhiteSpace(deviceLabel) ? "办公Wi-Fi笔记本" : deviceLabel, publicKeyPem, normIp);
+                authMode = "DeviceActivation";
+            }
+            else
+            {
+                var regSummary = user.StaticIps.Count > 0 ? string.Join(" / ", user.StaticIps) : "未登记固定 IP";
+                return (false, true,
+                    $"当前设备 IP（{normIp}）与「{user.Username}」登记的固定办公 IP（{regSummary}）不一致。若使用办公 Wi-Fi 笔记本，请向管理员获取 6 位设备激活码完成首次绑定。",
+                    null);
+            }
+
+            user.LastLoginIp = normIp;
+            user.LastLoginAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            SaveUsersToDisk();
+
+            var issuedAtOffset = DateTimeOffset.UtcNow;
+            var issuedAt = issuedAtOffset.ToString("O");
+            var expiresAt = issuedAtOffset.Add(AppConstants.AccountSessionLifetime).ToString("O");
+            var effectiveDevId = string.IsNullOrWhiteSpace(deviceId) ? $"ip-{normIp}" : deviceId.Trim();
+            var sig = _identity.SignAccountSession(user.Username, user.Role, effectiveDevId, issuedAt, expiresAt);
+            var session = new UserAccountSession
+            {
+                Username = user.Username,
+                Department = user.Department,
+                Role = user.Role,
+                VerifiedIp = normIp,
+                AuthMode = authMode,
+                HubUrl = hubUrl,
+                HubPublicKeyPem = _identity.PublicKeyPem,
+                IssuedAt = issuedAt,
+                ExpiresAt = expiresAt,
+                Signature = sig
+            };
+            return (true, false, $"欢迎，{user.Username}", session);
+        }
+    }
+
+    public (bool Ok, bool Revoked, string Error, UserAccountSession? Session) RefreshUserSession(
+        string clientIp,
+        string username,
+        string deviceId,
+        IReadOnlyDictionary<string, string>? headers,
+        string method,
+        string pathAndQuery,
+        string hubUrl)
+    {
+        var normIp = NetworkUtils.NormalizeIp(clientIp);
+        lock (_usersLock)
+        {
+            var user = FindUserByNameUnsafe(username);
+            if (user is null || user.DeletedAtUnix > 0 || !user.Enabled)
+                return (false, true, "该账号已被停用或已从全院花名册移除", null);
+
+            bool isLoopback = NetworkUtils.IsLoopbackOrLocal(normIp);
+            string authMode;
+            if (VerifyUserDeviceHeadersUnsafe(user, method, pathAndQuery, headers, out var matched))
+            {
+                authMode = "DeviceKey";
+                matched!.LastIp = normIp;
+                matched.LastUsedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            }
+            else if (isLoopback || user.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normIp))
+            {
+                authMode = isLoopback ? "LocalHubBootstrap" : "StaticIp";
+            }
+            else
+            {
+                return (false, true, "当前设备授权已撤销或 IP 已不在登记范围，请重新登录", null);
+            }
+
+            var issuedAtOffset = DateTimeOffset.UtcNow;
+            var issuedAt = issuedAtOffset.ToString("O");
+            var expiresAt = issuedAtOffset.Add(AppConstants.AccountSessionLifetime).ToString("O");
+            var effectiveDevId = string.IsNullOrWhiteSpace(deviceId) ? $"ip-{normIp}" : deviceId.Trim();
+            var sig = _identity.SignAccountSession(user.Username, user.Role, effectiveDevId, issuedAt, expiresAt);
+            return (true, false, "", new UserAccountSession
+            {
+                Username = user.Username,
+                Department = user.Department,
+                Role = user.Role,
+                VerifiedIp = normIp,
+                AuthMode = authMode,
+                HubUrl = hubUrl,
+                HubPublicKeyPem = _identity.PublicKeyPem,
+                IssuedAt = issuedAt,
+                ExpiresAt = expiresAt,
+                Signature = sig
+            });
+        }
+    }
+
+    public UserRole? GetRequestActorRole(string clientIp, string method, string pathAndQuery, IReadOnlyDictionary<string, string>? headers)
+    {
+        var normIp = NetworkUtils.NormalizeIp(clientIp);
+        lock (_usersLock)
+        {
+            // 优先校验证书/设备 ECDSA 签名，确保普通管理员即使在本机 127.0.0.1 开启中心也不能越权到超级管理员
+            UserRole? matchedSigRole = null;
+            foreach (var u in _users.Values.Where(u => u.DeletedAtUnix == 0 && u.Enabled))
+            {
+                if (VerifyUserDeviceHeadersUnsafe(u, method, pathAndQuery, headers, out _))
+                {
+                    if (matchedSigRole is null || u.Role > matchedSigRole)
+                        matchedSigRole = u.Role;
+                }
+            }
+            if (matchedSigRole is not null)
+                return matchedSigRole;
+
+            if (NetworkUtils.IsLoopbackOrLocal(normIp))
+                return UserRole.SuperAdmin;
+
+            UserRole? matchedIpRole = null;
+            foreach (var u in _users.Values.Where(u => u.DeletedAtUnix == 0 && u.Enabled && u.Role is UserRole.Admin or UserRole.SuperAdmin))
+            {
+                if (u.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normIp))
+                {
+                    if (matchedIpRole is null || u.Role > matchedIpRole)
+                        matchedIpRole = u.Role;
+                }
+            }
+            return matchedIpRole;
+        }
+    }
+
+    public bool IsHubAdminRequest(string clientIp, string method, string pathAndQuery, IReadOnlyDictionary<string, string>? headers)
+        => GetRequestActorRole(clientIp, method, pathAndQuery, headers) is UserRole.Admin or UserRole.SuperAdmin;
+
+    public bool VerifyPeerHubSyncRequest(
+        string method,
+        string path,
+        string rawBody,
+        IReadOnlyDictionary<string, string> headers,
+        IReadOnlyCollection<string>? trustedPeerKeys)
+    {
+        if (!headers.TryGetValue("X-LanDoc-Device", out var devId) ||
+            !headers.TryGetValue("X-LanDoc-Ts", out var ts) ||
+            !headers.TryGetValue("X-LanDoc-Nonce", out var nonce) ||
+            !headers.TryGetValue("X-LanDoc-Body-Sha256", out var bodySha) ||
+            !headers.TryGetValue("X-LanDoc-Sig", out var sig) ||
+            string.IsNullOrWhiteSpace(devId) ||
+            string.IsNullOrWhiteSpace(nonce))
+            return false;
+
+        var candidateKeys = new HashSet<string>(StringComparer.Ordinal);
+        if (!string.IsNullOrWhiteSpace(_identity.PublicKeyPem))
+            candidateKeys.Add(_identity.PublicKeyPem.Trim());
+        foreach (var tk in trustedPeerKeys ?? [])
+        {
+            if (!string.IsNullOrWhiteSpace(tk))
+                candidateKeys.Add(tk.Trim());
+        }
+        lock (_usersLock)
+        {
+            foreach (var u in _users.Values.Where(u => u.DeletedAtUnix == 0 && u.Enabled && u.Role == UserRole.SuperAdmin))
+            {
+                foreach (var dev in u.BoundDevices.Where(d => !string.IsNullOrWhiteSpace(d.PublicKeyPem)))
+                    candidateKeys.Add(dev.PublicKeyPem.Trim());
+            }
+        }
+
+        if (!candidateKeys.Any(k => NodeIdentityStore.VerifySyncPayload(k, method, path, rawBody, devId, ts, nonce, bodySha, sig)))
+            return false;
+
+        return TryConsumeSyncNonce(devId.Trim(), nonce.Trim());
+    }
+
+    private bool TryConsumeSyncNonce(string deviceId, string nonce)
+    {
+        var nowSec = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (_syncNonces.Count > 512)
+        {
+            foreach (var kv in _syncNonces)
+            {
+                if (nowSec - kv.Value > 600)
+                    _syncNonces.TryRemove(kv.Key, out _);
+            }
+        }
+        return _syncNonces.TryAdd($"{deviceId}|{nonce}", nowSec);
+    }
+
+    private HubUserAccount? FindUserByNameUnsafe(string rawName)
+    {
+        var clean = (rawName ?? "").Trim();
+        if (string.IsNullOrEmpty(clean)) return null;
+        if (_users.TryGetValue(clean, out var exact) && exact.DeletedAtUnix == 0) return exact;
+        var baseClean = StripNote(clean);
+        return _users.Values.FirstOrDefault(u => u.DeletedAtUnix == 0 && StripNote(u.Username).Equals(baseClean, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static string StripNote(string name)
+    {
+        var s = (name ?? "").Trim();
+        int idx = s.IndexOfAny(['(', '（']);
+        return idx > 0 ? s[..idx].Trim() : s;
+    }
+
+    private static void BindDeviceToUserUnsafe(HubUserAccount user, string deviceId, string label, string publicKeyPem, string ip)
+    {
+        var now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+        var nowOffset = DateTimeOffset.UtcNow;
+        user.RevokedDevices.Remove(deviceId.Trim());
+        var existing = user.BoundDevices.FirstOrDefault(d => d.DeviceId.Equals(deviceId, StringComparison.OrdinalIgnoreCase));
+        if (existing is not null)
+        {
+            existing.PublicKeyPem = publicKeyPem;
+            if (!string.IsNullOrWhiteSpace(label)) existing.DeviceLabel = label;
+            existing.BoundAt = nowOffset.ToString("O");
+            existing.LastIp = ip;
+            existing.LastUsedAt = now;
+        }
+        else
+        {
+            user.BoundDevices.Add(new BoundDevice
+            {
+                DeviceId = deviceId,
+                DeviceLabel = label,
+                PublicKeyPem = publicKeyPem,
+                BoundAt = nowOffset.ToString("O"),
+                LastIp = ip,
+                LastUsedAt = now
+            });
+        }
+    }
+
+    public (bool Ok, string Error, DepartmentRosterSnapshot? Snapshot) GetDepartmentRosterForRequest(
+        string clientIp,
+        string method,
+        string pathAndQuery,
+        IReadOnlyDictionary<string, string>? headers,
+        string? requestedUser = null)
+    {
+        var normIp = NetworkUtils.NormalizeIp(clientIp);
+        lock (_usersLock)
+        {
+            HubUserAccount? caller = null;
+            if (headers is not null)
+            {
+                caller = _users.Values
+                    .Where(u => u.DeletedAtUnix == 0 && u.Enabled)
+                    .FirstOrDefault(u => VerifyUserDeviceHeadersUnsafe(u, method, pathAndQuery, headers, out _));
+            }
+            if (caller is null && !NetworkUtils.IsLoopbackOrLocal(normIp))
+            {
+                caller = _users.Values.FirstOrDefault(u =>
+                    u.DeletedAtUnix == 0 && u.Enabled &&
+                    u.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normIp));
+            }
+            if (caller is null && NetworkUtils.IsLoopbackOrLocal(normIp))
+            {
+                if (!string.IsNullOrWhiteSpace(requestedUser))
+                    caller = FindUserByNameUnsafe(requestedUser);
+                caller ??= _users.Values
+                    .Where(u => u.DeletedAtUnix == 0 && u.Enabled)
+                    .OrderByDescending(u => u.Role == UserRole.SuperAdmin)
+                    .FirstOrDefault();
+            }
+
+            if (caller is null || caller.DeletedAtUnix > 0 || !caller.Enabled)
+                return (false, "未找到已激活的院内账号或无权同步部门名单", null);
+
+            return (true, "", BuildDepartmentSnapshotUnsafe(caller));
+        }
+    }
+
+    public DepartmentRosterSnapshot? GetDepartmentRosterForUser(string username)
+    {
+        lock (_usersLock)
+        {
+            var user = FindUserByNameUnsafe(username);
+            if (user is null || user.DeletedAtUnix > 0 || !user.Enabled) return null;
+            return BuildDepartmentSnapshotUnsafe(user);
+        }
+    }
+
+    private DepartmentRosterSnapshot BuildDepartmentSnapshotUnsafe(HubUserAccount caller)
+    {
+        var dept = (caller.Department ?? "").Trim();
+        var matchingUsers = string.IsNullOrEmpty(dept)
+            ? new List<HubUserAccount> { caller }
+            : _users.Values
+                .Where(u => u.DeletedAtUnix == 0 && u.Enabled &&
+                            u.Department.Trim().Equals(dept, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(u => u.Username, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+        var members = matchingUsers.Select(u => new DepartmentMemberAuth
+        {
+            Username = u.Username,
+            Department = u.Department.Trim(),
+            StaticIps = u.StaticIps.Where(s => !string.IsNullOrWhiteSpace(s)).Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+            BoundDevices = u.BoundDevices
+                .Where(d => !string.IsNullOrWhiteSpace(d.DeviceId) && !string.IsNullOrWhiteSpace(d.PublicKeyPem))
+                .Select(d => new BoundDevice
+                {
+                    DeviceId = d.DeviceId,
+                    DeviceLabel = d.DeviceLabel,
+                    PublicKeyPem = d.PublicKeyPem
+                })
+                .ToList()
+        }).ToList();
+
+        var canonicalJson = JsonSerializer.Serialize(members, new JsonSerializerOptions
+        {
+            WriteIndented = false,
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+        });
+        var rv = RosterVersion;
+        return new DepartmentRosterSnapshot
+        {
+            Department = dept,
+            RosterVersion = rv,
+            SyncedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+            HubDeviceId = _identity.DeviceId,
+            Signature = _identity.SignDepartmentRoster(dept, rv, canonicalJson),
+            Members = members
+        };
+    }
+
+    public string? ResolvePublishedPackagePath(WorkspaceConfig cfg)
+    {
+        if (!string.IsNullOrWhiteSpace(cfg.HubPackageZipPath) && File.Exists(cfg.HubPackageZipPath.Trim()))
+            return Path.GetFullPath(cfg.HubPackageZipPath.Trim());
+
+        foreach (var cand in new[]
+                 {
+                     Path.Combine(AppContext.BaseDirectory, "LanDocShare.zip"),
+                     Path.Combine(AppContext.BaseDirectory, "..", "LanDocShare.zip"),
+                     Path.Combine(_stateDir, "..", "LanDocShare.zip")
+                 })
+        {
+            var full = Path.GetFullPath(cand);
+            if (File.Exists(full))
+                return full;
+        }
+        return null;
+    }
+
+    public ReleaseManifestDto GetPublishedReleaseInfo(WorkspaceConfig cfg)
+    {
+        string? zipPath = ResolvePublishedPackagePath(cfg);
+
+        if (string.IsNullOrEmpty(zipPath))
+        {
+            return new ReleaseManifestDto
+            {
+                Available = false,
+                Version = AppConstants.Version,
+                HubDeviceId = _identity.DeviceId
+            };
+        }
+
+        var zipInfo = new FileInfo(zipPath);
+        var zipDir = Path.GetDirectoryName(zipPath)!;
+        var latestJsonPath = File.Exists(Path.Combine(zipDir, "latest.json"))
+            ? Path.Combine(zipDir, "latest.json")
+            : (File.Exists(Path.Combine(zipDir, "..", "latest.json")) ? Path.GetFullPath(Path.Combine(zipDir, "..", "latest.json")) : "");
+        long jsonTicks = !string.IsNullOrEmpty(latestJsonPath) && File.Exists(latestJsonPath)
+            ? new FileInfo(latestJsonPath).LastWriteTimeUtc.Ticks
+            : 0;
+        var cacheKey = $"{zipPath}|{zipInfo.Length}|{zipInfo.LastWriteTimeUtc.Ticks}|{latestJsonPath}|{jsonTicks}";
+
+        lock (_releaseCacheLock)
+        {
+            if (_releaseCache is { } cached && cached.CacheKey == cacheKey)
+                return cached.Manifest;
+        }
+
+        string version = AppConstants.Version;
+        string releasedAt = zipInfo.LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss");
+        var notes = new List<string>();
+        if (!string.IsNullOrEmpty(latestJsonPath) && File.Exists(latestJsonPath))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(latestJsonPath, Encoding.UTF8));
+                var root = doc.RootElement;
+                if (root.TryGetProperty("version", out var vp) && !string.IsNullOrWhiteSpace(vp.GetString()))
+                    version = vp.GetString()!.Trim();
+                if (root.TryGetProperty("released_at", out var rp) && !string.IsNullOrWhiteSpace(rp.GetString()))
+                    releasedAt = rp.GetString()!.Trim();
+                if (root.TryGetProperty("notes", out var np))
+                {
+                    if (np.ValueKind == JsonValueKind.Array)
+                        notes.AddRange(np.EnumerateArray().Select(x => x.GetString() ?? "").Where(s => !string.IsNullOrWhiteSpace(s)));
+                    else if (np.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(np.GetString()))
+                        notes.Add(np.GetString()!);
+                }
+            }
+            catch { }
+        }
+
+        string sha256;
+        using (var fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            sha256 = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+        }
+        long size = zipInfo.Length;
+        var manifest = new ReleaseManifestDto
+        {
+            Available = true,
+            Version = version,
+            Sha256 = sha256,
+            Size = size,
+            ReleasedAt = releasedAt,
+            Notes = notes,
+            DownloadUrl = "/download",
+            HubDeviceId = _identity.DeviceId,
+            Signature = _identity.SignReleaseManifest(version, sha256, size)
+        };
+
+        lock (_releaseCacheLock)
+            _releaseCache = (cacheKey, manifest);
+
+        return manifest;
+    }
+
+    private static bool VerifyUserDeviceHeadersUnsafe(
+        HubUserAccount user,
+        string method,
+        string pathAndQuery,
+        IReadOnlyDictionary<string, string>? headers,
+        out BoundDevice? matched)
+    {
+        matched = null;
+        if (headers is null) return false;
+        if (!headers.TryGetValue("X-LanDoc-Device", out var devId) ||
+            !headers.TryGetValue("X-LanDoc-Ts", out var ts) ||
+            !headers.TryGetValue("X-LanDoc-Sig", out var sig) ||
+            string.IsNullOrWhiteSpace(devId))
+            return false;
+
+        var bound = user.BoundDevices.FirstOrDefault(d =>
+            d.DeviceId.Equals(devId, StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(d.PublicKeyPem));
+        if (bound is null) return false;
+        if (!NodeIdentityStore.VerifyRequestSignature(bound.PublicKeyPem, method, pathAndQuery, devId, ts, sig))
+            return false;
+        matched = bound;
+        return true;
+    }
+}
+
+public static class RegistryHubServerHost
+{
+    public static WebApplication BuildHubApp(
+        RegistryHubStore store,
+        Func<WorkspaceConfig> getConfig,
+        int port)
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(k => k.ListenAnyIP(port));
+
+        var app = builder.Build();
+        var rateLimiter = new SlidingWindowRateLimiter(150, 60);
+
+        bool GuardCidr(HttpContext ctx, out string clientIp)
+        {
+            clientIp = NetworkUtils.NormalizeIp(ctx.Connection.RemoteIpAddress?.ToString() ?? "127.0.0.1");
+            var cfg = getConfig();
+            if (!NetworkUtils.IsLoopbackOrLocal(clientIp))
+            {
+                if (NetworkUtils.IpMatchesCidrs(clientIp, cfg.Fence.DeniedCidrs) ||
+                    !NetworkUtils.IpMatchesCidrs(clientIp, cfg.Fence.AllowedIntranetCidrs))
+                {
+                    ctx.Response.StatusCode = 403;
+                    return false;
+                }
+            }
+            if (!rateLimiter.Allow(clientIp))
+            {
+                ctx.Response.StatusCode = 429;
+                return false;
+            }
+            return true;
+        }
+
+        app.MapGet("/api/anchor-challenge", (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out _)) return Results.Json(new { error = "forbidden" }, statusCode: ctx.Response.StatusCode);
+            var nonce = ctx.Request.Query["nonce"].ToString();
+            if (string.IsNullOrWhiteSpace(nonce)) nonce = "ping";
+            return Results.Json(new
+            {
+                ok = true,
+                hubId = store.Identity.DeviceId,
+                publicKeyPem = store.Identity.PublicKeyPem,
+                nonce,
+                signature = store.Identity.SignAnchorChallenge(nonce),
+                server_time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
+            });
+        });
+
+        app.MapGet("/health", (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var q = NetworkUtils.ParseQueryCompat(ctx.Request.QueryString.Value);
+            var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
+            var libs = store.GetVisibleLibraries(ip, q.GetValueOrDefault("name", ""), ExtractHeaders(ctx), ctx.Request.Method, pathAndQuery);
+            var release = store.GetPublishedReleaseInfo(getConfig());
+            return Results.Json(new
+            {
+                status = "online",
+                service = "landoc-registry",
+                version = AppConstants.Version,
+                latest_version = release.Available ? release.Version : AppConstants.Version,
+                roster_version = store.RosterVersion,
+                libraries = libs.Count,
+                server_time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
+            });
+        });
+
+        app.MapGet("/api/info", (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var q = NetworkUtils.ParseQueryCompat(ctx.Request.QueryString.Value);
+            var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
+            var libs = store.GetVisibleLibraries(ip, q.GetValueOrDefault("name", ""), ExtractHeaders(ctx), ctx.Request.Method, pathAndQuery);
+            var release = store.GetPublishedReleaseInfo(getConfig());
+            return Results.Json(new
+            {
+                service = "landoc-registry",
+                version = AppConstants.Version,
+                latest_version = release.Available ? release.Version : AppConstants.Version,
+                roster_version = store.RosterVersion,
+                libraries = libs.Count,
+                roster_available = File.Exists(store.RosterFilePath)
+            });
+        });
+
+        app.MapGet("/api/update", (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out _)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var release = store.GetPublishedReleaseInfo(getConfig());
+            return Results.Json(new
+            {
+                ok = true,
+                available = release.Available,
+                version = release.Version,
+                sha256 = release.Sha256,
+                size = release.Size,
+                released_at = release.ReleasedAt,
+                notes = release.Notes,
+                download_url = release.DownloadUrl,
+                hubDeviceId = release.HubDeviceId,
+                signature = release.Signature
+            });
+        });
+
+        app.MapGet("/libraries", (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var q = NetworkUtils.ParseQueryCompat(ctx.Request.QueryString.Value);
+            var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
+            var libs = store.GetVisibleLibraries(ip, q.GetValueOrDefault("name", ""), ExtractHeaders(ctx), ctx.Request.Method, pathAndQuery);
+            var release = store.GetPublishedReleaseInfo(getConfig());
+            return Results.Json(new
+            {
+                count = libs.Count,
+                online = libs.Count(x => (bool)x["online"]),
+                online_ttl_seconds = (int)RegistryHubStore.OnlineTtlSeconds,
+                latest_version = release.Available ? release.Version : AppConstants.Version,
+                roster_version = store.RosterVersion,
+                server_time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                libraries = libs
+            });
+        });
+
+        app.MapPost("/register", async (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            try
+            {
+                using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+                var entry = store.Register(ip, doc.RootElement);
+                var release = store.GetPublishedReleaseInfo(getConfig());
+                var latestVer = release.Available ? release.Version : AppConstants.Version;
+                bool upgrade = release.Available && SemVerHelper.Compare(latestVer, entry.Version) > 0;
+                return Results.Json(new
+                {
+                    ok = true,
+                    server_time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                    key = entry.Key,
+                    latest_version = latestVer,
+                    upgrade,
+                    update_available = upgrade,
+                    update_sha256 = release.Available ? release.Sha256 : "",
+                    update_size = release.Available ? release.Size : 0,
+                    update_notes = release.Available ? release.Notes : new List<string>(),
+                    update_signature = release.Available ? release.Signature : "",
+                    roster_version = store.RosterVersion
+                });
+            }
+            catch (Exception ex)
+            {
+                return Results.Json(new { error = ex.Message }, statusCode: 400);
+            }
+        });
+
+        app.MapGet("/roster.csv", (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var cfg = getConfig();
+            if (!cfg.HubRosterPublic && !NetworkUtils.IsLoopbackOrLocal(ip))
+                return Results.Json(new { error = "roster not public" }, statusCode: 403);
+            if (!File.Exists(store.RosterFilePath))
+                return Results.Json(new { error = "roster not published" }, statusCode: 404);
+            return Results.File(store.RosterFilePath, "text/csv; charset=utf-8", "roster.csv");
+        });
+
+        static Dictionary<string, string> ExtractHeaders(HttpContext ctx)
+        {
+            var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var h in ctx.Request.Headers) dict[h.Key] = h.Value.ToString();
+            return dict;
+        }
+
+        app.MapGet("/api/v2/auth/directory-names", (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            return Results.Json(new
+            {
+                ok = true,
+                currentIp = ip,
+                names = store.GetDirectoryNames()
+            });
+        });
+
+        app.MapGet("/api/v2/hub/department-roster", (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
+            var requestedUser = ctx.Request.Query["username"].ToString();
+            var (ok, err, snapshot) = store.GetDepartmentRosterForRequest(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx), requestedUser);
+            if (!ok || snapshot is null)
+                return Results.Json(new { ok = false, error = err }, statusCode: 403);
+            return Results.Json(new { ok = true, snapshot });
+        });
+
+        app.MapPost("/api/v2/auth/login", async (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var root = doc.RootElement;
+            var username = root.TryGetProperty("username", out var un) ? un.GetString() ?? "" : "";
+            var deviceId = root.TryGetProperty("deviceId", out var di) ? di.GetString() ?? "" : "";
+            var pubKey = root.TryGetProperty("publicKeyPem", out var pk) ? pk.GetString() ?? "" : "";
+            var devLabel = root.TryGetProperty("deviceLabel", out var dl) ? dl.GetString() ?? "" : "";
+            var activationCode = root.TryGetProperty("activationCode", out var ac) ? ac.GetString() ?? "" : "";
+            var hostHeader = ctx.Request.Host.Value;
+            var hubUrl = string.IsNullOrWhiteSpace(hostHeader) ? $"http://127.0.0.1:{port}" : $"{ctx.Request.Scheme}://{hostHeader}";
+
+            var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
+            var (ok, needsCode, msg, session) = store.AuthenticateUser(
+                ip, username, deviceId, pubKey, devLabel, activationCode,
+                ExtractHeaders(ctx), ctx.Request.Method, pathAndQuery, hubUrl);
+
+            if (!ok)
+                return Results.Json(new { ok = false, needsActivationCode = needsCode, currentIp = ip, error = msg }, statusCode: 401);
+
+            return Results.Json(new
+            {
+                ok = true,
+                message = msg,
+                session,
+                addressBook = store.GetAddressBookEntries()
+            });
+        });
+
+        app.MapPost("/api/v2/auth/refresh", async (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var root = doc.RootElement;
+            var username = root.TryGetProperty("username", out var un) ? un.GetString() ?? "" : "";
+            var deviceId = root.TryGetProperty("deviceId", out var di) ? di.GetString() ?? "" : "";
+            var hostHeader = ctx.Request.Host.Value;
+            var hubUrl = string.IsNullOrWhiteSpace(hostHeader) ? $"http://127.0.0.1:{port}" : $"{ctx.Request.Scheme}://{hostHeader}";
+            var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
+
+            var (ok, revoked, err, session) = store.RefreshUserSession(ip, username, deviceId, ExtractHeaders(ctx), ctx.Request.Method, pathAndQuery, hubUrl);
+            if (!ok || session is null)
+                return Results.Json(new { ok = false, revoked, error = err }, statusCode: 403);
+            return Results.Json(new { ok = true, session });
+        });
+
+        app.MapGet("/api/v2/hub/users", (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
+            var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx));
+            if (actorRole is not (UserRole.Admin or UserRole.SuperAdmin))
+                return Results.Json(new { error = "仅管理员可管理全院账号与角色" }, statusCode: 403);
+            return Results.Json(new
+            {
+                ok = true,
+                users = store.ListUsers(),
+                activationSummaries = store.GetActiveActivationSummaries(actorRole.Value)
+            });
+        });
+
+        app.MapPost("/api/v2/hub/users/upsert", async (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
+            var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx));
+            if (actorRole is not (UserRole.Admin or UserRole.SuperAdmin))
+                return Results.Json(new { error = "仅管理员可修改全院账号" }, statusCode: 403);
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var root = doc.RootElement;
+            var username = root.TryGetProperty("username", out var un) ? un.GetString() ?? "" : "";
+            var department = root.TryGetProperty("department", out var dp) ? dp.GetString() ?? "" : "";
+            var roleStr = root.TryGetProperty("role", out var rl) ? rl.GetString() ?? "Member" : "Member";
+            var role = Enum.TryParse<UserRole>(roleStr, true, out var parsedRole) ? parsedRole : UserRole.Member;
+            var enabled = !root.TryGetProperty("enabled", out var en) || en.GetBoolean();
+            var ips = new List<string>();
+            if (root.TryGetProperty("staticIps", out var arr) && arr.ValueKind == JsonValueKind.Array)
+                ips.AddRange(arr.EnumerateArray().Select(x => x.GetString() ?? ""));
+            else if (root.TryGetProperty("ipsText", out var it))
+                ips.AddRange((it.GetString() ?? "").Split(new[] { ',', '，', ';', '；', ' ', '\n' }, StringSplitOptions.RemoveEmptyEntries));
+
+            var (ok, err, user) = store.UpsertUser(username, department, role, ips, enabled, actorRole.Value);
+            if (!ok) return Results.Json(new { error = err }, statusCode: err.Contains("仅超级管理员") ? 403 : 400);
+            return Results.Json(new { ok = true, user });
+        });
+
+        app.MapPost("/api/v2/hub/users/delete", async (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
+            var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx));
+            if (actorRole is not (UserRole.Admin or UserRole.SuperAdmin))
+                return Results.Json(new { error = "仅管理员可删除账号" }, statusCode: 403);
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var root = doc.RootElement;
+            var names = new List<string>();
+            if (root.TryGetProperty("username", out var un) && !string.IsNullOrWhiteSpace(un.GetString()))
+                names.Add(un.GetString()!);
+            if (root.TryGetProperty("usernames", out var arr) && arr.ValueKind == JsonValueKind.Array)
+                names.AddRange(arr.EnumerateArray().Select(x => x.GetString() ?? ""));
+
+            var (ok, err, removed) = store.DeleteUsers(names, actorRole.Value);
+            if (!ok) return Results.Json(new { error = err }, statusCode: err.Contains("仅超级管理员") ? 403 : 400);
+            return Results.Json(new { ok = true, removed });
+        });
+
+        app.MapPost("/api/v2/hub/users/import-csv", async (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
+            var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx));
+            if (actorRole is not (UserRole.Admin or UserRole.SuperAdmin))
+                return Results.Json(new { error = "仅管理员可批量导入全院账号" }, statusCode: 403);
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var csvText = doc.RootElement.TryGetProperty("csvText", out var ctProp) ? ctProp.GetString() ?? "" : "";
+            var (imported, total, warnings) = store.ImportUsersFromCsv(csvText, actorRole.Value);
+            if (imported == 0) return Results.Json(new { error = "未解析到有效的同事记录" }, statusCode: 400);
+            return Results.Json(new { ok = true, imported, total, warnings });
+        });
+
+        app.MapPost("/api/v2/hub/users/activation-code", async (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
+            var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx));
+            if (actorRole is not (UserRole.Admin or UserRole.SuperAdmin))
+                return Results.Json(new { error = "仅管理员可签发设备激活码" }, statusCode: 403);
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var username = doc.RootElement.TryGetProperty("username", out var un) ? un.GetString() ?? "" : "";
+            var (ok, err, code) = store.CreateActivationCode(username, actorRole.Value);
+            if (!ok) return Results.Json(new { error = err }, statusCode: err.Contains("仅超级管理员") ? 403 : 400);
+            return Results.Json(new { ok = true, activation = code });
+        });
+
+        app.MapPost("/api/v2/hub/users/revoke-device", async (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
+            var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx));
+            if (actorRole is not (UserRole.Admin or UserRole.SuperAdmin))
+                return Results.Json(new { error = "仅管理员可解绑设备" }, statusCode: 403);
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var username = doc.RootElement.TryGetProperty("username", out var un) ? un.GetString() ?? "" : "";
+            var deviceId = doc.RootElement.TryGetProperty("deviceId", out var di) ? di.GetString() ?? "" : "";
+            var (ok, err) = store.RevokeUserDevice(username, deviceId, actorRole.Value);
+            if (!ok && err.Contains("仅超级管理员"))
+                return Results.Json(new { error = err }, statusCode: 403);
+            return Results.Json(new { ok, error = err });
+        });
+
+        app.MapPost("/api/v2/hub/sync-users", async (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out _)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            using var sr = new StreamReader(ctx.Request.Body, Encoding.UTF8);
+            var rawBody = await sr.ReadToEndAsync(ctx.RequestAborted);
+            if (!store.VerifyPeerHubSyncRequest(
+                    ctx.Request.Method,
+                    ctx.Request.Path.Value ?? "/api/v2/hub/sync-users",
+                    rawBody,
+                    ExtractHeaders(ctx),
+                    getConfig().TrustedPeerHubPublicKeys))
+            {
+                return Results.Json(new { error = "仅受信任的协同中心节点合法签名且未重放请求可互相同步全院账号" }, statusCode: 403);
+            }
+
+            try
+            {
+                using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(rawBody) ? "{}" : rawBody);
+                if (doc.RootElement.TryGetProperty("users", out var arr) && arr.ValueKind == JsonValueKind.Array)
+                {
+                    var incoming = JsonSerializer.Deserialize<List<HubUserAccount>>(
+                        arr.GetRawText(),
+                        new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? [];
+                    store.MergePeerUsers(incoming);
+                }
+            }
+            catch { }
+
+            var allUsers = store.ListUsersIncludingTombstones();
+            var usersJson = JsonSerializer.Serialize(allUsers, new JsonSerializerOptions
+            {
+                WriteIndented = false,
+                PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+                PropertyNameCaseInsensitive = true
+            });
+            var respNonce = Guid.NewGuid().ToString("N");
+            var signHeaders = store.Identity.SignSyncPayload("RESP", "/api/v2/hub/sync-users", usersJson, respNonce);
+            return Results.Json(new
+            {
+                ok = true,
+                usersJson,
+                users = allUsers,
+                hubDeviceId = signHeaders["X-LanDoc-Device"],
+                ts = signHeaders["X-LanDoc-Ts"],
+                nonce = signHeaders["X-LanDoc-Nonce"],
+                bodySha256 = signHeaders["X-LanDoc-Body-Sha256"],
+                signature = signHeaders["X-LanDoc-Sig"]
+            });
+        });
+
+        app.MapPost("/roster", async (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
+            var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx));
+            if (actorRole is not (UserRole.Admin or UserRole.SuperAdmin))
+                return Results.Json(new { error = "只允许登记中心所在机器或管理员账号发布全院通讯录" }, statusCode: 403);
+            using var sr = new StreamReader(ctx.Request.Body, Encoding.UTF8);
+            var csv = await sr.ReadToEndAsync();
+            try
+            {
+                var (entries, warnings) = RosterBookHelper.ParseCsv(csv);
+                if (entries.Count == 0)
+                    return Results.Json(new { error = "名单为空" }, statusCode: 400);
+                var normalized = RosterBookHelper.FormatCsv(entries);
+                File.WriteAllText(store.RosterFilePath, normalized, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+                var (_, _, importWarnings) = store.ImportUsersFromCsv(normalized, actorRole.Value);
+                warnings.AddRange(importWarnings);
+                return Results.Json(new
+                {
+                    ok = true,
+                    count = entries.Count,
+                    warnings,
+                    server_time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
+                });
+            }
+            catch (Exception ex)
+            {
+                return Results.Json(new { error = ex.Message }, statusCode: 400);
+            }
+        });
+
+        app.MapGet("/skill.zip", (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out _)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var host = ctx.Request.Host.Value;
+            var regUrl = string.IsNullOrWhiteSpace(host) ? $"http://127.0.0.1:{port}" : $"http://{host}";
+            var zipBytes = BuildClientSkillZip(regUrl);
+            return Results.File(zipBytes, "application/zip", "lan-lib-search.zip");
+        });
+
+        app.MapGet("/download", (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out _)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var pkg = store.ResolvePublishedPackagePath(getConfig());
+            if (string.IsNullOrWhiteSpace(pkg) || !File.Exists(pkg))
+                return Results.Json(new { error = "package not available", hint = "中心尚未配置客户端安装包路径" }, statusCode: 404);
+            return Results.File(Path.GetFullPath(pkg), "application/zip", Path.GetFileName(pkg), enableRangeProcessing: true);
+        });
+
+        app.MapGet("/", (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Content("403 Forbidden", "text/plain", Encoding.UTF8, ctx.Response.StatusCode);
+            var libs = store.GetVisibleLibraries(ip);
+            var host = ctx.Request.Host.Value;
+            var baseUrl = string.IsNullOrWhiteSpace(host) ? $"http://127.0.0.1:{port}" : $"http://{host}";
+            var rows = string.Join("", libs.Select(l =>
+                $"<tr><td>{System.Net.WebUtility.HtmlEncode(Convert.ToString(l["name"]))}</td>" +
+                $"<td><a href='{System.Net.WebUtility.HtmlEncode(Convert.ToString(l["url"]))}'>{System.Net.WebUtility.HtmlEncode(Convert.ToString(l["lib_name"]))}</a></td>" +
+                $"<td>{l["doc_count"]} 篇</td>" +
+                $"<td>{((bool)l["online"] ? "<span style='color:#16a34a'>● 在线</span>" : "<span style='color:#94a3b8'>○ 离线</span>")}</td></tr>"));
+            if (string.IsNullOrEmpty(rows))
+                rows = "<tr><td colspan='4' style='color:#64748b;text-align:center;padding:20px'>当前没有对你的 IP 开放的在线资料库</td></tr>";
+
+            var html = $$"""
+                <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+                <title>LanDocShare · 院内知识库登记中心</title>
+                <style>
+                body{margin:0;padding:40px 20px;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif;background:#f8fafc;color:#0f172a}
+                main{max-width:860px;margin:0 auto}
+                .card{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:20px 24px;margin-bottom:16px;box-shadow:0 1px 2px rgba(15,23,42,.04)}
+                h1{margin:0 0 6px;font-size:24px} h2{margin:0 0 12px;font-size:15px;color:#475569}
+                .btn{display:inline-block;padding:8px 16px;border-radius:8px;background:#2563eb;color:#fff;text-decoration:none;font-weight:500;margin-right:10px}
+                table{width:100%;border-collapse:collapse;font-size:14px}
+                th,td{padding:10px 8px;border-bottom:1px solid #f1f5f9;text-align:left}
+                th{color:#64748b;font-weight:600} a{color:#2563eb;text-decoration:none}
+                code{background:#f1f5f9;padding:2px 6px;border-radius:5px;font-size:13px}
+                </style></head><body><main>
+                <h1>LanDocShare · 院内知识库登记中心</h1>
+                <p style="color:#64748b;margin:0 0 24px">仅共享文档命中片段与内嵌表格，绝不开放原文查看与下载 · 登记中心地址：<code>{{System.Net.WebUtility.HtmlEncode(baseUrl)}}</code></p>
+                <div class="card"><h2>快速获取客户端与 AI 技能包</h2>
+                <a class="btn" href="/download">下载桌面工作台 (LanDocShare.zip)</a>
+                <a class="btn" style="background:#0f172a" href="/skill.zip">下载 AI 检索技能包 (lan-lib-search.zip)</a>
+                </div>
+                <div class="card"><h2>当前对你开放的知识库（点击任一在线库可直接进入全院联合检索页）</h2>
+                <table><thead><tr><th>库主人</th><th>知识库（点击进入检索）</th><th>文档数</th><th>状态</th></tr></thead><tbody>{{rows}}</tbody></table>
+                </div>
+                </main></body></html>
+                """;
+            return Results.Content(html, "text/html; charset=utf-8");
+        });
+
+        return app;
+    }
+
+    public static byte[] BuildClientSkillZip(string registryUrl)
+    {
+        using var ms = new MemoryStream();
+        using (var zf = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            var skillDir = FindSkillTemplateDir();
+            if (skillDir is not null && Directory.Exists(skillDir))
+            {
+                foreach (var file in Directory.EnumerateFiles(skillDir, "*", SearchOption.AllDirectories))
+                {
+                    if (file.Contains("__pycache__", StringComparison.OrdinalIgnoreCase)) continue;
+                    var rel = Path.GetRelativePath(skillDir, file).Replace('\\', '/');
+                    var entry = zf.CreateEntry($"lan-lib-search/{rel}");
+                    using var es = entry.Open();
+                    var data = File.ReadAllBytes(file);
+                    es.Write(data, 0, data.Length);
+                }
+            }
+
+            var cfgJson = JsonSerializer.Serialize(new { registry = registryUrl.TrimEnd('/') }, new JsonSerializerOptions { WriteIndented = true });
+            var cfgEntry = zf.CreateEntry("lan-lib-search/scripts/config.json");
+            using (var cs = cfgEntry.Open())
+            {
+                var bytes = Encoding.UTF8.GetBytes(cfgJson);
+                cs.Write(bytes, 0, bytes.Length);
+            }
+        }
+        return ms.ToArray();
+    }
+
+    private static string? FindSkillTemplateDir()
+    {
+        var baseDir = AppContext.BaseDirectory;
+        foreach (var cand in new[]
+                 {
+                     Path.Combine(baseDir, "skill", "lan-lib-search"),
+                     Path.Combine(baseDir, "..", "..", "..", "..", "..", "skill", "lan-lib-search")
+                 })
+        {
+            var full = Path.GetFullPath(cand);
+            if (Directory.Exists(full)) return full;
+        }
+        return null;
+    }
+}

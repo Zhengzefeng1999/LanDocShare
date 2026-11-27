@@ -1,32 +1,24 @@
-records/
-*.db
-*.zip
-dist/
-dist-next*/
-.tmp-*
-build/
-__pycache__/
-.demo/
-.demo2/
-.demo-src/
-.bench-src/
-.bench/
-.smoke*/
-.demo*/
-
-# 真实样本目录（只在本机做验收，不进仓库）
-测试目录/
-
-# 发版临时笔记（写进 GitHub Release 后即删；别让它污染 git status）
-.release-notes-*.txt
-
+# .NET
+bin/
+obj/
+publish/
 distribution/
+*.user
+*.suo
+.vs/
 
-# 会话临时产物（截图/临时构建目录，不进仓）
-.dsh/
-build_new_*/
-dist_new_*/
+# Node / Web
+node_modules/
+src/LanDocShare.Web/dist/
+src/LanDocShare.Server/wwwroot/
 
-# 打包时生成的"随包默认值"（里面是单位内网地址，源码与仓库都不留）
-landoc/site_defaults.json
-
+# Runtime & Tests
+*.db
+*.db-shm
+*.db-wal
+logs/
+.tmp/
+roster-*.csv
+packaging/site_defaults.local.json
+修复报告.md
+复审报告*.md

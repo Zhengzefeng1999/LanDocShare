@@ -1,0 +1,722 @@
+using System.Diagnostics;
+using System.Net;
+using System.Security.Cryptography.X509Certificates;
+using LanDocShare.Converters;
+using LanDocShare.Core.Discovery;
+using LanDocShare.Core.Models;
+using LanDocShare.Core.Network;
+using LanDocShare.Core.Security;
+using Microsoft.AspNetCore.Builder;
+
+namespace LanDocShare.Server;
+
+/// <summary>
+/// 运行时核心宿主：统一编排配置、内网围栏、设备鉴权、多知识库索引器、联邦检索与可选内嵌登记中心（Hub）
+/// </summary>
+public sealed class LanDocRuntimeHost : IAsyncDisposable
+{
+    public WorkspaceConfig Config { get; private set; }
+    public string? ConfigFilePath { get; }
+    public NodeIdentityStore Identity { get; }
+    public IntranetFenceService Fence { get; }
+    public PeerAuthService Auth { get; }
+    public LibraryIndexingCoordinator Coordinator { get; }
+    public DiscoveryAndFederationService Federation { get; }
+    public RegistryHubStore HubStore { get; }
+
+    public int ListeningPort { get; private set; }
+    public int LocalListeningPort { get; private set; }
+    public bool ShareUsesHttps => ShareCertificate is not null;
+    public bool HasValidAccountSession =>
+        Config.AccountSession is { } s && NodeIdentityStore.VerifyAccountSession(s, Identity.DeviceId, Config.Fence.PinnedHubPublicKeyPem);
+
+    public bool RequiresAccountLogin =>
+        !Config.EnableHubServer &&
+        !string.IsNullOrWhiteSpace(Config.RegistryUrl) &&
+        !HasValidAccountSession;
+
+    public UserRole CurrentUserRole
+    {
+        get
+        {
+            if (HasValidAccountSession) return Config.AccountSession!.Role;
+            if (Config.EnableHubServer || string.IsNullOrWhiteSpace(Config.RegistryUrl)) return UserRole.SuperAdmin;
+            return UserRole.Member;
+        }
+    }
+
+    public bool IsCurrentUserSuperAdmin => CurrentUserRole == UserRole.SuperAdmin;
+    public bool IsCurrentUserAdmin => CurrentUserRole is UserRole.Admin or UserRole.SuperAdmin;
+
+    public bool ClampMemberShareScopes()
+    {
+        bool changed = false;
+        if (!IsCurrentUserSuperAdmin && !string.IsNullOrWhiteSpace(Config.RegistryUrl))
+        {
+            if (!Config.Fence.EnforceIntranetOnly)
+            {
+                Config.Fence.EnforceIntranetOnly = true;
+                changed = true;
+            }
+            if (!Config.Fence.RequireAnchorProbe)
+            {
+                Config.Fence.RequireAnchorProbe = true;
+                changed = true;
+            }
+        }
+        if (!IsCurrentUserAdmin)
+        {
+            if (Config.DefaultScope is ShareScope.Lan or ShareScope.People)
+            {
+                Config.DefaultScope = ShareScope.LocalOnly;
+                changed = true;
+            }
+            foreach (var lib in Config.Libraries)
+            {
+                if (lib.Scope is ShareScope.Lan or ShareScope.People)
+                {
+                    lib.Scope = ShareScope.LocalOnly;
+                    changed = true;
+                }
+            }
+        }
+        if (changed) SaveConfig();
+        return changed;
+    }
+
+    public void ApplySignedAccountSession(UserAccountSession session)
+    {
+        lock (_sessionLock)
+        {
+            _sessionGeneration++;
+            Config.AccountSession = session;
+            if (!string.IsNullOrWhiteSpace(session.Username))
+                Config.OwnerName = session.Username.Trim();
+            if (!string.IsNullOrWhiteSpace(session.Department))
+                Config.Department = session.Department.Trim();
+            ClampMemberShareScopes();
+            SaveConfig();
+        }
+        RuntimeStatusChanged?.Invoke();
+    }
+
+    public void ClearAccountSession()
+    {
+        lock (_sessionLock)
+        {
+            _sessionGeneration++;
+            Config.AccountSession = null;
+            ClampMemberShareScopes();
+            SaveConfig();
+        }
+        RuntimeStatusChanged?.Invoke();
+    }
+    internal X509Certificate2? ShareCertificate { get; private set; }
+    public int? ActiveHubPort { get; private set; }
+    public string HubError { get; private set; } = "";
+
+    // 由桌面端宿主注入的原生系统对话框回调（无头/测试模式下可为空）
+    public Func<string, Task<string?>>? NativeFolderPicker { get; set; }
+    public Func<string, string, Task<string?>>? NativeFilePicker { get; set; }
+    public Func<bool>? IsAutostartEnabled { get; set; }
+    public Action<bool>? SetAutostartEnabled { get; set; }
+    public Action? RequestShutdownForUpdate { get; set; }
+    public UpdateService Updater { get; }
+
+    private readonly string _appDataDir;
+    private WebApplication? _mainApp;
+    private WebApplication? _hubApp;
+    private CancellationTokenSource? _hubSyncCts;
+    private CancellationTokenSource? _accountRefreshCts;
+    private readonly HttpClient _hubSyncHttp = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(4), allowAutoRedirect: false);
+    private readonly SemaphoreSlim _hubLock = new(1, 1);
+    private readonly SemaphoreSlim _rosterSyncLock = new(1, 1);
+    private readonly object _sessionLock = new();
+    private readonly object _deptRosterLock = new();
+    private DepartmentRosterSnapshot _deptRoster;
+    private DateTimeOffset _lastRosterSyncUtc = DateTimeOffset.MinValue;
+    private long _sessionGeneration;
+    internal SemaphoreSlim SettingsLock { get; } = new(1, 1);
+    private bool _ownsShareCertificate;
+
+    public event Action? RuntimeStatusChanged;
+
+    public LanDocRuntimeHost(WorkspaceConfig? config = null, string? configFilePath = null, string? appDataDir = null,
+        X509Certificate2? shareCertificate = null)
+    {
+        _appDataDir = appDataDir ?? WorkspaceConfig.DefaultAppDataDir();
+        ConfigFilePath = configFilePath;
+        Config = config ?? WorkspaceConfig.LoadOrCreate(configFilePath);
+        ShareCertificate = shareCertificate;
+        Identity = NodeIdentityStore.LoadOrCreate(_appDataDir);
+        _deptRoster = DepartmentRosterSnapshot.LoadOrEmpty(_appDataDir);
+        Fence = new IntranetFenceService(() => Config, () => IsCurrentUserSuperAdmin);
+        Auth = new PeerAuthService(
+            () => Config,
+            Fence,
+            Identity,
+            () => IsCurrentUserAdmin,
+            () => RequiresAccountLogin,
+            GetDepartmentAuthorizedPeers);
+        Coordinator = new LibraryIndexingCoordinator(() => Config);
+        Federation = new DiscoveryAndFederationService(
+            () => Config,
+            Fence,
+            Identity,
+            () =>
+            {
+                var (docs, name, _) = Coordinator.GetWorkspaceSummary();
+                return (ListeningPort, docs, name);
+            },
+            getLocalPort: () => LocalListeningPort,
+            isShareHttps: () => ShareUsesHttps,
+            isAdmin: () => IsCurrentUserAdmin,
+            isSessionMissing: () => RequiresAccountLogin,
+            getDeptPeers: GetDepartmentAuthorizedPeers);
+
+        var hubStateDir = Path.Combine(_appDataDir, "hub");
+        HubStore = new RegistryHubStore(hubStateDir, Identity);
+        Updater = new UpdateService(() => Config, () => Config.EnableHubServer ? HubStore.Identity : null, () => RequestShutdownForUpdate?.Invoke());
+
+        Federation.HubRosterVersionObserved += ver =>
+        {
+            if (ver > GetDepartmentRosterSnapshot().RosterVersion)
+                _ = SyncDepartmentRosterAsync(force: true);
+        };
+        Federation.HubUpdateObserved += (ver, sha, size, notes, sig) =>
+        {
+            Updater.ObserveFromHeartbeat(ver, sha, size, notes, sig);
+        };
+
+        Fence.StatusChanged += _ => RuntimeStatusChanged?.Invoke();
+        Coordinator.StateChanged += () => RuntimeStatusChanged?.Invoke();
+    }
+
+    public DepartmentRosterSnapshot GetDepartmentRosterSnapshot()
+    {
+        lock (_deptRosterLock) return _deptRoster;
+    }
+
+    public IReadOnlyList<AuthorizedPeer> GetDepartmentAuthorizedPeers()
+    {
+        var snap = GetDepartmentRosterSnapshot();
+        var myDept = (Config.Department ?? "").Trim();
+        if (!string.IsNullOrEmpty(myDept) && !string.IsNullOrEmpty(snap.Department) &&
+            !myDept.Equals(snap.Department.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return Array.Empty<AuthorizedPeer>();
+        }
+        return snap.Members.Select(m => new AuthorizedPeer
+        {
+            Name = m.Username,
+            Department = m.Department,
+            StaticIps = [.. m.StaticIps],
+            BoundDevices = [.. m.BoundDevices]
+        }).ToList();
+    }
+
+    public async Task<bool> SyncDepartmentRosterAsync(bool force = false, CancellationToken ct = default)
+    {
+        if (!force && DateTimeOffset.UtcNow - _lastRosterSyncUtc < TimeSpan.FromSeconds(10))
+            return false;
+
+        if (!await _rosterSyncLock.WaitAsync(0, ct))
+        {
+            await _rosterSyncLock.WaitAsync(ct);
+            _rosterSyncLock.Release();
+            return true;
+        }
+
+        try
+        {
+            if (!force && DateTimeOffset.UtcNow - _lastRosterSyncUtc < TimeSpan.FromSeconds(10))
+                return false;
+
+            if (Config.EnableHubServer)
+            {
+                var snap = HubStore.GetDepartmentRosterForUser(Config.OwnerName);
+                if (snap is null) return false;
+                lock (_deptRosterLock) _deptRoster = snap;
+                snap.Save(_appDataDir);
+                _lastRosterSyncUtc = DateTimeOffset.UtcNow;
+                return true;
+            }
+
+            if (RequiresAccountLogin) return false;
+            var candidates = new List<string>();
+            var primary = (Config.RegistryUrl ?? "").Trim().TrimEnd('/');
+            if (!string.IsNullOrEmpty(primary)) candidates.Add(primary);
+            foreach (var b in Config.BackupRegistryUrls ?? [])
+            {
+                var u = (b ?? "").Trim().TrimEnd('/');
+                if (!string.IsNullOrEmpty(u) && !candidates.Contains(u, StringComparer.OrdinalIgnoreCase))
+                    candidates.Add(u);
+            }
+            if (candidates.Count == 0) return false;
+
+            var pinnedKey = (Config.Fence.PinnedHubPublicKeyPem ?? "").Trim();
+            if (string.IsNullOrEmpty(pinnedKey))
+                pinnedKey = WorkspaceConfig.TryReadShippedHubPublicKeyPem().Trim();
+            if (string.IsNullOrEmpty(pinnedKey)) return false;
+
+            var path = string.IsNullOrWhiteSpace(Config.OwnerName)
+                ? "/api/v2/hub/department-roster"
+                : $"/api/v2/hub/department-roster?username={Uri.EscapeDataString(Config.OwnerName)}";
+            foreach (var regUrl in candidates)
+            {
+                try
+                {
+                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    cts.CancelAfter(TimeSpan.FromSeconds(3));
+                    using var req = new HttpRequestMessage(HttpMethod.Get, $"{regUrl}{path}");
+                    foreach (var (hk, hv) in Identity.SignOutboundHeaders("GET", path, Config.OwnerName))
+                        req.Headers.TryAddWithoutValidation(hk, hv);
+                    using var resp = await _hubSyncHttp.SendAsync(req, cts.Token);
+                    if (!resp.IsSuccessStatusCode) continue;
+
+                    var body = await resp.Content.ReadAsStringAsync(cts.Token);
+                    using var doc = System.Text.Json.JsonDocument.Parse(body);
+                    if (!doc.RootElement.TryGetProperty("snapshot", out var snapEl)) continue;
+                    var snap = System.Text.Json.JsonSerializer.Deserialize<DepartmentRosterSnapshot>(
+                        snapEl.GetRawText(), new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                    if (snap is null) continue;
+
+                    var membersJson = System.Text.Json.JsonSerializer.Serialize(snap.Members, new System.Text.Json.JsonSerializerOptions
+                    {
+                        WriteIndented = false,
+                        PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase
+                    });
+                    var trustedKeys = new List<string> { pinnedKey };
+                    if (Config.TrustedPeerHubPublicKeys is { Count: > 0 })
+                        trustedKeys.AddRange(Config.TrustedPeerHubPublicKeys);
+
+                    bool verified = trustedKeys.Any(k =>
+                        NodeIdentityStore.VerifyDepartmentRoster(k, snap.Department, snap.RosterVersion, membersJson, snap.Signature));
+                    if (!verified) continue;
+
+                    snap.SyncedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                    lock (_deptRosterLock) _deptRoster = snap;
+                    snap.Save(_appDataDir);
+                    if (!string.IsNullOrWhiteSpace(snap.Department) &&
+                        !snap.Department.Trim().Equals(Config.Department.Trim(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        Config.Department = snap.Department.Trim();
+                        SaveConfig();
+                    }
+                    _lastRosterSyncUtc = DateTimeOffset.UtcNow;
+                    RuntimeStatusChanged?.Invoke();
+                    return true;
+                }
+                catch { }
+            }
+            return false;
+        }
+        finally
+        {
+            _rosterSyncLock.Release();
+        }
+    }
+
+    public void SaveConfig()
+    {
+        Config.Save(ConfigFilePath);
+    }
+
+    internal void ApplySettings(WorkspaceConfig settings)
+    {
+        settings.Save(ConfigFilePath);
+        Config = settings;
+    }
+
+    public async Task StartAsync(int? overridePort = null, CancellationToken ct = default)
+    {
+        var certificatePath = Environment.GetEnvironmentVariable("LANDOC_SHARE_CERT_PATH");
+        if (ShareCertificate is null && !string.IsNullOrWhiteSpace(certificatePath))
+        {
+            ShareCertificate = new X509Certificate2(certificatePath,
+                Environment.GetEnvironmentVariable("LANDOC_SHARE_CERT_PASSWORD"), X509KeyStorageFlags.UserKeySet);
+            _ownsShareCertificate = true;
+        }
+
+        int preferred = overridePort ?? Config.Port;
+        ListeningPort = preferred == 0 ? 0 : NetworkUtils.PickAvailablePort(preferred, AppConstants.DefaultRegistryPort);
+        LocalListeningPort = ShareUsesHttps && preferred != 0
+            ? NetworkUtils.PickAvailablePort(8765, ListeningPort, Config.HubPort)
+            : 0;
+        _mainApp = LibraryServerBuilder.BuildLibraryWebApp(this, ListeningPort);
+        await _mainApp.StartAsync(ct);
+
+        var addresses = _mainApp.Urls.Select(address => new Uri(address)).ToArray();
+        ListeningPort = addresses.First(uri => uri.Scheme == (ShareUsesHttps ? "https" : "http")).Port;
+        LocalListeningPort = addresses.First(uri => uri.Scheme == "http").Port;
+
+        Coordinator.Start();
+        Federation.StartBackgroundLoops();
+
+        if (Config.EnableHubServer)
+        {
+            await EnsureHubStateAsync(true, Config.HubPort, ct);
+            _ = SyncDepartmentRosterAsync(force: true);
+        }
+        else
+        {
+            ClampMemberShareScopes();
+            Fence.RefreshNow();
+            _accountRefreshCts = new CancellationTokenSource();
+            _ = Task.Run(() => RunAccountRefreshLoopAsync(_accountRefreshCts.Token));
+            _ = Task.Run(() => SyncDepartmentRosterAsync(force: true));
+            _ = Task.Run(() => Updater.CheckNowAsync());
+        }
+
+        RuntimeStatusChanged?.Invoke();
+    }
+
+    public async Task EnsureHubStateAsync(bool enable, int port, CancellationToken ct = default)
+    {
+        await _hubLock.WaitAsync(ct);
+        try
+        {
+            if (!enable)
+            {
+                _hubSyncCts?.Cancel();
+                _hubSyncCts?.Dispose();
+                _hubSyncCts = null;
+                if (_hubApp is not null)
+                {
+                    await _hubApp.StopAsync(ct);
+                    await _hubApp.DisposeAsync();
+                    _hubApp = null;
+                }
+                ActiveHubPort = null;
+                HubError = "";
+                return;
+            }
+
+            if (_hubApp is not null && ActiveHubPort == port)
+                return;
+
+            _hubSyncCts?.Cancel();
+            _hubSyncCts?.Dispose();
+            _hubSyncCts = null;
+            if (_hubApp is not null)
+            {
+                await _hubApp.StopAsync(ct);
+                await _hubApp.DisposeAsync();
+                _hubApp = null;
+            }
+
+            try
+            {
+                var hub = RegistryHubServerHost.BuildHubApp(HubStore, () => Config, port);
+                await hub.StartAsync(ct);
+                _hubApp = hub;
+                ActiveHubPort = port;
+                HubError = "";
+
+                if (string.IsNullOrWhiteSpace(Config.RegistryUrl))
+                {
+                    var lanIp = Fence.Current.ActiveIp;
+                    Config.RegistryUrl = $"http://{lanIp}:{port}";
+                    SaveConfig();
+                }
+
+                // 登记中心主机：确保至少有一名超级管理员；先钉住本机中心公钥，再签发带 7 天有效期的 SuperAdmin 会话
+                if (string.IsNullOrWhiteSpace(Config.Fence.PinnedHubPublicKeyPem))
+                    Config.Fence.PinnedHubPublicKeyPem = HubStore.Identity.PublicKeyPem;
+                HubStore.EnsureBootstrapAdmin(Config.OwnerName, Config.Department, Fence.Current.ActiveIp, Identity);
+                if (!HasValidAccountSession)
+                {
+                    var issuedAtOffset = DateTimeOffset.UtcNow;
+                    var issuedAt = issuedAtOffset.ToString("O");
+                    var expiresAt = issuedAtOffset.Add(AppConstants.AccountSessionLifetime).ToString("O");
+                    var sig = HubStore.Identity.SignAccountSession(Config.OwnerName, UserRole.SuperAdmin, Identity.DeviceId, issuedAt, expiresAt);
+                    lock (_sessionLock)
+                    {
+                        _sessionGeneration++;
+                        Config.AccountSession = new UserAccountSession
+                        {
+                            Username = Config.OwnerName,
+                            Department = Config.Department,
+                            Role = UserRole.SuperAdmin,
+                            VerifiedIp = Fence.Current.ActiveIp,
+                            AuthMode = "LocalHubBootstrap",
+                            HubUrl = Config.RegistryUrl,
+                            HubPublicKeyPem = HubStore.Identity.PublicKeyPem,
+                            IssuedAt = issuedAt,
+                            ExpiresAt = expiresAt,
+                            Signature = sig
+                        };
+                        SaveConfig();
+                    }
+                }
+
+                _hubSyncCts = new CancellationTokenSource();
+                _ = Task.Run(() => RunHubPeerSyncLoopAsync(_hubSyncCts.Token));
+            }
+            catch (Exception ex)
+            {
+                ActiveHubPort = null;
+                HubError = $"端口 {port} 启动失败：{ex.Message}";
+            }
+        }
+        finally
+        {
+            _hubLock.Release();
+            RuntimeStatusChanged?.Invoke();
+        }
+    }
+
+    public string GetWorkbenchUrl()
+        => $"http://127.0.0.1:{LocalListeningPort}/?admin_token={Identity.LocalAdminToken}";
+
+    public string GetShareUrl()
+    {
+        var ip = Fence.Current.ActiveIp;
+        return new UriBuilder(ShareUsesHttps ? "https" : "http", ip, ListeningPort).Uri.AbsoluteUri;
+    }
+
+    public static bool RevealOrOpenLocalPath(string fullPath, bool revealInExplorer)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath)) return false;
+        try
+        {
+            if (revealInExplorer)
+            {
+                if (File.Exists(fullPath))
+                {
+                    Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{fullPath}\"") { UseShellExecute = true });
+                    return true;
+                }
+                if (Directory.Exists(fullPath))
+                {
+                    Process.Start(new ProcessStartInfo("explorer.exe", $"\"{fullPath}\"") { UseShellExecute = true });
+                    return true;
+                }
+                return false;
+            }
+
+            if (File.Exists(fullPath) || Directory.Exists(fullPath))
+            {
+                Process.Start(new ProcessStartInfo(fullPath) { UseShellExecute = true });
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private async Task RunHubPeerSyncLoopAsync(CancellationToken ct)
+    {
+        try { await Task.Delay(800, ct); } catch { return; }
+        while (!ct.IsCancellationRequested)
+        {
+            await SyncWithPeerHubsOnceAsync(ct);
+            try { await Task.Delay(TimeSpan.FromSeconds(30), ct); }
+            catch (OperationCanceledException) { break; }
+        }
+    }
+
+    public async Task SyncWithPeerHubsOnceAsync(CancellationToken ct = default)
+    {
+        if (!Config.EnableHubServer || ActiveHubPort is null) return;
+        var peers = GetDistinctPeerHubUrls();
+        if (peers.Count == 0) return;
+
+        var selfIp = Fence.Current.ActiveIp;
+        var localPort = ListeningPort;
+        var jsonOpts = new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+
+        foreach (var peerUrl in peers)
+        {
+            if (ct.IsCancellationRequested) break;
+            try
+            {
+                // 1) 桥接协同中心 / 兼容旧版中心的在线知识库目录（如 10.91.1.197:8767 上的陈鋆库）
+                var rawLibs = await _hubSyncHttp.GetStringAsync($"{peerUrl}/libraries", ct);
+                using var doc = System.Text.Json.JsonDocument.Parse(rawLibs);
+                if (doc.RootElement.TryGetProperty("libraries", out var arr) && arr.ValueKind == System.Text.Json.JsonValueKind.Array)
+                {
+                    var items = System.Text.Json.JsonSerializer.Deserialize<List<RegisteredLibraryEntry>>(arr.GetRawText(), jsonOpts);
+                    if (items is { Count: > 0 })
+                        HubStore.MergePeerHubLibraries(items, selfIp, localPort);
+                }
+            }
+            catch { }
+
+            try
+            {
+                // 2) 与新版协同中心互相同步全院账号与角色（请求体 SHA-256 + ECDSA + nonce 防重放；严格验签响应后再合并）
+                const string syncPath = "/api/v2/hub/sync-users";
+                var payloadJson = System.Text.Json.JsonSerializer.Serialize(
+                    new { users = HubStore.ListUsersIncludingTombstones() }, jsonOpts);
+                var reqNonce = Guid.NewGuid().ToString("N");
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{peerUrl}{syncPath}");
+                foreach (var (hk, hv) in Identity.SignSyncPayload("POST", syncPath, payloadJson, reqNonce))
+                    req.Headers.TryAddWithoutValidation(hk, hv);
+                req.Content = new StringContent(payloadJson, System.Text.Encoding.UTF8, "application/json");
+                using var resp = await _hubSyncHttp.SendAsync(req, ct);
+                if (resp.IsSuccessStatusCode)
+                {
+                    var body = await resp.Content.ReadAsStringAsync(ct);
+                    using var uDoc = System.Text.Json.JsonDocument.Parse(body);
+                    var r = uDoc.RootElement;
+                    var respUsersJson = r.TryGetProperty("usersJson", out var ujP) ? ujP.GetString() ?? "" : "";
+                    var respDev = r.TryGetProperty("hubDeviceId", out var hdP) ? hdP.GetString() ?? "" : "";
+                    var respTs = r.TryGetProperty("ts", out var tsP) ? tsP.GetString() ?? "" : "";
+                    var respNonce = r.TryGetProperty("nonce", out var nP) ? nP.GetString() ?? "" : "";
+                    var respSha = r.TryGetProperty("bodySha256", out var shP) ? shP.GetString() ?? "" : "";
+                    var respSig = r.TryGetProperty("signature", out var sgP) ? sgP.GetString() ?? "" : "";
+
+                    var trustedKeys = new List<string>();
+                    if (Config.TrustedPeerHubPublicKeys is { Count: > 0 })
+                        trustedKeys.AddRange(Config.TrustedPeerHubPublicKeys);
+                    if (!string.IsNullOrWhiteSpace(Config.Fence.PinnedHubPublicKeyPem))
+                        trustedKeys.Add(Config.Fence.PinnedHubPublicKeyPem);
+
+                    bool verified = trustedKeys.Any(k => NodeIdentityStore.VerifySyncPayload(
+                        k, "RESP", syncPath, respUsersJson, respDev, respTs, respNonce, respSha, respSig));
+                    if (verified && !string.IsNullOrWhiteSpace(respUsersJson))
+                    {
+                        var remoteUsers = System.Text.Json.JsonSerializer.Deserialize<List<HubUserAccount>>(respUsersJson, jsonOpts);
+                        if (remoteUsers is { Count: > 0 })
+                            HubStore.MergePeerUsers(remoteUsers);
+                    }
+                }
+            }
+            catch { }
+        }
+    }
+
+    private List<string> GetDistinctPeerHubUrls()
+    {
+        var list = new List<string>();
+        var selfAuthority = string.IsNullOrWhiteSpace(Fence.Current.ActiveIp) || ActiveHubPort is null
+            ? ""
+            : $"http://{Fence.Current.ActiveIp}:{ActiveHubPort}";
+        var localAuthority = ActiveHubPort is null ? "" : $"http://127.0.0.1:{ActiveHubPort}";
+
+        void AddIfPeer(string? raw)
+        {
+            var u = (raw ?? "").Trim().TrimEnd('/');
+            if (string.IsNullOrEmpty(u)) return;
+            if (u.Equals(selfAuthority, StringComparison.OrdinalIgnoreCase) ||
+                u.Equals(localAuthority, StringComparison.OrdinalIgnoreCase))
+                return;
+            if (!list.Contains(u, StringComparer.OrdinalIgnoreCase))
+                list.Add(u);
+        }
+
+        AddIfPeer(Config.RegistryUrl);
+        foreach (var b in Config.BackupRegistryUrls ?? [])
+            AddIfPeer(b);
+        return list;
+    }
+
+    private async Task RunAccountRefreshLoopAsync(CancellationToken ct)
+    {
+        try { await Task.Delay(TimeSpan.FromSeconds(2), ct); } catch { return; }
+        while (!ct.IsCancellationRequested)
+        {
+            await RefreshAccountSessionOnceAsync(ct);
+            try { await Task.Delay(TimeSpan.FromMinutes(10), ct); }
+            catch (OperationCanceledException) { break; }
+        }
+    }
+
+    public async Task RefreshAccountSessionOnceAsync(CancellationToken ct = default)
+    {
+        if (Config.EnableHubServer) return;
+        UserAccountSession? cur;
+        long startGen;
+        lock (_sessionLock)
+        {
+            cur = Config.AccountSession;
+            startGen = _sessionGeneration;
+            if (!HasValidAccountSession)
+                ClampMemberShareScopes();
+        }
+        if (cur is null || string.IsNullOrWhiteSpace(cur.Username))
+            return;
+
+        var hubUrl = (cur.HubUrl ?? Config.RegistryUrl ?? "").Trim().TrimEnd('/');
+        if (string.IsNullOrEmpty(hubUrl)) return;
+
+        try
+        {
+            const string refreshPath = "/api/v2/auth/refresh";
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{hubUrl}{refreshPath}");
+            foreach (var (hk, hv) in Identity.SignOutboundHeaders("POST", refreshPath, cur.Username))
+                req.Headers.TryAddWithoutValidation(hk, hv);
+            req.Content = new StringContent(
+                System.Text.Json.JsonSerializer.Serialize(new { username = cur.Username, deviceId = Identity.DeviceId }),
+                System.Text.Encoding.UTF8, "application/json");
+
+            using var resp = await _hubSyncHttp.SendAsync(req, ct);
+            var body = await resp.Content.ReadAsStringAsync(ct);
+            if ((int)resp.StatusCode == 403)
+            {
+                using var errDoc = System.Text.Json.JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
+                if (errDoc.RootElement.TryGetProperty("revoked", out var rv) && rv.GetBoolean())
+                {
+                    lock (_sessionLock)
+                    {
+                        if (_sessionGeneration != startGen) return;
+                        _sessionGeneration++;
+                        Config.AccountSession = null;
+                        ClampMemberShareScopes();
+                        SaveConfig();
+                    }
+                    RuntimeStatusChanged?.Invoke();
+                }
+                return;
+            }
+            if (!resp.IsSuccessStatusCode) return;
+
+            using var okDoc = System.Text.Json.JsonDocument.Parse(body);
+            if (!okDoc.RootElement.TryGetProperty("session", out var sEl)) return;
+            var fresh = System.Text.Json.JsonSerializer.Deserialize<UserAccountSession>(
+                sEl.GetRawText(), new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            if (fresh is null || !NodeIdentityStore.VerifyAccountSession(fresh, Identity.DeviceId, Config.Fence.PinnedHubPublicKeyPem))
+                return;
+
+            fresh.HubUrl = hubUrl;
+            lock (_sessionLock)
+            {
+                if (_sessionGeneration != startGen) return;
+                _sessionGeneration++;
+                Config.AccountSession = fresh;
+                if (!string.IsNullOrWhiteSpace(fresh.Username))
+                    Config.OwnerName = fresh.Username.Trim();
+                if (!string.IsNullOrWhiteSpace(fresh.Department))
+                    Config.Department = fresh.Department.Trim();
+                ClampMemberShareScopes();
+                SaveConfig();
+            }
+            RuntimeStatusChanged?.Invoke();
+        }
+        catch { }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _accountRefreshCts?.Cancel();
+        _accountRefreshCts?.Dispose();
+        _hubSyncCts?.Cancel();
+        _hubSyncCts?.Dispose();
+        _hubSyncHttp.Dispose();
+        Federation.Dispose();
+        Coordinator.Dispose();
+        Fence.Dispose();
+        if (_hubApp is not null)
+        {
+            try { await _hubApp.StopAsync(); await _hubApp.DisposeAsync(); } catch { }
+        }
+        if (_mainApp is not null)
+        {
+            try { await _mainApp.StopAsync(); await _mainApp.DisposeAsync(); } catch { }
+        }
+        if (_ownsShareCertificate) ShareCertificate?.Dispose();
+        _hubLock.Dispose();
+        SettingsLock.Dispose();
+    }
+}

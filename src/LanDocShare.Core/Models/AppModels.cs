@@ -1,0 +1,630 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace LanDocShare.Core.Models;
+
+public static class AppConstants
+{
+    public const string Version = "1.1.0";
+    public const int DefaultLibraryPort = 8766;
+    public const int DefaultRegistryPort = 8767;
+    public const int DefaultUdpDiscoveryPort = 48766;
+    public const int AuditRetainDays = 30;
+
+    // 明确只收录文档与报告类，排除独立表格文件 (.xls / .xlsx / .csv / .et)
+    public static readonly HashSet<string> SupportedDocExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".doc", ".docx", ".wps",
+        ".ppt", ".pptx", ".dps",
+        ".pdf",
+        ".md", ".txt"
+    };
+
+    public static readonly HashSet<string> SkippedTableExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".xls", ".xlsx", ".csv", ".et"
+    };
+
+    public static readonly HashSet<string> SkipDirNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "$RECYCLE.BIN", "System Volume Information", ".git", "node_modules", "__pycache__", ".vs", "bin", "obj"
+    };
+
+    // 安全死线：只输出命中片段与内嵌表格，绝不开放原文查看与下载
+    public const int DefaultSnippetWindowChars = 64;
+    public const int MaxSnippetsPerDoc = 3;
+    public const int MaxTotalSnippetCharsPerDoc = 360;
+    public const int MaxSearchLimit = 30;
+    public const int MaxListLimit = 500;
+    public const int MaxTablesBytes = 300_000;
+    public static readonly TimeSpan BrowserPairingLifetime = TimeSpan.FromDays(30);
+    public static readonly TimeSpan AccountSessionLifetime = TimeSpan.FromDays(7);
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum LibraryMode
+{
+    SourceFolders,
+    MountedIndex
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum ShareScope
+{
+    People,
+    Department,
+    Lan,
+    LocalOnly
+}
+
+public sealed class DepartmentMemberAuth
+{
+    public string Username { get; set; } = "";
+    public string Department { get; set; } = "";
+    public List<string> StaticIps { get; set; } = [];
+    public List<BoundDevice> BoundDevices { get; set; } = [];
+}
+
+public sealed class DepartmentRosterSnapshot
+{
+    public string Department { get; set; } = "";
+    public long RosterVersion { get; set; }
+    public string SyncedAt { get; set; } = "";
+    public string HubDeviceId { get; set; } = "";
+    public string Signature { get; set; } = "";
+    public List<DepartmentMemberAuth> Members { get; set; } = [];
+
+    private static readonly JsonSerializerOptions DeptJsonOpts = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true
+    };
+
+    public static string DefaultFilePath(string? appDataDir = null)
+        => Path.Combine(appDataDir ?? WorkspaceConfig.DefaultAppDataDir(), "dept_roster.json");
+
+    public static DepartmentRosterSnapshot LoadOrEmpty(string? appDataDir = null)
+    {
+        var path = DefaultFilePath(appDataDir);
+        if (!File.Exists(path)) return new DepartmentRosterSnapshot();
+        try
+        {
+            return JsonSerializer.Deserialize<DepartmentRosterSnapshot>(File.ReadAllText(path), DeptJsonOpts) ?? new DepartmentRosterSnapshot();
+        }
+        catch
+        {
+            return new DepartmentRosterSnapshot();
+        }
+    }
+
+    public void Save(string? appDataDir = null)
+    {
+        var path = DefaultFilePath(appDataDir);
+        var dir = Path.GetDirectoryName(path)!;
+        Directory.CreateDirectory(dir);
+        var tmp = path + ".tmp";
+        File.WriteAllText(tmp, JsonSerializer.Serialize(this, DeptJsonOpts));
+        File.Move(tmp, path, overwrite: true);
+    }
+}
+
+public sealed class ReleaseManifestDto
+{
+    public bool Available { get; set; }
+    public string Version { get; set; } = "";
+    public string Sha256 { get; set; } = "";
+    public long Size { get; set; }
+    public string ReleasedAt { get; set; } = "";
+    public List<string> Notes { get; set; } = [];
+    public string DownloadUrl { get; set; } = "/download";
+    public string HubDeviceId { get; set; } = "";
+    public string Signature { get; set; } = "";
+}
+
+public sealed class UpdateStatusDto
+{
+    public string CurrentVersion { get; set; } = AppConstants.Version;
+    public string LatestVersion { get; set; } = AppConstants.Version;
+    public bool HasUpdate { get; set; }
+    public List<string> Notes { get; set; } = [];
+    public long Size { get; set; }
+    public string Sha256 { get; set; } = "";
+    public string ReleasedAt { get; set; } = "";
+    public string CheckedAt { get; set; } = "";
+    public bool Applying { get; set; }
+    public string Error { get; set; } = "";
+}
+
+public static class SemVerHelper
+{
+    public static int Compare(string? left, string? right)
+    {
+        var a = Parse(left);
+        var b = Parse(right);
+        for (int i = 0; i < 3; i++)
+        {
+            int cmp = a[i].CompareTo(b[i]);
+            if (cmp != 0) return cmp;
+        }
+        return 0;
+    }
+
+    private static int[] Parse(string? raw)
+    {
+        var s = (raw ?? "").Trim().TrimStart('v', 'V');
+        var dash = s.IndexOf('-');
+        if (dash >= 0) s = s[..dash];
+        var parts = s.Split('.');
+        int[] nums = [0, 0, 0];
+        for (int i = 0; i < 3 && i < parts.Length; i++)
+        {
+            if (int.TryParse(parts[i], out var v))
+                nums[i] = Math.Max(0, v);
+        }
+        return nums;
+    }
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum UserRole
+{
+    Member,
+    Admin,
+    SuperAdmin
+}
+
+public sealed class UserAccountSession
+{
+    public string Username { get; set; } = "";
+    public string Department { get; set; } = "";
+    public UserRole Role { get; set; } = UserRole.Member;
+    public string VerifiedIp { get; set; } = "";
+    public string AuthMode { get; set; } = ""; // "StaticIp" | "DeviceKey" | "DeviceActivation" | "LocalHubBootstrap"
+    public string HubUrl { get; set; } = "";
+    public string HubPublicKeyPem { get; set; } = "";
+    public string IssuedAt { get; set; } = "";
+    public string ExpiresAt { get; set; } = "";
+    public string Signature { get; set; } = "";
+}
+
+public sealed class HubUserAccount
+{
+    public string Username { get; set; } = "";
+    public string Department { get; set; } = "";
+    public UserRole Role { get; set; } = UserRole.Member;
+    public List<string> StaticIps { get; set; } = [];
+    public List<BoundDevice> BoundDevices { get; set; } = [];
+    public Dictionary<string, long> RevokedDevices { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public bool Enabled { get; set; } = true;
+    public string LastLoginIp { get; set; } = "";
+    public string LastLoginAt { get; set; } = "";
+    public long UpdatedAtUnix { get; set; }
+    public long DeletedAtUnix { get; set; }
+}
+
+public sealed record PendingActivationCode(
+    string Code,
+    string Username,
+    DateTime ExpiresAt);
+
+public sealed class BoundDevice
+{
+    public string DeviceId { get; set; } = "";
+    public string DeviceLabel { get; set; } = "";
+    public string PublicKeyPem { get; set; } = "";
+    public string BrowserTokenHash { get; set; } = "";
+    public DateTimeOffset? BrowserTokenExpiresAt { get; set; }
+    public string BoundAt { get; set; } = "";
+    public string LastIp { get; set; } = "";
+    public string LastUsedAt { get; set; } = "";
+}
+
+public sealed class AuthorizedPeer
+{
+    public string Name { get; set; } = "";
+    public string Department { get; set; } = "";
+    public List<string> StaticIps { get; set; } = [];
+    public List<BoundDevice> BoundDevices { get; set; } = [];
+    public string LastActiveIp { get; set; } = "";
+    public string LastSeenAt { get; set; } = "";
+}
+
+public sealed class RosterEntry
+{
+    public string Name { get; set; } = "";
+    public string Ip { get; set; } = "";
+    public string Department { get; set; } = "";
+}
+
+public sealed class PairedRemoteLibrary
+{
+    public string Url { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string OwnerName { get; set; } = "";
+    public string PairedAt { get; set; } = "";
+}
+
+public sealed class IntranetFenceConfig
+{
+    /// <summary>强制仅在单位内网环境对外提供共享服务（家庭网络/外部热点自动熔断锁死）</summary>
+    public bool EnforceIntranetOnly { get; set; } = true;
+
+    /// <summary>单位办公有线网段 + 单位内部办公 Wi-Fi 网段（默认严格限定为 10.91.0.0/16，绝不放行家用 192.168.0.0/16）</summary>
+    public List<string> AllowedIntranetCidrs { get; set; } = ["10.91.0.0/16"];
+
+    /// <summary>显式黑名单网段（优先级最高，命中即 403）</summary>
+    public List<string> DeniedCidrs { get; set; } = ["172.20.10.0/28"];
+
+    /// <summary>要求探测院内锚点（登记中心签名握手或内网固定锚点），防止外部网络撞私有网段</summary>
+    public bool RequireAnchorProbe { get; set; } = false;
+
+    /// <summary>可选内网固定探测地址（如内网服务器 IP:Port 或网关）</summary>
+    public List<string> IntranetProbeTargets { get; set; } = [];
+
+    /// <summary>登记中心公钥（首次在可信内网连接中心时自动钉住，防伪造中心）</summary>
+    public string PinnedHubPublicKeyPem { get; set; } = "";
+
+    internal IntranetFenceConfig Copy() => (IntranetFenceConfig)MemberwiseClone();
+}
+
+public sealed class LibraryProfile
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N")[..8];
+    public string Name { get; set; } = "我的资料库";
+    public LibraryMode Mode { get; set; } = LibraryMode.SourceFolders;
+
+    /// <summary>自建库的索引与 md 存放目录；挂载模式下用于存放非侵入式旁路索引</summary>
+    public string DataDir { get; set; } = "";
+
+    /// <summary>SourceFolders 模式下要扫描转换的本地文档目录</summary>
+    public List<string> SourceFolders { get; set; } = [];
+
+    /// <summary>MountedIndex 模式下已有的 index.db / library.db 文件路径</summary>
+    public string MountedIndexDbPath { get; set; } = "";
+
+    /// <summary>MountedIndex 模式下已有的 markdown / md 文件夹路径</summary>
+    public string MountedMarkdownDir { get; set; } = "";
+
+    public bool Enabled { get; set; } = true;
+    public ShareScope Scope { get; set; } = ShareScope.People;
+
+    /// <summary>是否单独配置本库的授权同事（false 则继承工作区全局授权名单）</summary>
+    public bool UseCustomAccess { get; set; } = false;
+    public List<AuthorizedPeer> CustomAllowedPeers { get; set; } = [];
+
+    /// <summary>严格仅认静态 IP（开启后禁止已配对设备在内网 Wi-Fi 动态 IP 下漫游）</summary>
+    public bool? OverrideStrictStaticIpOnly { get; set; }
+}
+
+public sealed class WorkspaceConfig
+{
+    public int ConfigVersion { get; set; } = 2;
+    public string OwnerName { get; set; } = Environment.UserName;
+    public string Department { get; set; } = "";
+    public int Port { get; set; } = AppConstants.DefaultLibraryPort;
+    public bool Paused { get; set; } = false;
+
+    public ShareScope DefaultScope { get; set; } = ShareScope.People;
+    public bool StrictStaticIpOnly { get; set; } = false;
+    public bool AllowIntranetHttpPairing { get; set; } = false;
+
+    public string RegistryUrl { get; set; } = "";
+    public List<string> BackupRegistryUrls { get; set; } = [];
+    public List<string> TrustedPeerHubPublicKeys { get; set; } = [];
+    public bool EnableLanDiscovery { get; set; } = true;
+
+    // 内置登记中心（Hub）模式配置
+    public bool EnableHubServer { get; set; } = false;
+    public int HubPort { get; set; } = AppConstants.DefaultRegistryPort;
+    public bool HubRosterPublic { get; set; } = true;
+    public string HubPackageZipPath { get; set; } = "";
+
+    // 转换与 OCR 策略
+    public bool OcrScannedPdfs { get; set; } = true;
+    public int OcrDpi { get; set; } = 250;
+    public int OcrMaxPages { get; set; } = 60;
+    public bool IdleOnlyHeavyConversion { get; set; } = false;
+    public int IdleMinutes { get; set; } = 5;
+    public string AcrobatToolDir { get; set; } = "";
+
+    public IntranetFenceConfig Fence { get; set; } = new();
+
+    /// <summary>工作区级“我授权给谁查”名单（与全院通讯录严格分离，默认 0 人！）</summary>
+    public List<AuthorizedPeer> AllowedPeers { get; set; } = [];
+
+    /// <summary>只读参考的院内通讯录地址簿（绝不直接参与放行，勾选后才加入 AllowedPeers）</summary>
+    public List<RosterEntry> AddressBook { get; set; } = [];
+
+    /// <summary>本机主动用 6 位配对码绑定过的远端同事知识库（跨 Wi-Fi 动态 IP 永久自动直连）</summary>
+    public List<PairedRemoteLibrary> PairedRemotes { get; set; } = [];
+
+    /// <summary>院内账号登录会话（由登记中心校验 IP/设备公钥后签发 ECDSA 签名，防止本地篡改角色）</summary>
+    public UserAccountSession? AccountSession { get; set; }
+
+    public List<LibraryProfile> Libraries { get; set; } = [];
+
+    [JsonIgnore]
+    public string? LoadedFromPath { get; set; }
+
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true
+    };
+
+    public static string DefaultAppDataDir()
+    {
+        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrWhiteSpace(local))
+            local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AppData", "Local");
+        return Path.Combine(local, "LanDocShare");
+    }
+
+    public static string DefaultWorkspaceFile() => Path.Combine(DefaultAppDataDir(), "workspace.json");
+
+    public WorkspaceConfig CopyForSettings()
+    {
+        var copy = (WorkspaceConfig)MemberwiseClone();
+        copy.Fence = Fence.Copy();
+        return copy;
+    }
+
+    public static string DefaultLibraryDir(string libName)
+    {
+        var docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+        if (string.IsNullOrWhiteSpace(docs))
+            docs = DefaultAppDataDir();
+        var safe = string.Join("_", (libName ?? "我的资料库").Split(Path.GetInvalidFileNameChars(), StringSplitOptions.RemoveEmptyEntries));
+        if (string.IsNullOrWhiteSpace(safe)) safe = "MyLibrary";
+        return Path.Combine(docs, "LanDocShare", safe);
+    }
+
+    public void Save(string? path = null)
+    {
+        var target = path ?? LoadedFromPath ?? DefaultWorkspaceFile();
+        LoadedFromPath = target;
+        var dir = Path.GetDirectoryName(target)!;
+        Directory.CreateDirectory(dir);
+        var tmp = Path.Combine(dir, $".workspace.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            var json = JsonSerializer.Serialize(this, JsonOpts);
+            File.WriteAllText(tmp, json);
+            File.Move(tmp, target, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tmp)) File.Delete(tmp);
+        }
+    }
+
+    public static WorkspaceConfig LoadOrCreate(string? path = null)
+    {
+        var target = path ?? DefaultWorkspaceFile();
+        if (File.Exists(target))
+        {
+            try
+            {
+                var loaded = JsonSerializer.Deserialize<WorkspaceConfig>(File.ReadAllText(target), JsonOpts);
+                if (loaded is not null)
+                {
+                    loaded.LoadedFromPath = target;
+                    return loaded;
+                }
+            }
+            catch
+            {
+                // 损坏时回退新建并保留原文件备份
+                try { File.Copy(target, target + ".bak", overwrite: true); } catch { }
+            }
+        }
+
+        // 尝试无感迁移旧版 Python LanDocShare 的 last_lib.txt + config.json
+        var migrated = TryMigrateLegacyPythonConfig();
+        if (migrated is not null)
+        {
+            migrated.Save(target);
+            return migrated;
+        }
+
+        var fresh = new WorkspaceConfig
+        {
+            OwnerName = Environment.UserName,
+            RegistryUrl = TryReadShippedRegistryUrl(),
+            BackupRegistryUrls = TryReadShippedBackupRegistryUrls(),
+            TrustedPeerHubPublicKeys = TryReadShippedTrustedPeerHubPublicKeys(),
+            AllowIntranetHttpPairing = TryReadShippedAllowIntranetHttpPairing(),
+            LoadedFromPath = target
+        };
+        var shippedHubPubKey = TryReadShippedHubPublicKeyPem();
+        if (!string.IsNullOrWhiteSpace(shippedHubPubKey))
+            fresh.Fence.PinnedHubPublicKeyPem = shippedHubPubKey;
+        return fresh;
+    }
+
+    public static string TryReadShippedHubPublicKeyPem()
+        => ReadShippedStringProperty("hub_public_key_pem");
+
+    public static bool TryReadShippedAllowIntranetHttpPairing()
+    {
+        try
+        {
+            var baseDir = AppContext.BaseDirectory;
+            foreach (var candidate in new[]
+                     {
+                         Path.Combine(baseDir, "site_defaults.json"),
+                         Path.Combine(baseDir, "landoc", "site_defaults.json")
+                     })
+            {
+                if (!File.Exists(candidate)) continue;
+                using var doc = JsonDocument.Parse(File.ReadAllText(candidate));
+                if (doc.RootElement.TryGetProperty("allow_intranet_http_pairing", out var prop) &&
+                    prop.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                    return prop.GetBoolean();
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    public static List<string> TryReadShippedTrustedPeerHubPublicKeys()
+        => ReadShippedStringArrayProperty("trusted_peer_hub_keys", trimTrailingSlash: false);
+
+    private static string ReadShippedStringProperty(string key)
+    {
+        try
+        {
+            var baseDir = AppContext.BaseDirectory;
+            foreach (var candidate in new[]
+                     {
+                         Path.Combine(baseDir, "site_defaults.json"),
+                         Path.Combine(baseDir, "landoc", "site_defaults.json")
+                     })
+            {
+                if (!File.Exists(candidate)) continue;
+                using var doc = JsonDocument.Parse(File.ReadAllText(candidate));
+                if (doc.RootElement.TryGetProperty(key, out var prop))
+                    return prop.GetString()?.Trim() ?? "";
+            }
+        }
+        catch { }
+        return "";
+    }
+
+    private static List<string> ReadShippedStringArrayProperty(string key, bool trimTrailingSlash)
+    {
+        var result = new List<string>();
+        try
+        {
+            var baseDir = AppContext.BaseDirectory;
+            foreach (var candidate in new[]
+                     {
+                         Path.Combine(baseDir, "site_defaults.json"),
+                         Path.Combine(baseDir, "landoc", "site_defaults.json")
+                     })
+            {
+                if (!File.Exists(candidate)) continue;
+                using var doc = JsonDocument.Parse(File.ReadAllText(candidate));
+                if (doc.RootElement.TryGetProperty(key, out var arr) && arr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var el in arr.EnumerateArray())
+                    {
+                        var val = (el.GetString() ?? "").Trim();
+                        if (trimTrailingSlash) val = val.TrimEnd('/');
+                        if (!string.IsNullOrEmpty(val) && !result.Contains(val, StringComparer.Ordinal))
+                            result.Add(val);
+                    }
+                    return result;
+                }
+            }
+        }
+        catch { }
+        return result;
+    }
+
+    public static string TryReadShippedRegistryUrl()
+        => ReadShippedStringProperty("registry_url").TrimEnd('/');
+
+    public static List<string> TryReadShippedBackupRegistryUrls()
+        => ReadShippedStringArrayProperty("backup_registry_urls", trimTrailingSlash: true);
+
+    private static WorkspaceConfig? TryMigrateLegacyPythonConfig()
+    {
+        try
+        {
+            var marker = Path.Combine(DefaultAppDataDir(), "last_lib.txt");
+            if (!File.Exists(marker)) return null;
+            var legacyDir = File.ReadAllText(marker).Trim();
+            var legacyCfgPath = Path.Combine(legacyDir, "config.json");
+            if (!File.Exists(legacyCfgPath)) return null;
+
+            using var doc = JsonDocument.Parse(File.ReadAllText(legacyCfgPath));
+            var root = doc.RootElement;
+            var name = root.TryGetProperty("name", out var n) ? n.GetString() ?? "我的资料库" : "我的资料库";
+            var registryUrl = root.TryGetProperty("registry_url", out var r) ? r.GetString() ?? "" : "";
+            var rosterOnly = root.TryGetProperty("roster_only", out var ro) && ro.GetBoolean();
+
+            var folders = new List<string>();
+            if (root.TryGetProperty("folders", out var fArr) && fArr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in fArr.EnumerateArray())
+                {
+                    var s = item.GetString();
+                    if (!string.IsNullOrWhiteSpace(s)) folders.Add(s);
+                }
+            }
+
+            var peers = new List<AuthorizedPeer>();
+            var depts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (root.TryGetProperty("people_departments", out var dObj) && dObj.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in dObj.EnumerateObject())
+                    depts[prop.Name] = prop.Value.GetString() ?? "";
+            }
+            if (root.TryGetProperty("allow_people", out var pObj) && pObj.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in pObj.EnumerateObject())
+                {
+                    var ip = prop.Value.GetString()?.Trim() ?? "";
+                    if (string.IsNullOrWhiteSpace(ip)) continue;
+                    peers.Add(new AuthorizedPeer
+                    {
+                        Name = prop.Name.Trim(),
+                        StaticIps = [ip],
+                        Department = depts.GetValueOrDefault(prop.Name.Trim(), "")
+                    });
+                }
+            }
+
+            var existingIndexDb = Path.Combine(legacyDir, "index.db");
+            bool hasExternalIndexDb = File.Exists(existingIndexDb);
+            var scope = rosterOnly || peers.Count > 0 ? ShareScope.People : ShareScope.Lan;
+            var ws = new WorkspaceConfig
+            {
+                OwnerName = name.EndsWith("的资料库") && name.Length > 4 ? name[..^4] : Environment.UserName,
+                RegistryUrl = registryUrl,
+                DefaultScope = scope,
+                AllowedPeers = peers,
+                Libraries =
+                [
+                    hasExternalIndexDb
+                        ? new LibraryProfile
+                        {
+                            Id = "main",
+                            Name = name,
+                            Mode = LibraryMode.MountedIndex,
+                            DataDir = DefaultLibraryDir(name),
+                            MountedIndexDbPath = existingIndexDb,
+                            MountedMarkdownDir = legacyDir,
+                            Scope = scope
+                        }
+                        : new LibraryProfile
+                        {
+                            Id = "main",
+                            Name = name,
+                            Mode = LibraryMode.SourceFolders,
+                            DataDir = legacyDir,
+                            SourceFolders = folders,
+                            Scope = scope
+                        }
+                ]
+            };
+
+            if (root.TryGetProperty("allow_cidrs", out var cArr) && cArr.ValueKind == JsonValueKind.Array)
+            {
+                var cidrs = cArr.EnumerateArray().Select(x => x.GetString() ?? "").Where(x => !string.IsNullOrWhiteSpace(x)).ToList();
+                if (cidrs.Count == 1 && cidrs[0].StartsWith("127.0.0.1"))
+                    ws.Libraries[0].Scope = ShareScope.LocalOnly;
+                else if (cidrs.Count > 0)
+                    ws.Fence.AllowedIntranetCidrs = cidrs;
+            }
+            return ws;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+}

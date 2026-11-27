@@ -1,0 +1,393 @@
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text.Json;
+using LanDocShare.Core.Models;
+using LanDocShare.Core.Network;
+using LanDocShare.Core.Security;
+
+namespace LanDocShare.Server;
+
+public sealed class UpdateService
+{
+    private const long MaxPackageBytes = 200 * 1024 * 1024;
+    private readonly Func<WorkspaceConfig> _getConfig;
+    private readonly Func<NodeIdentityStore?> _getLocalHubIdentity;
+    private readonly Action? _requestShutdown;
+    private readonly HttpClient _http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(15), allowAutoRedirect: false);
+    private readonly object _stateLock = new();
+    private readonly SemaphoreSlim _applyLock = new(1, 1);
+
+    private UpdateStatusDto _status = new();
+
+    public UpdateService(
+        Func<WorkspaceConfig> getConfig,
+        Func<NodeIdentityStore?>? getLocalHubIdentity = null,
+        Action? requestShutdown = null)
+    {
+        _getConfig = getConfig;
+        _getLocalHubIdentity = getLocalHubIdentity ?? (() => null);
+        _requestShutdown = requestShutdown;
+    }
+
+    public UpdateStatusDto CurrentStatus
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return new UpdateStatusDto
+                {
+                    CurrentVersion = _status.CurrentVersion,
+                    LatestVersion = _status.LatestVersion,
+                    HasUpdate = _status.HasUpdate,
+                    Notes = [.. _status.Notes],
+                    Size = _status.Size,
+                    Sha256 = _status.Sha256,
+                    ReleasedAt = _status.ReleasedAt,
+                    CheckedAt = _status.CheckedAt,
+                    Applying = _status.Applying,
+                    Error = _status.Error
+                };
+            }
+        }
+    }
+
+    public void ObserveFromHeartbeat(string? version, string? sha256, long size, IReadOnlyList<string>? notes, string? signature)
+    {
+        if (string.IsNullOrWhiteSpace(version)) return;
+        var cfg = _getConfig();
+        var pinnedKey = ResolveTrustedHubKey(cfg);
+        bool validManifest = !string.IsNullOrWhiteSpace(pinnedKey) &&
+                             !string.IsNullOrWhiteSpace(sha256) &&
+                             size > 0 &&
+                             !string.IsNullOrWhiteSpace(signature) &&
+                             NodeIdentityStore.VerifyReleaseManifest(pinnedKey, version, sha256, size, signature);
+        if (!validManifest) return;
+
+        bool hasUpdate = SemVerHelper.Compare(version, AppConstants.Version) > 0;
+        lock (_stateLock)
+        {
+            _status.LatestVersion = version.Trim();
+            _status.HasUpdate = hasUpdate;
+            _status.Sha256 = hasUpdate ? sha256! : "";
+            _status.Size = hasUpdate ? size : 0;
+            _status.Notes = hasUpdate && notes is not null ? [.. notes] : [];
+            _status.CheckedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            _status.Error = "";
+        }
+    }
+
+    public async Task<UpdateStatusDto> CheckNowAsync(CancellationToken ct = default)
+    {
+        var cfg = _getConfig();
+        var candidates = GetHubUrls(cfg);
+        if (candidates.Count == 0)
+        {
+            lock (_stateLock)
+            {
+                _status.CheckedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                _status.Error = "尚未配置院内登记中心地址";
+            }
+            return CurrentStatus;
+        }
+
+        var pinnedKey = ResolveTrustedHubKey(cfg);
+        string lastErr = "";
+        foreach (var regUrl in candidates)
+        {
+            try
+            {
+                var manifest = await FetchManifestAsync(regUrl, ct);
+                if (manifest is null || !manifest.Available)
+                {
+                    lastErr = "中心尚未发布可更新安装包";
+                    continue;
+                }
+
+                if (string.IsNullOrWhiteSpace(pinnedKey))
+                {
+                    lastErr = "客户端未锁定登记中心公钥，已跳过未验签更新清单";
+                    continue;
+                }
+
+                if (!NodeIdentityStore.VerifyReleaseManifest(pinnedKey, manifest.Version, manifest.Sha256, manifest.Size, manifest.Signature))
+                {
+                    lastErr = "登记中心更新清单签名校验失败";
+                    continue;
+                }
+
+                bool hasUpdate = SemVerHelper.Compare(manifest.Version, AppConstants.Version) > 0;
+                lock (_stateLock)
+                {
+                    _status.LatestVersion = manifest.Version;
+                    _status.HasUpdate = hasUpdate;
+                    _status.Notes = [.. manifest.Notes];
+                    _status.Size = manifest.Size;
+                    _status.Sha256 = manifest.Sha256;
+                    _status.ReleasedAt = manifest.ReleasedAt;
+                    _status.CheckedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                    _status.Error = "";
+                }
+                return CurrentStatus;
+            }
+            catch (Exception ex)
+            {
+                lastErr = $"连接登记中心检查更新失败（{ex.Message}）";
+            }
+        }
+
+        lock (_stateLock)
+        {
+            _status.CheckedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            _status.Error = lastErr;
+        }
+        return CurrentStatus;
+    }
+
+    public async Task<(bool Ok, string Message)> ApplyUpdateAsync(CancellationToken ct = default)
+    {
+        if (!await _applyLock.WaitAsync(0, ct))
+            return (false, "正在下载并准备应用更新，请稍候…");
+
+        try
+        {
+            var cfg = _getConfig();
+            if (cfg.EnableHubServer)
+                return (false, "当前电脑正在运行院内登记中心，请先通过发布包停机脚本升级中心主机。");
+
+            var pinnedKey = ResolveTrustedHubKey(cfg);
+            if (string.IsNullOrWhiteSpace(pinnedKey))
+                return (false, "缺少已锁定的院内登记中心公钥，无法安全校验更新包。");
+
+            var candidates = GetHubUrls(cfg);
+            if (candidates.Count == 0)
+                return (false, "尚未配置院内登记中心地址。");
+
+            lock (_stateLock)
+            {
+                _status.Applying = true;
+                _status.Error = "";
+            }
+
+            string? chosenHub = null;
+            ReleaseManifestDto? manifest = null;
+            string fetchErr = "";
+            foreach (var regUrl in candidates)
+            {
+                try
+                {
+                    var m = await FetchManifestAsync(regUrl, ct);
+                    if (m is not null && m.Available &&
+                        NodeIdentityStore.VerifyReleaseManifest(pinnedKey, m.Version, m.Sha256, m.Size, m.Signature))
+                    {
+                        chosenHub = regUrl;
+                        manifest = m;
+                        break;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    fetchErr = ex.Message;
+                }
+            }
+
+            if (manifest is null || chosenHub is null)
+                return FailApply(string.IsNullOrWhiteSpace(fetchErr) ? "登记中心暂未提供通过签名校验的更新包。" : $"获取更新清单失败：{fetchErr}");
+
+            if (SemVerHelper.Compare(manifest.Version, AppConstants.Version) <= 0)
+                return FailApply($"当前已是最新版本 v{AppConstants.Version}，无需更新。");
+
+            if (manifest.Size <= 0 || manifest.Size > MaxPackageBytes)
+                return FailApply("更新包大小超出安全限制。");
+
+            var updatesDir = Path.Combine(WorkspaceConfig.DefaultAppDataDir(), "updates");
+            Directory.CreateDirectory(updatesDir);
+            var safeVer = string.Join("_", manifest.Version.Split(Path.GetInvalidFileNameChars(), StringSplitOptions.RemoveEmptyEntries));
+            var zipPath = Path.Combine(updatesDir, $"LanDocShare-{safeVer}.zip");
+            var downloadPath = manifest.DownloadUrl.StartsWith('/') ? manifest.DownloadUrl : "/download";
+
+            using (var dlCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                dlCts.CancelAfter(TimeSpan.FromMinutes(3));
+                using var resp = await _http.GetAsync($"{chosenHub}{downloadPath}", HttpCompletionOption.ResponseHeadersRead, dlCts.Token);
+                if (!resp.IsSuccessStatusCode)
+                    return FailApply($"下载更新包失败（HTTP {(int)resp.StatusCode}）。");
+
+                await using var netStream = await resp.Content.ReadAsStreamAsync(dlCts.Token);
+                await using var fileStream = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None);
+                var buffer = new byte[81920];
+                long totalRead = 0;
+                int read;
+                while ((read = await netStream.ReadAsync(buffer, dlCts.Token)) > 0)
+                {
+                    totalRead += read;
+                    if (totalRead > MaxPackageBytes)
+                        return FailApply("更新包下载体积超过 200 MB 安全限制，已中止。");
+                    await fileStream.WriteAsync(buffer.AsMemory(0, read), dlCts.Token);
+                }
+            }
+
+            string actualSha;
+            await using (var fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                actualSha = Convert.ToHexString(await SHA256.HashDataAsync(fs, ct)).ToLowerInvariant();
+            }
+            if (!actualSha.Equals(manifest.Sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                try { File.Delete(zipPath); } catch { }
+                return FailApply("更新包 SHA-256 校验未通过，文件可能损坏或被篡改。");
+            }
+
+            // 校验 ZIP 结构：拒绝路径穿越并确认包含主程序 LanDocShare.exe
+            bool hasExe = false;
+            using (var za = ZipFile.OpenRead(zipPath))
+            {
+                foreach (var entry in za.Entries)
+                {
+                    var norm = entry.FullName.Replace('\\', '/');
+                    if (norm.StartsWith('/') || norm.Contains(".."))
+                        return FailApply("更新包存在非法相对路径，已拒绝安装。");
+                    if (norm.Equals("LanDocShare.exe", StringComparison.OrdinalIgnoreCase))
+                        hasExe = true;
+                }
+            }
+            if (!hasExe)
+                return FailApply("更新包中未包含 LanDocShare.exe 主程序。");
+
+            var appDir = AppContext.BaseDirectory.TrimEnd('\\', '/');
+            var exePath = Path.Combine(appDir, "LanDocShare.exe");
+            if (!File.Exists(exePath))
+                return FailApply("当前运行环境为开发/非标准安装目录，请直接下载新安装包手动解压覆盖。");
+
+            var scriptPath = Path.Combine(updatesDir, "apply_update.ps1");
+            var stagingDir = Path.Combine(updatesDir, $"staging-{safeVer}");
+            var logPath = Path.Combine(updatesDir, "update.log");
+            var script = BuildUpdaterScript(Environment.ProcessId, zipPath, stagingDir, appDir, exePath, logPath);
+            await File.WriteAllTextAsync(scriptPath, script, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true), ct);
+
+            var psi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                Arguments = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"",
+                CreateNoWindow = true,
+                UseShellExecute = false
+            };
+            System.Diagnostics.Process.Start(psi);
+
+            if (_requestShutdown is not null)
+            {
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(600);
+                    _requestShutdown();
+                });
+            }
+
+            return (true, $"已校验 v{manifest.Version}（{Math.Round(manifest.Size / 1048576.0, 2)} MB），软件将在 1 秒后自动重启并完成更新。");
+        }
+        catch (Exception ex)
+        {
+            return FailApply($"更新失败：{ex.Message}");
+        }
+        finally
+        {
+            _applyLock.Release();
+        }
+    }
+
+    private (bool Ok, string Message) FailApply(string msg)
+    {
+        lock (_stateLock)
+        {
+            _status.Applying = false;
+            _status.Error = msg;
+        }
+        return (false, msg);
+    }
+
+    private async Task<ReleaseManifestDto?> FetchManifestAsync(string regUrl, CancellationToken ct)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, $"{regUrl}/api/update");
+        using var resp = await _http.SendAsync(req, ct);
+        if (!resp.IsSuccessStatusCode) return null;
+        var json = await resp.Content.ReadAsStringAsync(ct);
+        return JsonSerializer.Deserialize<ReleaseManifestDto>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+    }
+
+    private string ResolveTrustedHubKey(WorkspaceConfig cfg)
+    {
+        if (cfg.EnableHubServer && _getLocalHubIdentity() is { } localId && !string.IsNullOrWhiteSpace(localId.PublicKeyPem))
+            return localId.PublicKeyPem.Trim();
+        var pinned = (cfg.Fence.PinnedHubPublicKeyPem ?? "").Trim();
+        if (!string.IsNullOrEmpty(pinned)) return pinned;
+        return WorkspaceConfig.TryReadShippedHubPublicKeyPem().Trim();
+    }
+
+    private static List<string> GetHubUrls(WorkspaceConfig cfg)
+    {
+        var list = new List<string>();
+        var p = (cfg.RegistryUrl ?? "").Trim().TrimEnd('/');
+        if (!string.IsNullOrEmpty(p)) list.Add(p);
+        foreach (var b in cfg.BackupRegistryUrls ?? [])
+        {
+            var u = (b ?? "").Trim().TrimEnd('/');
+            if (!string.IsNullOrEmpty(u) && !list.Contains(u, StringComparer.OrdinalIgnoreCase))
+                list.Add(u);
+        }
+        return list;
+    }
+
+    private static string BuildUpdaterScript(int pid, string zipPath, string stagingDir, string appDir, string exePath, string logPath)
+    {
+        static string Esc(string s) => s.Replace("'", "''");
+        return $$"""
+            $ErrorActionPreference = 'Stop'
+            $targetPid = {{pid}}
+            $zipPath = '{{Esc(zipPath)}}'
+            $staging = '{{Esc(stagingDir)}}'
+            $appDir = '{{Esc(appDir)}}'
+            $exePath = '{{Esc(exePath)}}'
+            $logPath = '{{Esc(logPath)}}'
+
+            function Write-Log($msg) {
+                Add-Content -Path $logPath -Value ("[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] " + $msg) -Encoding UTF8
+            }
+
+            Write-Log "Waiting for PID $targetPid to exit..."
+            for ($i = 0; $i -lt 60; $i++) {
+                $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+                if (-not $proc) { break }
+                Start-Sleep -Milliseconds 500
+            }
+            $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+            if ($proc) {
+                try { Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue } catch {}
+                Start-Sleep -Seconds 1
+            }
+
+            if (Test-Path $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
+            Expand-Archive -LiteralPath $zipPath -DestinationPath $staging -Force
+            Write-Log "Extracted update to staging. Copying to $appDir..."
+
+            $copyFailed = $false
+            for ($retry = 0; $retry -lt 5; $retry++) {
+                try {
+                    Copy-Item -Path (Join-Path $staging '*') -Destination $appDir -Recurse -Force
+                    $copyFailed = $false
+                    break
+                } catch {
+                    $copyFailed = $true
+                    Start-Sleep -Seconds 1
+                }
+            }
+            if ($copyFailed) {
+                Write-Log "Failed to copy updated files."
+            } else {
+                Write-Log "Files updated successfully. Launching $exePath"
+            }
+
+            Start-Process -FilePath $exePath -WorkingDirectory $appDir
+            try { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+            """;
+    }
+}

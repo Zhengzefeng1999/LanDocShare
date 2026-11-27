@@ -1,0 +1,28 @@
+using LanDocShare.Core.Models;
+using LanDocShare.Core.Security;
+using LanDocShare.Server;
+
+// 支持命令行无头模式与独立登记中心模式：
+// LanDocShare.Server.exe --registry --port 8767
+// LanDocShare.Server.exe --headless
+if (args.Contains("--registry", StringComparer.OrdinalIgnoreCase))
+{
+    int port = AppConstants.DefaultRegistryPort;
+    int idx = Array.FindIndex(args, a => a.Equals("--port", StringComparison.OrdinalIgnoreCase));
+    if (idx >= 0 && idx + 1 < args.Length && int.TryParse(args[idx + 1], out var p))
+        port = p;
+
+    var cfg = WorkspaceConfig.LoadOrCreate();
+    var id = NodeIdentityStore.LoadOrCreate();
+    var store = new RegistryHubStore(Path.Combine(WorkspaceConfig.DefaultAppDataDir(), "hub"), id);
+    var hubApp = RegistryHubServerHost.BuildHubApp(store, () => cfg, port);
+    Console.WriteLine($"[LanDocShare Hub] 院内登记中心运行于 http://0.0.0.0:{port}/ (Ctrl+C 退出)");
+    await hubApp.RunAsync();
+    return;
+}
+
+await using var host = new LanDocRuntimeHost();
+await host.StartAsync();
+Console.WriteLine($"[LanDocShare] 检索服务已启动: {host.GetShareUrl()}");
+Console.WriteLine($"[LanDocShare] 本机管理工作台: {host.GetWorkbenchUrl()}");
+await Task.Delay(Timeout.Infinite);

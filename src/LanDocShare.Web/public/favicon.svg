@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="bgAC2" x1="20" y1="20" x2="492" y2="492" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#091830" />
+      <stop offset="55%" stop-color="#0E3468" />
+      <stop offset="100%" stop-color="#0E5C9E" />
+    </linearGradient>
+    <linearGradient id="waveTopAC2" x1="224" y1="136" x2="398" y2="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#2DD4BF" />
+    </linearGradient>
+    <linearGradient id="waveMidAC2" x1="224" y1="216" x2="398" y2="290" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0.92" />
+      <stop offset="100%" stop-color="#5EEAD4" stop-opacity="0.88" />
+    </linearGradient>
+    <filter id="shAC2" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#020817" flood-opacity="0.42" />
+    </filter>
+  </defs>
+  <rect x="20" y="20" width="472" height="472" rx="112" fill="url(#bgAC2)" />
+  <rect x="22" y="22" width="468" height="468" rx="110" stroke="#38BDF8" stroke-opacity="0.24" stroke-width="4" />
+  <g filter="url(#shAC2)">
+    <!-- 纯白一体化流动 L：竖脊向下弯折化作奔涌水面波浪 -->
+    <path d="M 122 128 C 122 112 135 99 151 99 L 173 99 C 189 99 202 112 202 128 L 202 310 C 202 328 214 334 234 326 C 276 308, 314 314, 344 336 C 364 350, 382 350, 398 338 L 398 384 C 378 402, 348 402, 320 382 C 292 362, 260 362, 224 382 C 192 400, 152 402, 134 386 C 126 378, 122 366, 122 352 Z" fill="#FFFFFF" />
+    <!-- 上方两道同曲率天青渐变刀锋水波，构成三叠水脉 -->
+    <path d="M 238 168 C 274 136, 314 138, 344 162 C 364 178, 382 178, 398 166 L 398 206 C 378 222, 352 220, 328 200 C 302 178, 272 178, 238 208 Z" fill="url(#waveTopAC2)" />
+    <path d="M 238 244 C 274 212, 314 214, 344 238 C 364 254, 382 254, 398 242 L 398 282 C 378 298, 352 296, 328 276 C 302 254, 272 254, 238 284 Z" fill="url(#waveMidAC2)" />
+    <!-- 左下角水蓝汇聚圆点（象征内网知识共享枢纽） -->
+    <circle cx="162" cy="355" r="15" fill="#0EA5E9" />
+  </g>
+</svg>

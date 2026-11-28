@@ -578,7 +578,7 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             if (ct.IsCancellationRequested) break;
             try
             {
-                // 1) 桥接协同中心 / 兼容旧版中心的在线知识库目录（如 10.91.1.197:8767 上的陈鋆库，兼容 snake_case 与 camelCase）
+                // 1) 桥接另一个（协同/备用）中心的在线知识库目录，兼容 snake_case 与 camelCase
                 var rawLibs = await _hubSyncHttp.GetStringAsync($"{peerUrl}/libraries", ct);
                 using var doc = System.Text.Json.JsonDocument.Parse(rawLibs);
                 if (doc.RootElement.TryGetProperty("libraries", out var arr) && arr.ValueKind == System.Text.Json.JsonValueKind.Array)

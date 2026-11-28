@@ -638,7 +638,7 @@ export const SettingsAndFencePanel: React.FC<{
                 type="text"
                 value={backupRegistryUrls}
                 onChange={(e) => setBackupRegistryUrls(e.target.value)}
-                placeholder="例如：http://10.91.1.197:8767"
+                placeholder="例如：http://10.91.1.206:8769"
                 className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono dark:border-zinc-700 dark:bg-zinc-800"
               />
               {fieldError('backupRegistryUrlsText')}

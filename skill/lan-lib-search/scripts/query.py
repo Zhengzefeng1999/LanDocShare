@@ -36,7 +36,9 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-DEFAULT_REGISTRY = "http://10.91.1.197:8767"
+# 默认登记中心（院内主中心）。其它机器可通过环境变量 LANLIB_REGISTRY
+# 或 %LOCALAPPDATA%\lan-lib-search\config.json 覆盖；LanDocShare 分发 skill 时会自动写入 config.json。
+DEFAULT_REGISTRY = "http://10.91.1.206:8769"
 PER_LIB_LIMIT = 8
 TAKE = 20
 TIMEOUT = 1.2  # 单库默认超时：睡着的库最多拖 1.2 s（原来是 2 s）
@@ -389,7 +391,7 @@ def print_libraries(libraries: list[dict], source: str) -> None:
     if not libraries:
         if source == "none":
             print("没有拿到任何库的名单：登记中心连不上，本地也没有缓存。")
-            print('可以把中心地址写进 config.json（{"registry": "http://…:8767"}），或设环境变量 LANLIB_REGISTRY。')
+            print('可以把中心地址写进 config.json（{"registry": "http://10.91.1.206:8769"}），或设环境变量 LANLIB_REGISTRY。')
         else:
             print("中心没有返回任何对你开放的库。")
             print("可能原因：库主人还没升级到会报告授权范围的版本、你不在对方的授权名单里、或对方暂停了共享。")

@@ -1038,12 +1038,19 @@ public sealed class RegistryHubStore
         }
     }
 
+    /// <summary>
+    /// 判定请求者的管理角色。安全约定（第三轮复审第 2 项）：
+    /// 1) 只认 ECDSA 设备签名，或本机工作台专用的 X-LanDoc-Admin 令牌；
+    /// 2) 不再因为「来源 IP 是 loopback」就授予超级管理员——一旦在中心前面挂 HTTPS 反向代理，
+    ///    所有外部请求的 RemoteIpAddress 都会变成 127.0.0.1，等于把整个中心交给任何能访问的人；
+    /// 3) 不再因为「来源 IP 命中管理员的固定 IP」就授予管理员——同网段 ARP 欺骗可冒用该 IP。
+    /// 固定 IP 只保留给「只读检索」场景（由 PeerAuthService 单独判定），管理写操作一律要签名或令牌。
+    /// </summary>
     public UserRole? GetRequestActorRole(string clientIp, string method, string pathAndQuery, IReadOnlyDictionary<string, string>? headers)
     {
         var normIp = NetworkUtils.NormalizeIp(clientIp);
         lock (_usersLock)
         {
-            // 优先校验证书/设备 ECDSA 签名，确保普通管理员即使在本机 127.0.0.1 开启中心也不能越权到超级管理员
             UserRole? matchedSigRole = null;
             foreach (var u in _users.Values.Where(u => u.DeletedAtUnix == 0 && u.Enabled))
             {
@@ -1055,21 +1062,16 @@ public sealed class RegistryHubStore
             }
             if (matchedSigRole is not null)
                 return matchedSigRole;
-
-            if (NetworkUtils.IsLoopbackOrLocal(normIp))
-                return UserRole.SuperAdmin;
-
-            UserRole? matchedIpRole = null;
-            foreach (var u in _users.Values.Where(u => u.DeletedAtUnix == 0 && u.Enabled && u.Role is UserRole.Admin or UserRole.SuperAdmin))
-            {
-                if (u.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normIp))
-                {
-                    if (matchedIpRole is null || u.Role > matchedIpRole)
-                        matchedIpRole = u.Role;
-                }
-            }
-            return matchedIpRole;
         }
+
+        // 本机工作台：必须是 loopback 且携带本机管理员令牌（令牌只存在本机 node_identity.json）
+        if (!NetworkUtils.IsLoopbackOrLocal(normIp)) return null;
+        if (headers is null) return null;
+        if (!headers.TryGetValue("X-LanDoc-Admin", out var token)) return null;
+        if (string.IsNullOrWhiteSpace(token)) return null;
+        if (string.IsNullOrWhiteSpace(_identity.LocalAdminToken)) return null;
+        if (!string.Equals(token, _identity.LocalAdminToken, StringComparison.Ordinal)) return null;
+        return UserRole.SuperAdmin;
     }
 
     public bool IsHubAdminRequest(string clientIp, string method, string pathAndQuery, IReadOnlyDictionary<string, string>? headers)
@@ -1091,6 +1093,9 @@ public sealed class RegistryHubStore
             string.IsNullOrWhiteSpace(nonce))
             return false;
 
+        // 安全红线（第三轮复审第 3 项）：同步节点只认「中心自身」与「显式登记的对端中心公钥」。
+        // 绝不把管理员的个人设备公钥算作合法同步钥匙——否则任意一台管理员笔记本沦陷，
+        // 就等于拿到了改写全院账号、角色与固定 IP 的能力。
         var candidateKeys = new HashSet<string>(StringComparer.Ordinal);
         if (!string.IsNullOrWhiteSpace(_identity.PublicKeyPem))
             candidateKeys.Add(_identity.PublicKeyPem.Trim());
@@ -1098,14 +1103,6 @@ public sealed class RegistryHubStore
         {
             if (!string.IsNullOrWhiteSpace(tk))
                 candidateKeys.Add(tk.Trim());
-        }
-        lock (_usersLock)
-        {
-            foreach (var u in _users.Values.Where(u => u.DeletedAtUnix == 0 && u.Enabled && u.Role is UserRole.Admin or UserRole.SuperAdmin))
-            {
-                foreach (var dev in u.BoundDevices.Where(d => !string.IsNullOrWhiteSpace(d.PublicKeyPem)))
-                    candidateKeys.Add(dev.PublicKeyPem.Trim());
-            }
         }
 
         if (!candidateKeys.Any(k => NodeIdentityStore.VerifySyncPayload(k, method, path, rawBody, devId, ts, nonce, bodySha, sig)))
@@ -1394,11 +1391,20 @@ public static class RegistryHubServerHost
     public static WebApplication BuildHubApp(
         RegistryHubStore store,
         Func<WorkspaceConfig> getConfig,
-        int port)
+        int port,
+        System.Security.Cryptography.X509Certificates.X509Certificate2? certificate = null)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(k => k.ListenAnyIP(port));
+        // 有证书就上 HTTPS（复审第 2a 项：登录会明文传一次性激活码，裸 HTTP 在同网段可被嗅探）。
+        // 证书由调用方通过环境变量或设置提供，见 LanDocRuntimeHost.HubCertificate。
+        builder.WebHost.ConfigureKestrel(k =>
+        {
+            if (certificate is not null)
+                k.ListenAnyIP(port, endpoint => endpoint.UseHttps(certificate));
+            else
+                k.ListenAnyIP(port);
+        });
 
         var app = builder.Build();
         var rateLimiter = new SlidingWindowRateLimiter(150, 60);

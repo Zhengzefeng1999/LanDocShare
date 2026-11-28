@@ -27,6 +27,13 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
     public int ListeningPort { get; private set; }
     public int LocalListeningPort { get; private set; }
     public bool ShareUsesHttps => ShareCertificate is not null;
+
+    /// <summary>
+    /// 登记中心（Hub）的 HTTPS 证书。与共享证书一样通过环境变量注入，部署时提供 PFX 即可启用。
+    /// LANDOC_HUB_CERT_PATH / LANDOC_HUB_CERT_PASSWORD
+    /// </summary>
+    public X509Certificate2? HubCertificate { get; private set; }
+    public bool HubUsesHttps => HubCertificate is not null;
     public bool HasValidAccountSession =>
         Config.AccountSession is { } s && NodeIdentityStore.VerifyAccountSession(s, Identity.DeviceId, Config.Fence.PinnedHubPublicKeyPem);
 
@@ -226,6 +233,9 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
         return sum;
     }
 
+    /// <summary>最近一次花名册同步的异常说明（版本倒退被拒等），供界面提示。</summary>
+    public string RosterSyncNote { get; private set; } = "";
+
     public DepartmentRosterSnapshot GetDepartmentRosterSnapshot()
     {
         lock (_deptRosterLock) return _deptRoster;
@@ -338,9 +348,20 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                         NodeIdentityStore.VerifyDepartmentRoster(k, snap.Department, snap.RosterVersion, membersJson, snap.Signature));
                     if (!verified) continue;
 
+                    // 安全红线（第三轮复审第 3 项）：花名册版本必须单调递增。
+                    // 否则主备中心未同步完时，客户端可能收到一份「版本更旧但签名有效」的快照并直接替换，
+                    // 使已撤销访问权限的人重新出现在可查名单里。
+                    var currentRoster = GetDepartmentRosterSnapshot();
+                    if (currentRoster is not null && snap.RosterVersion < currentRoster.RosterVersion)
+                    {
+                        RosterSyncNote = $"已忽略版本倒退的花名册（收到 v{snap.RosterVersion} < 本地 v{currentRoster.RosterVersion}）";
+                        continue;
+                    }
+
                     snap.SyncedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
                     lock (_deptRosterLock) _deptRoster = snap;
                     snap.Save(_appDataDir);
+                    RosterSyncNote = "";
                     var selfMember = snap.Members.FirstOrDefault(m =>
                         m.Username.Equals(Config.OwnerName.Trim(), StringComparison.OrdinalIgnoreCase));
                     if (selfMember is not null && !string.IsNullOrWhiteSpace(selfMember.Department) &&
@@ -454,7 +475,17 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
 
             try
             {
-                var hub = RegistryHubServerHost.BuildHubApp(HubStore, () => Config, port);
+                if (HubCertificate is null)
+                {
+                    var hubCertPath = Environment.GetEnvironmentVariable("LANDOC_HUB_CERT_PATH");
+                    if (!string.IsNullOrWhiteSpace(hubCertPath) && File.Exists(hubCertPath))
+                    {
+                        HubCertificate = new X509Certificate2(hubCertPath,
+                            Environment.GetEnvironmentVariable("LANDOC_HUB_CERT_PASSWORD"),
+                            X509KeyStorageFlags.UserKeySet);
+                    }
+                }
+                var hub = RegistryHubServerHost.BuildHubApp(HubStore, () => Config, port, HubCertificate);
                 await hub.StartAsync(ct);
                 _hubApp = hub;
                 ActiveHubPort = port;
@@ -463,7 +494,7 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                 if (string.IsNullOrWhiteSpace(Config.RegistryUrl))
                 {
                     var lanIp = Fence.Current.ActiveIp;
-                    Config.RegistryUrl = $"http://{lanIp}:{port}";
+                    Config.RegistryUrl = $"{(HubUsesHttps ? "https" : "http")}://{lanIp}:{port}";
                     SaveConfig();
                 }
 

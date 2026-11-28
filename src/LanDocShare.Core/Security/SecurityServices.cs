@@ -477,8 +477,12 @@ public sealed class IntranetFenceService : IDisposable
                 }
                 if (string.IsNullOrWhiteSpace(cfg.Fence.PinnedHubPublicKeyPem))
                 {
-                    cfg.Fence.PinnedHubPublicKeyPem = pubKey;
-                    try { cfg.Save(); } catch { }
+                    // 安全红线：绝不自动信任首次见到的中心公钥（TOFU）。
+                    // 否则同网段任何人冒充中心地址抢答，就能被永久钉住，
+                    // 进而签发伪造的管理员会话、下发伪造花名册、伪造更新包。
+                    // 公钥必须随安装包预置（site_defaults.json）或由管理员手工钉入。
+                    error = "本机尚未预置院内登记中心公钥，已拒绝自动信任。请联系管理员获取 site_defaults.json 或手工钉入中心公钥。";
+                    continue;
                 }
                 return true;
             }

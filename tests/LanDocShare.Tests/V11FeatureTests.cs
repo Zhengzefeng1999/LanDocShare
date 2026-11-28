@@ -167,7 +167,10 @@ public sealed class V11FeatureTests : IDisposable
         {
             OwnerName = "普通管理员",
             Department = "水文所",
-            RegistryUrl = "http://10.91.1.206:8769",
+            // 单测不得使用生产登记中心地址：StartAsync 会立即心跳 POST /register，
+            // 把测试夹具（普通管理员 / 水文所）写进真实中心，污染全员可查名单。
+            // 127.0.0.1:9 无监听，连接立即被拒，既满足 RequiresAccountLogin 又不外发。
+            RegistryUrl = "http://127.0.0.1:9",
             EnableLanDiscovery = false,
             Fence = new IntranetFenceConfig
             {
@@ -182,7 +185,7 @@ public sealed class V11FeatureTests : IDisposable
                 Role = UserRole.Admin,
                 VerifiedIp = "10.91.1.180",
                 AuthMode = "StaticIp",
-                HubUrl = "http://10.91.1.206:8769",
+                HubUrl = "http://127.0.0.1:9",
                 HubPublicKeyPem = hubId.PublicKeyPem,
                 IssuedAt = now.ToString("O"),
                 ExpiresAt = now.AddDays(7).ToString("O"),

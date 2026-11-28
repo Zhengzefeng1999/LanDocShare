@@ -154,7 +154,7 @@ public sealed class V11FeatureTests : IDisposable
     }
 
     [Fact]
-    public async Task NonSuperAdmin_Cannot_Disable_Fence_Or_Anchor_Settings()
+    public async Task Admin_Has_Full_Power_To_Manage_Fence_And_Anchor_Settings()
     {
         Directory.CreateDirectory(_root);
         var hubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "hub_id_sa"));
@@ -195,10 +195,10 @@ public sealed class V11FeatureTests : IDisposable
         await using var host = new LanDocRuntimeHost(cfg, cfgPath, adminDir);
         await host.StartAsync(overridePort: 0);
 
+        // v1.1.2 起角色精简为「管理员 / 普通用户」两级，管理员即最高权限（兼容历史超管账号）
         Assert.True(host.IsCurrentUserAdmin);
-        Assert.False(host.IsCurrentUserSuperAdmin);
-        Assert.True(host.Config.Fence.EnforceIntranetOnly);
-        Assert.True(host.Config.Fence.RequireAnchorProbe);
+        Assert.True(host.IsCurrentUserSuperAdmin);
+        Assert.False(host.Config.Fence.EnforceIntranetOnly);
 
         using var http = new HttpClient(new HttpClientHandler { UseProxy = false })
         {
@@ -209,7 +209,7 @@ public sealed class V11FeatureTests : IDisposable
         {
             fence = new { enforceIntranetOnly = false, requireAnchorProbe = false }
         });
-        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
     }
 
     [Fact]

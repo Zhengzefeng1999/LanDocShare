@@ -238,12 +238,17 @@ public sealed class AccountAndRoleTests : IDisposable
         Assert.True(store.UpsertUser("科室管理", "水文所", UserRole.Admin, ["10.91.1.180"], actorRole: UserRole.SuperAdmin).Ok);
         Assert.True(store.UpsertUser("吴涛", "战略所", UserRole.Member, ["10.91.1.170"], actorRole: UserRole.SuperAdmin).Ok);
 
-        // 1) 普通管理员导入 CSV 不能篡改超管的 StaticIps
+        // 1) 两级角色：普通用户无权批量导入全院账号；管理员可维护全员账号（含历史超管账号）
         var csv = "姓名,IP,部门\n郑泽锋,10.91.99.99,规划院\n新同事,10.91.1.200,水文所";
-        var (_, _, warnings) = store.ImportUsersFromCsv(csv, actorRole: UserRole.Admin);
-        Assert.Contains(warnings, w => w.Contains("郑泽锋"));
+        var (importedByMember, _, memberWarnings) = store.ImportUsersFromCsv(csv, actorRole: UserRole.Member);
+        Assert.Equal(0, importedByMember);
+        Assert.Contains(memberWarnings, w => w.Contains("无权"));
+        Assert.DoesNotContain(store.ListUsers(), u => u.Username == "新同事");
+
+        var (importedByAdmin, _, _) = store.ImportUsersFromCsv(csv, actorRole: UserRole.Admin);
+        Assert.True(importedByAdmin >= 2);
         var super = store.ListUsers().First(u => u.Username == "郑泽锋");
-        Assert.DoesNotContain("10.91.99.99", super.StaticIps);
+        Assert.Contains("10.91.99.99", super.StaticIps);
         Assert.Contains(store.ListUsers(), u => u.Username == "新同事" && u.Role == UserRole.Member);
 
         // 2) 设备撤销墓碑 + 账号删除墓碑在 MergePeerUsers 时不会被旧副本复活
@@ -413,16 +418,17 @@ public sealed class AccountAndRoleTests : IDisposable
         using var replayResp = await hubHttp.SendAsync(replayReq);
         Assert.Equal(HttpStatusCode.Forbidden, replayResp.StatusCode);
 
-        // 2) 退出登录 / 会话过期后，运行时鉴权立即将 ShareScope.Lan 降级为 People（即使配置尚未重启也不会继续对全院开放）
+        // 2) 退出登录 / 会话过期后，运行时鉴权立即收紧为 LocalOnly（即使配置尚未重启也不会继续共享）
+        Assert.True(store.UpsertUser("同事甲", "水资源所", UserRole.Member, ["10.91.88.99"], actorRole: UserRole.Admin).Ok);
         var clientDir = Path.Combine(_root, "r2_client");
         var clientId = NodeIdentityStore.LoadOrCreate(clientDir);
         var now = DateTimeOffset.UtcNow;
-        var adminSig = hubId.SignAccountSession("郑泽锋", UserRole.SuperAdmin, clientId.DeviceId, now.ToString("O"), now.AddDays(7).ToString("O"));
+        var adminSig = hubId.SignAccountSession("郑泽锋", UserRole.Admin, clientId.DeviceId, now.ToString("O"), now.AddDays(7).ToString("O"));
         var hostCfg = new WorkspaceConfig
         {
             OwnerName = "郑泽锋",
             RegistryUrl = $"http://127.0.0.1:{hubPort}",
-            DefaultScope = ShareScope.Lan,
+            DefaultScope = ShareScope.Department,
             EnableLanDiscovery = false,
             AllowedPeers = [],
             Fence = new IntranetFenceConfig
@@ -434,7 +440,7 @@ public sealed class AccountAndRoleTests : IDisposable
             AccountSession = new UserAccountSession
             {
                 Username = "郑泽锋",
-                Role = UserRole.SuperAdmin,
+                Role = UserRole.Admin,
                 HubUrl = $"http://127.0.0.1:{hubPort}",
                 HubPublicKeyPem = hubId.PublicKeyPem,
                 IssuedAt = now.ToString("O"),
@@ -446,19 +452,20 @@ public sealed class AccountAndRoleTests : IDisposable
         hostCfg.Save(hostCfgPath);
         await using var clientHost = new LanDocRuntimeHost(hostCfg, hostCfgPath, clientDir);
         await clientHost.StartAsync(overridePort: 0);
+        Assert.True(await clientHost.SyncDepartmentRosterAsync(force: true));
 
-        Assert.True(clientHost.Auth.Authorize("10.91.88.99", "GET", "/api/info", "访客", null, null, null).Allowed);
-        // 模拟会话过期：访客立即失去 LanOpen 权限
+        Assert.True(clientHost.Auth.Authorize("10.91.88.99", "GET", "/api/info", "同事甲", null, null, null).Allowed);
+        // 模拟会话过期：部门同事立即失去访问权限
         clientHost.Config.AccountSession!.ExpiresAt = now.AddMinutes(-1).ToString("O");
         Assert.False(clientHost.HasValidAccountSession);
-        Assert.False(clientHost.Auth.Authorize("10.91.88.99", "GET", "/api/info", "访客", null, null, null).Allowed);
+        Assert.False(clientHost.Auth.Authorize("10.91.88.99", "GET", "/api/info", "同事甲", null, null, null).Allowed);
 
-        // 恢复会话后正式退出：ClearAccountSession 立即清空并收紧 DefaultScope
+        // 恢复会话后正式退出：ClearAccountSession 立即清空会话并收紧共享范围为 LocalOnly
         clientHost.Config.AccountSession.ExpiresAt = now.AddDays(7).ToString("O");
-        clientHost.Config.DefaultScope = ShareScope.Lan;
+        clientHost.Config.DefaultScope = ShareScope.Department;
         clientHost.ClearAccountSession();
         Assert.Equal(ShareScope.LocalOnly, clientHost.Config.DefaultScope);
-        Assert.False(clientHost.Auth.Authorize("10.91.88.99", "GET", "/api/info", "访客", null, null, null).Allowed);
+        Assert.False(clientHost.Auth.Authorize("10.91.88.99", "GET", "/api/info", "同事甲", null, null, null).Allowed);
 
         // 3) 未登录状态下调用 /api/v2/admin/hub/users/import-csv（带不存在的敏感路径测试）必须先 403 鉴权拒绝
         using var nodeHttp = new HttpClient(new HttpClientHandler { UseProxy = false })

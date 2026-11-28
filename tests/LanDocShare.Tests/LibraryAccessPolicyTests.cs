@@ -10,48 +10,49 @@ namespace LanDocShare.Tests;
 public sealed class LibraryAccessPolicyTests
 {
     [Fact]
-    public void LibraryScopesAreRestrictedByTheirOwnPolicyAndTheWorkspaceScope()
+    public void LibraryScopesAreRestrictedByDepartmentRosterAndLocalOnly()
     {
         var temp = Directory.CreateTempSubdirectory("landoc_access_");
         try
         {
+            var deptRoster = new List<AuthorizedPeer>
+            {
+                new() { Name = "防洪同事", Department = "防洪减灾所", StaticIps = ["198.51.100.7"] },
+                new() { Name = "综合同事", Department = "综合所", StaticIps = ["198.51.100.8"] }
+            };
             var cfg = new WorkspaceConfig
             {
-                DefaultScope = ShareScope.Lan,
-                Fence = new IntranetFenceConfig { EnforceIntranetOnly = false, AllowedIntranetCidrs = ["198.51.100.0/24"] },
-                AllowedPeers = [new AuthorizedPeer { Name = "同事", StaticIps = ["198.51.100.7"] }]
+                DefaultScope = ShareScope.Department,
+                Fence = new IntranetFenceConfig { EnforceIntranetOnly = false, AllowedIntranetCidrs = ["198.51.100.0/24"] }
             };
             using var fence = new IntranetFenceService(() => cfg);
-            var auth = new PeerAuthService(() => cfg, fence, NodeIdentityStore.LoadOrCreate(temp.FullName));
-            var people = new LibraryProfile { Scope = ShareScope.People };
-            var lan = new LibraryProfile { Scope = ShareScope.Lan };
-            var local = new LibraryProfile { Scope = ShareScope.LocalOnly };
-            var disabled = new LibraryProfile { Scope = ShareScope.Lan, Enabled = false };
+            var auth = new PeerAuthService(() => cfg, fence, NodeIdentityStore.LoadOrCreate(temp.FullName), getDepartmentPeers: () => deptRoster);
+
+            var deptLib = new LibraryProfile { Scope = ShareScope.Department };
+            var localLib = new LibraryProfile { Scope = ShareScope.LocalOnly };
+            var disabledLib = new LibraryProfile { Scope = ShareScope.Department, Enabled = false };
+#pragma warning disable CS0618
+            var legacyLanLib = new LibraryProfile { Scope = ShareScope.Lan };
+            var legacyPeopleLib = new LibraryProfile { Scope = ShareScope.People };
+#pragma warning restore CS0618
 
             bool CanRead(string ip, LibraryProfile library) => auth.Authorize(ip, "GET", "/api/search", null, null, null, null, library).Allowed;
 
-            Assert.True(CanRead("198.51.100.7", people));
-            Assert.False(CanRead("198.51.100.8", people));
-            Assert.True(CanRead("198.51.100.8", lan));
-            Assert.False(CanRead("198.51.100.7", local));
-            Assert.False(CanRead("198.51.100.7", disabled));
+            // 部门共享：中心名单内不同专业所同事均可访问，名单外 IP 拦截
+            Assert.True(CanRead("198.51.100.7", deptLib));
+            Assert.True(CanRead("198.51.100.8", deptLib));
+            Assert.False(CanRead("198.51.100.99", deptLib));
+            Assert.False(CanRead("198.51.100.7", localLib));
+            Assert.False(CanRead("198.51.100.7", disabledLib));
 
-            cfg.DefaultScope = ShareScope.People;
-            Assert.False(CanRead("198.51.100.8", lan));
-            Assert.True(CanRead("198.51.100.7", lan));
+            // 已废弃的 Lan / People 不再放行（默认 fail-closed）
+            Assert.False(CanRead("198.51.100.7", legacyLanLib));
+            Assert.False(CanRead("198.51.100.7", legacyPeopleLib));
 
-            var custom = new LibraryProfile
-            {
-                Scope = ShareScope.Lan,
-                UseCustomAccess = true,
-                CustomAllowedPeers = [new AuthorizedPeer { Name = "自定义同事", StaticIps = ["198.51.100.9"] }]
-            };
-            Assert.True(CanRead("198.51.100.9", custom));
-            Assert.False(CanRead("198.51.100.7", custom));
-
+            // 工作区切为仅本机自用：所有外部同事均被拦截，本机 loopback 仍可读
             cfg.DefaultScope = ShareScope.LocalOnly;
-            Assert.False(CanRead("198.51.100.7", lan));
-            Assert.True(CanRead("127.0.0.1", local));
+            Assert.False(CanRead("198.51.100.7", deptLib));
+            Assert.True(CanRead("127.0.0.1", localLib));
         }
         finally
         {
@@ -65,23 +66,27 @@ public sealed class LibraryAccessPolicyTests
         var temp = Directory.CreateTempSubdirectory("landoc_federation_");
         try
         {
-            var shared = new LibraryProfile { Id = "shared", Name = "共享知识库", Scope = ShareScope.Lan, DataDir = Path.Combine(temp.FullName, "shared") };
+            var deptRoster = new List<AuthorizedPeer>
+            {
+                new() { Name = "综合同事", Department = "综合所", StaticIps = ["198.51.100.8"] }
+            };
+            var shared = new LibraryProfile { Id = "shared", Name = "共享知识库", Scope = ShareScope.Department, DataDir = Path.Combine(temp.FullName, "shared") };
             var privateLibrary = new LibraryProfile { Id = "private", Name = "本机知识库", Scope = ShareScope.LocalOnly, DataDir = Path.Combine(temp.FullName, "private") };
             var cfg = new WorkspaceConfig
             {
-                DefaultScope = ShareScope.Lan,
+                DefaultScope = ShareScope.Department,
                 Fence = new IntranetFenceConfig { EnforceIntranetOnly = false, AllowedIntranetCidrs = ["198.51.100.0/24"] },
                 Libraries = [shared, privateLibrary]
             };
             using var fence = new IntranetFenceService(() => cfg);
             var identity = NodeIdentityStore.LoadOrCreate(Path.Combine(temp.FullName, "identity"));
-            var auth = new PeerAuthService(() => cfg, fence, identity);
+            var auth = new PeerAuthService(() => cfg, fence, identity, getDepartmentPeers: () => deptRoster);
             using var publicIndex = new LibraryIndex(shared);
             using var privateIndex = new LibraryIndex(privateLibrary);
             publicIndex.UpsertDocument("共享.md", "共享报告", "md", "", 10, 1, "这是共享报告的示例正文。");
             privateIndex.UpsertDocument("本机.md", "本机报告", "md", "", 10, 1, "这是本机报告的示例正文。");
             (LibraryProfile Profile, LibraryIndex Index)[] allLibraries = [(shared, publicIndex), (privateLibrary, privateIndex)];
-            using var federation = new DiscoveryAndFederationService(() => cfg, fence, identity, () => (8766, 2, shared.Name));
+            using var federation = new DiscoveryAndFederationService(() => cfg, fence, identity, () => (8766, 2, shared.Name), getDeptPeers: () => deptRoster);
 
             var visibleToVisitor = allLibraries.Where(l =>
                 auth.Authorize("198.51.100.8", "GET", "/api/search", null, null, null, null, l.Profile).Allowed).ToList();

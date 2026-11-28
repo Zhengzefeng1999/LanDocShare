@@ -692,7 +692,7 @@ public static class LibraryServerBuilder
                 account = BuildAccountState(host),
                 departmentSync = new
                 {
-                    department = string.IsNullOrWhiteSpace(host.Config.Department) ? deptSnap.Department : host.Config.Department,
+                    department = host.Config.Department ?? "",
                     memberCount = deptSnap.Members.Count,
                     rosterVersion = deptSnap.RosterVersion,
                     syncedAt = deptSnap.SyncedAt
@@ -934,10 +934,10 @@ public static class LibraryServerBuilder
             var incoming = await JsonSerializer.DeserializeAsync<LibraryProfile>(ctx.Request.Body, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
             if (incoming is null) return Results.Json(new { error = "参数为空" }, statusCode: 400);
 
+            if (incoming.Scope is ShareScope.Lan or ShareScope.People)
+                return Results.Json(new { error = "知识库共享范围仅支持「部门共享」或「仅本机自用」。" }, statusCode: !host.IsCurrentUserAdmin ? 403 : 400);
             if (!host.IsCurrentUserAdmin)
             {
-                if (incoming.Scope is ShareScope.Lan or ShareScope.People)
-                    return Results.Json(new { error = "普通成员的知识库仅支持「部门共享」或「仅本机自用」。" }, statusCode: 403);
                 if (incoming.Mode == LibraryMode.MountedIndex)
                     return Results.Json(new { error = "挂载已有数据库索引为管理员高级功能，普通成员请直接选择文档文件夹建库。" }, statusCode: 403);
             }
@@ -1163,336 +1163,55 @@ public static class LibraryServerBuilder
             }
         });
 
-        // ---------------- 授权名单 & 院通讯录（严格分离！） ----------------
+        // ---------------- 已废弃：手动指定同事授权接口（统一收敛为中心花名册「部门共享」） ----------------
 
-        app.MapPost("/api/v2/admin/peers/upsert", async (HttpContext ctx) =>
+        static IResult RetiredPeerEndpoint(HttpContext ctx, Func<HttpContext, bool> isAdminCheck)
         {
-            if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
-            if (!host.IsCurrentUserAdmin) return Results.Json(new { error = "普通成员由所属部门自动协同，无需单独添加授权同事" }, statusCode: 403);
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
-            var r = doc.RootElement;
-            var name = (r.TryGetProperty("name", out var nm) ? nm.GetString() ?? "" : "").Trim();
-            var dept = (r.TryGetProperty("department", out var dp) ? dp.GetString() ?? "" : "").Trim();
-            var ipsRaw = r.TryGetProperty("ipsText", out var ipEl) ? ipEl.GetString() ?? "" : "";
+            if (!isAdminCheck(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
+            return Results.Json(new { error = "已移除「仅指定同事共享」，请前往「共享与成员管理 → 部门成员与角色」由管理员统一维护中心花名册。" }, statusCode: 410);
+        }
 
-            if (string.IsNullOrEmpty(name))
-                return Results.Json(new { error = "同事姓名不能为空" }, statusCode: 400);
-
-            var ips = new List<string>();
-            foreach (var part in ipsRaw.Replace('，', ',').Replace(';', ',').Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            {
-                if (!System.Net.IPAddress.TryParse(part, out var parsed))
-                    return Results.Json(new { error = $"IP 格式不正确：{part}" }, statusCode: 400);
-                ips.Add(parsed.ToString());
-            }
-            if (ips.Count == 0)
-                return Results.Json(new { error = "请至少填写一个固定内网 IP（姓名不能单独作为访问凭证）" }, statusCode: 400);
-
-            var existing = host.Config.AllowedPeers.FirstOrDefault(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-            if (existing is null)
-            {
-                host.Config.AllowedPeers.Add(new AuthorizedPeer { Name = name, Department = dept, StaticIps = ips });
-            }
-            else
-            {
-                existing.Department = dept;
-                existing.StaticIps = ips;
-            }
-            host.SaveConfig();
-            _ = host.Federation.SendHeartbeatOnceAsync();
-            return Results.Json(new { ok = true });
-        });
-
-        app.MapPost("/api/v2/admin/peers/authorize-from-book", async (HttpContext ctx) =>
-        {
-            if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
-            if (!host.IsCurrentUserAdmin) return Results.Json(new { error = "仅管理员可按人授权" }, statusCode: 403);
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
-            if (!doc.RootElement.TryGetProperty("names", out var arr) || arr.ValueKind != JsonValueKind.Array)
-                return Results.Json(new { error = "names required" }, statusCode: 400);
-
-            var pickedNames = arr.EnumerateArray().Select(x => x.GetString() ?? "").Where(x => x.Length > 0).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            int added = 0;
-            foreach (var entry in host.Config.AddressBook.Where(b => pickedNames.Contains(b.Name)))
-            {
-                var existing = host.Config.AllowedPeers.FirstOrDefault(p => p.Name.Equals(entry.Name, StringComparison.OrdinalIgnoreCase));
-                if (existing is null)
-                {
-                    host.Config.AllowedPeers.Add(new AuthorizedPeer
-                    {
-                        Name = entry.Name,
-                        Department = entry.Department,
-                        StaticIps = string.IsNullOrWhiteSpace(entry.Ip) ? [] : [entry.Ip]
-                    });
-                    added++;
-                }
-                else if (!string.IsNullOrWhiteSpace(entry.Ip) && !existing.StaticIps.Contains(entry.Ip, StringComparer.OrdinalIgnoreCase))
-                {
-                    existing.StaticIps.Add(entry.Ip);
-                }
-            }
-            host.SaveConfig();
-            _ = host.Federation.SendHeartbeatOnceAsync();
-            return Results.Json(new { ok = true, added });
-        });
-
-        app.MapPost("/api/v2/admin/peers/remove", async (HttpContext ctx) =>
-        {
-            if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
-            if (!host.IsCurrentUserAdmin) return Results.Json(new { error = "仅管理员可调整授权名单" }, statusCode: 403);
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
-            var namesToRemove = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (doc.RootElement.TryGetProperty("name", out var nm) && !string.IsNullOrWhiteSpace(nm.GetString()))
-                namesToRemove.Add(nm.GetString()!.Trim());
-            if (doc.RootElement.TryGetProperty("names", out var arr) && arr.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var el in arr.EnumerateArray())
-                {
-                    var s = el.GetString()?.Trim() ?? "";
-                    if (s.Length > 0) namesToRemove.Add(s);
-                }
-            }
-            int removed = host.Config.AllowedPeers.RemoveAll(p => namesToRemove.Contains(p.Name));
-            host.SaveConfig();
-            _ = host.Federation.SendHeartbeatOnceAsync();
-            return Results.Json(new { ok = true, removed });
-        });
-
-        app.MapPost("/api/v2/admin/peers/pair-code", async (HttpContext ctx) =>
-        {
-            if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
-            if (!host.IsCurrentUserAdmin) return Results.Json(new { error = "仅管理员可生成个人配对码" }, statusCode: 403);
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
-            var name = doc.RootElement.TryGetProperty("name", out var nm) ? nm.GetString() ?? "" : "";
-            if (string.IsNullOrWhiteSpace(name))
-                return Results.Json(new { error = "姓名不能为空" }, statusCode: 400);
-            var code = host.Auth.CreatePairingCode(name);
-            return Results.Json(new { ok = true, pairing = code });
-        });
+        app.MapPost("/api/v2/admin/peers/upsert", (HttpContext ctx) => RetiredPeerEndpoint(ctx, isAdmin));
+        app.MapPost("/api/v2/admin/peers/authorize-from-book", (HttpContext ctx) => RetiredPeerEndpoint(ctx, isAdmin));
+        app.MapPost("/api/v2/admin/peers/remove", (HttpContext ctx) => RetiredPeerEndpoint(ctx, isAdmin));
+        app.MapPost("/api/v2/admin/peers/pair-code", (HttpContext ctx) => RetiredPeerEndpoint(ctx, isAdmin));
+        app.MapPost("/api/v2/admin/peers/revoke-device", (HttpContext ctx) => RetiredPeerEndpoint(ctx, isAdmin));
 
         app.MapPost("/api/v2/admin/pair-remote", async (HttpContext ctx) =>
         {
             if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
-            if (!host.IsCurrentUserAdmin) return Results.Json(new { error = "普通成员默认使用部门共享，无需手动配对" }, statusCode: 403);
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
-            var root = doc.RootElement;
-            var rawUrl = (root.TryGetProperty("remoteUrl", out var u) ? u.GetString() ?? "" : "").Trim();
-            var code = (root.TryGetProperty("code", out var c) ? c.GetString() ?? "" : "").Trim();
-            var label = (root.TryGetProperty("deviceLabel", out var l) ? l.GetString() ?? "" : "").Trim();
-
-            if (string.IsNullOrWhiteSpace(rawUrl))
-                return Results.Json(new { error = "请填写对方知识库的院内共享地址" }, statusCode: 400);
-            if (string.IsNullOrWhiteSpace(code))
-                return Results.Json(new { error = "请填写对方生成的 6 位配对码" }, statusCode: 400);
-
-            if (!rawUrl.Contains("://", StringComparison.Ordinal))
-                rawUrl = "http://" + rawUrl;
-
-            if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out var remote) ||
-                remote.Scheme is not ("http" or "https") ||
-                !System.Net.IPAddress.TryParse(remote.Host, out var address) ||
-                !NetworkUtils.IpMatchesCidrs(address.ToString(), host.Config.Fence.AllowedIntranetCidrs) ||
-                NetworkUtils.IpMatchesCidrs(address.ToString(), host.Config.Fence.DeniedCidrs) ||
-                NetworkUtils.IsLoopbackOrLocal(address.ToString()) ||
-                remote.AbsolutePath != "/" || remote.Query.Length != 0 ||
-                remote.Fragment.Length != 0 || remote.UserInfo.Length != 0)
-                return Results.Json(new { error = "请填写对方知识库的院内 IP 和共享端口（支持 http:// 或 https://）。" }, statusCode: 400);
-            var normUrl = remote.GetLeftPart(UriPartial.Authority);
-
-            if (string.IsNullOrWhiteSpace(label))
-                label = $"{host.Config.OwnerName}的设备({Environment.MachineName})";
-
-            try
-            {
-                using var http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(6), allowAutoRedirect: false);
-                var pairPayload = JsonSerializer.Serialize(new
-                {
-                    code,
-                    deviceId = host.Identity.DeviceId,
-                    deviceLabel = label,
-                    publicKeyPem = host.Identity.PublicKeyPem
-                });
-                using var content = new StringContent(pairPayload, Encoding.UTF8, "application/json");
-                using var resp = await http.PostAsync($"{normUrl}/api/v2/auth/pair", content, ctx.RequestAborted);
-                var body = await resp.Content.ReadAsStringAsync(ctx.RequestAborted);
-                using var respDoc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
-                var msg = respDoc.RootElement.TryGetProperty("message", out var mp) ? mp.GetString() ?? "" : "";
-                if (!resp.IsSuccessStatusCode)
-                    return Results.Json(new { error = string.IsNullOrWhiteSpace(msg) ? $"配对失败（HTTP {(int)resp.StatusCode}）" : msg }, statusCode: 400);
-
-                // 读取对方库名并永久记入 PairedRemotes，供工作台联合检索自动签名直连
-                string remoteName = normUrl;
-                string ownerName = "";
-                try
-                {
-                    var hJson = await http.GetStringAsync($"{normUrl}/api/health", ctx.RequestAborted);
-                    using var hDoc = JsonDocument.Parse(hJson);
-                    if (hDoc.RootElement.TryGetProperty("name", out var np) && !string.IsNullOrWhiteSpace(np.GetString()))
-                    {
-                        remoteName = np.GetString()!;
-                        ownerName = remoteName.EndsWith("的资料库") && remoteName.Length > 4 ? remoteName[..^4] : remoteName;
-                    }
-                }
-                catch { }
-
-                var existing = host.Config.PairedRemotes.FirstOrDefault(x => x.Url.TrimEnd('/').Equals(normUrl, StringComparison.OrdinalIgnoreCase));
-                if (existing is null)
-                {
-                    host.Config.PairedRemotes.Add(new PairedRemoteLibrary
-                    {
-                        Url = normUrl,
-                        Name = remoteName,
-                        OwnerName = ownerName,
-                        PairedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
-                    });
-                }
-                else
-                {
-                    existing.Name = remoteName;
-                    existing.OwnerName = ownerName;
-                    existing.PairedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-                }
-                host.SaveConfig();
-
-                return Results.Json(new
-                {
-                    ok = true,
-                    message = string.IsNullOrWhiteSpace(msg) ? $"已成功绑定「{remoteName}」，现在可在「联合检索」中直接跨库查询" : msg,
-                    remoteUrl = normUrl,
-                    remoteName
-                });
-            }
-            catch (Exception ex)
-            {
-                return Results.Json(new { error = $"连接对方知识库失败（请确认对方软件在线且处于单位内网）：{ex.Message}" }, statusCode: 400);
-            }
-        });
-
-        app.MapPost("/api/v2/admin/peers/revoke-device", async (HttpContext ctx) =>
-        {
-            if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
-            var name = doc.RootElement.TryGetProperty("name", out var nm) ? nm.GetString() ?? "" : "";
-            var devId = doc.RootElement.TryGetProperty("deviceId", out var dv) ? dv.GetString() ?? "" : "";
-            var peer = host.Config.AllowedPeers.FirstOrDefault(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-            if (peer is not null)
-            {
-                peer.BoundDevices.RemoveAll(d => d.DeviceId.Equals(devId, StringComparison.OrdinalIgnoreCase));
-                host.SaveConfig();
-            }
-            return Results.Json(new { ok = true });
-        });
-
-        app.MapPost("/api/v2/admin/address-book/import", async (HttpContext ctx) =>
-        {
-            if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
-            if (!host.IsCurrentUserAdmin)
-                return Results.Json(new { error = "普通成员通讯录由登记中心自动同步，仅管理员可手动导入 CSV。" }, statusCode: 403);
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
-            var csvText = doc.RootElement.TryGetProperty("csvText", out var ct) ? ct.GetString() ?? "" : "";
-            var filePath = doc.RootElement.TryGetProperty("filePath", out var fp) ? fp.GetString() ?? "" : "";
-            var replace = doc.RootElement.TryGetProperty("replace", out var rp) && rp.GetBoolean();
-
-            if (string.IsNullOrWhiteSpace(csvText) && !string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath))
-                csvText = File.ReadAllText(filePath, Encoding.UTF8);
-
-            try
-            {
-                var (incoming, warnings) = RosterBookHelper.ParseCsv(csvText);
-                MergeAddressBook(host.Config, incoming, replace);
-                host.SaveConfig();
-                return Results.Json(new { ok = true, count = host.Config.AddressBook.Count, warnings });
-            }
-            catch (Exception ex)
-            {
-                return Results.Json(new { error = ex.Message }, statusCode: 400);
-            }
+            var r = doc.RootElement;
+            var remoteUrl = (r.TryGetProperty("remoteUrl", out var u) ? u.GetString() ?? "" : "").Trim().TrimEnd('/');
+            var code = (r.TryGetProperty("code", out var c) ? c.GetString() ?? "" : "").Trim();
+            if (string.IsNullOrEmpty(remoteUrl) || string.IsNullOrEmpty(code))
+                return Results.Json(new { error = "请填写同事地址和 6 位配对码" }, statusCode: 400);
+            if (!Uri.TryCreate(remoteUrl, UriKind.Absolute, out var uri) ||
+                (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+                return Results.Json(new { error = "同事地址格式无效" }, statusCode: 400);
+            var targetHost = NetworkUtils.NormalizeIp(uri.Host);
+            if (!NetworkUtils.IpMatchesCidrs(targetHost, host.Config.Fence.AllowedIntranetCidrs) ||
+                NetworkUtils.IpMatchesCidrs(targetHost, host.Config.Fence.DeniedCidrs))
+                return Results.Json(new { error = "仅允许与单位内网网段内的同事节点配对" }, statusCode: 400);
+            return Results.Json(new { error = "已移除「仅指定同事」配对模式，请通过「部门成员与角色」使用 Wi-Fi 激活码完成设备绑定。" }, statusCode: 410);
         });
 
         app.MapPost("/api/v2/admin/address-book/pull-hub", async (HttpContext ctx) =>
         {
             if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
-            if (!host.IsCurrentUserAdmin)
+            var ok = await host.SyncDepartmentRosterAsync(force: true, ctx.RequestAborted);
+            var snap = host.GetDepartmentRosterSnapshot();
+            if (!ok && snap.RosterVersion == 0)
+                return Results.Json(new { error = "暂无法连接院内登记中心同步部门名单" }, statusCode: 502);
+            return Results.Json(new
             {
-                var ok = await host.SyncDepartmentRosterAsync(force: true, ctx.RequestAborted);
-                var snap = host.GetDepartmentRosterSnapshot();
-                if (!ok && snap.RosterVersion == 0)
-                    return Results.Json(new { error = "暂无法连接院内登记中心同步部门名单" }, statusCode: 502);
-                var deptLabel = string.IsNullOrWhiteSpace(snap.Department) ? (host.Config.Department ?? "当前部门") : snap.Department;
-                return Results.Json(new
-                {
-                    ok = true,
-                    pulled = snap.Members.Count,
-                    total = snap.Members.Count,
-                    rosterVersion = snap.RosterVersion,
-                    department = deptLabel,
-                    note = $"已从中心同步「{deptLabel}」协同名单（共 {snap.Members.Count} 人，版本 v{snap.RosterVersion}）"
-                });
-            }
-            var regUrl = (host.Config.RegistryUrl ?? "").Trim().TrimEnd('/');
-            if (string.IsNullOrEmpty(regUrl))
-                return Results.Json(new { error = "尚未配置登记中心地址" }, statusCode: 400);
-            try
-            {
-                using var http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(4));
-                using var resp = await http.GetAsync($"{regUrl}/roster.csv", ctx.RequestAborted);
-                if (resp.IsSuccessStatusCode)
-                {
-                    var csv = await resp.Content.ReadAsStringAsync(ctx.RequestAborted);
-                    var (incoming, warnings) = RosterBookHelper.ParseCsv(csv);
-                    MergeAddressBook(host.Config, incoming, replace: false);
-                    host.SaveConfig();
-                    return Results.Json(new { ok = true, pulled = incoming.Count, total = host.Config.AddressBook.Count, warnings, note = $"已从中心全院名单同步 {incoming.Count} 人" });
-                }
-
-                // 若中心未公开 /roster.csv（常见：中心未加 --roster-public 返回 403，或尚未配置名单返回 404），
-                // 解析中心提示并自动降级从 /libraries 同步当前在线同事姓名与 IP 到地址簿！
-                var errBody = await resp.Content.ReadAsStringAsync(ctx.RequestAborted);
-                string hubHint = "";
-                try
-                {
-                    using var errDoc = JsonDocument.Parse(errBody);
-                    if (errDoc.RootElement.TryGetProperty("hint", out var h)) hubHint = h.GetString() ?? "";
-                    else if (errDoc.RootElement.TryGetProperty("error", out var e)) hubHint = e.GetString() ?? "";
-                }
-                catch { }
-
-                var discovered = await host.Federation.GetAccessibleLibrariesAsync(includeSelf: false, ctx.RequestAborted);
-                var fallbackEntries = new List<RosterEntry>();
-                foreach (var lib in discovered)
-                {
-                    var peerName = (lib.OwnerName ?? "").Trim();
-                    if (peerName.EndsWith("的资料库") && peerName.Length > 4) peerName = peerName[..^4];
-                    if (string.IsNullOrWhiteSpace(peerName) || string.IsNullOrWhiteSpace(lib.Ip)) continue;
-                    if (!System.Net.IPAddress.TryParse(lib.Ip, out _)) continue;
-                    fallbackEntries.Add(new RosterEntry { Name = peerName, Ip = lib.Ip, Department = "在线发现" });
-                }
-
-                if (fallbackEntries.Count > 0)
-                {
-                    MergeAddressBook(host.Config, fallbackEntries, replace: false);
-                    host.SaveConfig();
-                    var reasonText = (int)resp.StatusCode == 403
-                        ? "中心未公开全院花名册（需中心端加 --roster-public 启动）"
-                        : $"中心花名册返回 HTTP {(int)resp.StatusCode}";
-                    return Results.Json(new
-                    {
-                        ok = true,
-                        pulled = fallbackEntries.Count,
-                        total = host.Config.AddressBook.Count,
-                        warnings = new[] { $"{reasonText}；已自动从中心在线列表同步 {fallbackEntries.Count} 位在线同事到备选地址簿。" }
-                    });
-                }
-
-                var detail = string.IsNullOrWhiteSpace(hubHint)
-                    ? $"中心返回 HTTP {(int)resp.StatusCode}（{((int)resp.StatusCode == 403 ? "中心未开启 --roster-public 公开花名册" : "尚未上传花名册")}）"
-                    : hubHint;
-                return Results.Json(new { error = $"拉取中心通讯录失败：{detail}" }, statusCode: 400);
-            }
-            catch (Exception ex)
-            {
-                return Results.Json(new { error = $"连接登记中心失败：{ex.Message}" }, statusCode: 400);
-            }
+                ok = true,
+                pulled = snap.Members.Count,
+                total = snap.Members.Count,
+                rosterVersion = snap.RosterVersion,
+                department = host.Config.Department ?? "",
+                note = $"已从中心同步部门全员名单（共 {snap.Members.Count} 人，版本 v{snap.RosterVersion}）"
+            });
         });
 
         app.MapPost("/api/v2/admin/address-book/publish-hub", async (HttpContext ctx) =>
@@ -1754,7 +1473,10 @@ public static class LibraryServerBuilder
                         continue;
                     var respBody = await resp.Content.ReadAsStringAsync(ctx.RequestAborted);
                     if (resp.IsSuccessStatusCode && method == HttpMethod.Post && host.Config.EnableHubServer)
+                    {
+                        _ = host.SyncDepartmentRosterAsync(force: true);
                         _ = host.SyncWithPeerHubsOnceAsync();
+                    }
                     await Results.Content(string.IsNullOrWhiteSpace(respBody) ? "{}" : respBody, "application/json", Encoding.UTF8, (int)resp.StatusCode).ExecuteAsync(ctx);
                     return;
                 }

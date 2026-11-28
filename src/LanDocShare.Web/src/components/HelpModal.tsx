@@ -199,7 +199,7 @@ export const HelpModal: React.FC<Props> = ({ open, isAdmin, isSuperAdmin, onClos
                   <div className="rounded-xl border border-slate-200/90 p-4 dark:border-zinc-800">
                     <div className="font-semibold text-slate-900 dark:text-zinc-100">部门共享 vs 仅本机自用</div>
                     <ul className="mt-1.5 space-y-1">
-                      <li>• <strong>部门共享</strong>：对本部门全部同事自动开放（通讯录由超级管理员统一维护，新成员加入后自动实时同步），在「我能查哪些同事的库」与「联合检索」按人员筛选中可直接查询本部门已共享知识。</li>
+                      <li>• <strong>部门共享</strong>：对登记中心花名册中的全部启用同事（包含各专业所）自动开放，无需手动挑人授权；新成员加入后系统自动实时同步，未登记 IP 一律拦截。</li>
                       <li>• <strong>仅本机自用</strong>：彻底关闭外部访问，只供本人与本机 AI 助手检索。</li>
                       <li>• <strong>访问与缺口审计</strong>：在「访问与缺口审计」可随时按今天 / 近 3 天 / 近 7 天 / 访问人 / 关键词回溯近 30 天内谁查阅过你的知识库。</li>
                     </ul>
@@ -236,15 +236,15 @@ export const HelpModal: React.FC<Props> = ({ open, isAdmin, isSuperAdmin, onClos
                   <div className="rounded-xl border border-amber-200/80 bg-amber-50/50 p-4 dark:border-amber-900/50 dark:bg-amber-950/20">
                     <div className="font-semibold text-amber-900 dark:text-amber-300">三级权限划分</div>
                     <ul className="mt-1.5 space-y-1">
-                      <li>• <strong>超级管理员</strong>：最高权限，负责管理全院账号、任命/调整「管理员」，以及配置「内网围栏与设置」、登记中心和软件发版包。</li>
-                      <li>• <strong>管理员</strong>：可管理「普通成员」账号与为其签发 Wi-Fi 登录激活码、按人授权与查看被拒拦截记录，但不可更改围栏、登记中心或其他管理员/超管。</li>
-                      <li>• <strong>普通成员</strong>：仅用「联合检索 / 我的资料库 / 共享与同事（部门共享或自用）/ 访问与缺口审计（无被拒栏）」四页，强制开启单位内网与中心锚点校验。</li>
+                      <li>• <strong>超级管理员</strong>：最高权限，在「共享与成员管理」统一维护全员名单与管理员角色，并拥有「内网围栏与设置」及发版权限。</li>
+                      <li>• <strong>管理员</strong>：可在「共享与成员管理」维护普通成员账号与签发 Wi-Fi 激活码、查看被拒拦截记录，但不可更改围栏或其他管理员/超管。</li>
+                      <li>• <strong>普通成员</strong>：使用「联合检索 / 我的资料库 / 共享与同事 / 访问与缺口审计（无被拒栏）」四页，强制开启单位内网与中心锚点校验。</li>
                     </ul>
                   </div>
                   <div className="rounded-xl border border-slate-200/90 p-4 dark:border-zinc-800">
                     <div className="font-semibold text-slate-900 dark:text-zinc-100">协助同事用 Wi-Fi 笔记本首次登录</div>
                     <p className="mt-1">
-                      在「全院账号与角色」找到对应同事 → 点「Wi-Fi 激活码」→ 将 6 位数字码发给对方；对方在登录页输入姓名并填写激活码，即可完成设备公钥绑定。
+                      在「共享与成员管理 → 部门成员与角色」找到对应同事 → 点「Wi-Fi 激活码」→ 将 6 位数字码发给对方；对方在登录页输入姓名并填写激活码，即可完成设备公钥绑定。
                     </p>
                   </div>
                   <div className="rounded-xl border border-slate-200/90 p-4 dark:border-zinc-800">

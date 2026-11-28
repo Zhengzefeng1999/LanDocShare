@@ -409,7 +409,8 @@ public sealed class AccountAndRoleTests : IDisposable
         using var replayResp = await hubHttp.SendAsync(replayReq);
         Assert.Equal(HttpStatusCode.Forbidden, replayResp.StatusCode);
 
-        // 2) 退出登录 / 会话过期后，运行时鉴权立即将 ShareScope.Lan 降级为 People（即使配置尚未重启也不会继续对全院开放）
+        // 2) 退出登录 / 会话过期后，运行时鉴权立即降级为 LocalOnly，部门成员也无法继续访问
+        Assert.True(store.UpsertUser("同事甲", "水资源所", UserRole.Member, ["10.91.88.99"], actorRole: UserRole.SuperAdmin).Ok);
         var clientDir = Path.Combine(_root, "r2_client");
         var clientId = NodeIdentityStore.LoadOrCreate(clientDir);
         var now = DateTimeOffset.UtcNow;
@@ -418,7 +419,7 @@ public sealed class AccountAndRoleTests : IDisposable
         {
             OwnerName = "郑泽锋",
             RegistryUrl = $"http://127.0.0.1:{hubPort}",
-            DefaultScope = ShareScope.Lan,
+            DefaultScope = ShareScope.Department,
             EnableLanDiscovery = false,
             AllowedPeers = [],
             Fence = new IntranetFenceConfig
@@ -442,19 +443,20 @@ public sealed class AccountAndRoleTests : IDisposable
         hostCfg.Save(hostCfgPath);
         await using var clientHost = new LanDocRuntimeHost(hostCfg, hostCfgPath, clientDir);
         await clientHost.StartAsync(overridePort: 0);
+        Assert.True(await clientHost.SyncDepartmentRosterAsync(force: true));
 
-        Assert.True(clientHost.Auth.Authorize("10.91.88.99", "GET", "/api/info", "访客", null, null, null).Allowed);
-        // 模拟会话过期：访客立即失去 LanOpen 权限
+        Assert.True(clientHost.Auth.Authorize("10.91.88.99", "GET", "/api/info", "同事甲", null, null, null).Allowed);
+        // 模拟会话过期：同事甲立即失去访问权限
         clientHost.Config.AccountSession!.ExpiresAt = now.AddMinutes(-1).ToString("O");
         Assert.False(clientHost.HasValidAccountSession);
-        Assert.False(clientHost.Auth.Authorize("10.91.88.99", "GET", "/api/info", "访客", null, null, null).Allowed);
+        Assert.False(clientHost.Auth.Authorize("10.91.88.99", "GET", "/api/info", "同事甲", null, null, null).Allowed);
 
-        // 恢复会话后正式退出：ClearAccountSession 立即清空并收紧 DefaultScope
+        // 恢复会话后正式退出：ClearAccountSession 立即清空并收紧 DefaultScope 为 LocalOnly
         clientHost.Config.AccountSession.ExpiresAt = now.AddDays(7).ToString("O");
-        clientHost.Config.DefaultScope = ShareScope.Lan;
+        clientHost.Config.DefaultScope = ShareScope.Department;
         clientHost.ClearAccountSession();
         Assert.Equal(ShareScope.LocalOnly, clientHost.Config.DefaultScope);
-        Assert.False(clientHost.Auth.Authorize("10.91.88.99", "GET", "/api/info", "访客", null, null, null).Allowed);
+        Assert.False(clientHost.Auth.Authorize("10.91.88.99", "GET", "/api/info", "同事甲", null, null, null).Allowed);
 
         // 3) 未登录状态下调用 /api/v2/admin/hub/users/import-csv（带不存在的敏感路径测试）必须先 403 鉴权拒绝
         using var nodeHttp = new HttpClient(new HttpClientHandler { UseProxy = false })

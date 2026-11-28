@@ -689,30 +689,22 @@ public sealed class PeerAuthService
         if (cfg.Paused || (targetLibrary is not null && !targetLibrary.Enabled))
             return new AuthDecision(false, 403, "sharing paused", claimedName ?? "-", false, "Denied");
 
-        var isAdmin = _isOwnerAdminSession();
-        var scope = GetEffectiveScope(cfg, targetLibrary, allowLanScope: isAdmin, allowPeopleScope: isAdmin, forceLocalOnly: _isSessionRequiredAndMissing());
-        if (scope == ShareScope.LocalOnly)
+        var scope = GetEffectiveScope(cfg, targetLibrary, forceLocalOnly: _isSessionRequiredAndMissing());
+        if (scope != ShareScope.Department)
             return new AuthDecision(false, 403, "local only", claimedName ?? "-", false, "Denied");
 
         // 3) 来源 IP 必须落在单位允许的内网有线/办公 Wi-Fi 网段内
         if (!NetworkUtils.IpMatchesCidrs(ip, cfg.Fence.AllowedIntranetCidrs))
             return new AuthDecision(false, 403, "cidr not allowed", claimedName ?? "-", false, "Denied");
 
-        // 4) 全院内网开放模式
-        if (scope == ShareScope.Lan)
-            return new AuthDecision(true, 200, "", string.IsNullOrWhiteSpace(claimedName) ? ip : claimedName!, false, "LanOpen");
-
-        bool isDeptScope = scope == ShareScope.Department;
-        // 5) 部门共享（由中心同步部门协同名单）或指定用户模式（管理员按人授权）
-        var peers = isDeptScope
-            ? _getDepartmentPeers()
-            : (targetLibrary is { UseCustomAccess: true } ? targetLibrary.CustomAllowedPeers : cfg.AllowedPeers) ?? [];
+        // 4) 部门共享（中心花名册全员，含各下属专业所）：严格按中心签名花名册放行，未在名单内的 IP 一律拦截
+        var peers = _getDepartmentPeers() ?? [];
         if (peers.Count == 0)
-            return new AuthDecision(false, isDeptScope ? 401 : 403, isDeptScope ? "department roster empty" : "roster empty", claimedName ?? "-", false, "Denied");
+            return new AuthDecision(false, 401, "department roster empty", claimedName ?? "-", false, "Denied");
 
         var asked = (claimedName ?? "").Trim();
 
-        // 5A. 静态 IP 匹配（台式机有线固定 IP，100% 兼容原版浏览器与 lan-lib-search Skill）
+        // 4A. 静态 IP 匹配（台式机有线固定 IP，兼容原版浏览器与 lan-lib-search Skill）
         var ipMatchedPeer = peers.FirstOrDefault(p => p.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == ip));
         if (ipMatchedPeer is not null)
         {
@@ -720,18 +712,10 @@ public sealed class PeerAuthService
             if (!string.IsNullOrEmpty(asked) && !PeerNameMatches(asked, ipMatchedPeer.Name))
                 return new AuthDecision(false, 401, "ip mismatch for name", asked, false, "Denied");
 
-            if (!isDeptScope)
-            {
-                ipMatchedPeer.LastActiveIp = ip;
-                ipMatchedPeer.LastSeenAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-                // 静默自动升级绑定：如果同事在固定 IP 机器上使用新版客户端/Skill 带了合法公钥签名，自动记录其设备公钥，以后他抱去会议室连办公 Wi-Fi 即可无缝漫游！
-                TryAutoEnrollDeviceOnStaticIp(cfg, ipMatchedPeer, httpMethod, pathAndQuery, headers, ip);
-            }
-
-            return new AuthDecision(true, 200, "", ipMatchedPeer.Name, false, isDeptScope ? "DeptStaticIp" : "StaticIp");
+            return new AuthDecision(true, 200, "", ipMatchedPeer.Name, false, "DeptStaticIp");
         }
 
-        // 5B. 院内办公 Wi-Fi 动态 IP 漫游：校验设备公私钥签名或浏览器已配对安全令牌
+        // 4B. 院内办公 Wi-Fi 动态 IP 漫游：校验设备公私钥签名或浏览器已配对安全令牌
         bool strictStatic = targetLibrary?.OverrideStrictStaticIpOnly ?? cfg.StrictStaticIpOnly;
         if (!strictStatic)
         {
@@ -748,20 +732,11 @@ public sealed class PeerAuthService
                         !string.IsNullOrWhiteSpace(d.PublicKeyPem));
                     if (bound is null) continue;
                     if (NodeIdentityStore.VerifyRequestSignature(bound.PublicKeyPem, httpMethod, pathAndQuery, devId, ts, sig))
-                    {
-                        if (!isDeptScope)
-                        {
-                            bound.LastIp = ip;
-                            bound.LastUsedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-                            peer.LastActiveIp = ip;
-                            peer.LastSeenAt = bound.LastUsedAt;
-                        }
-                        return new AuthDecision(true, 200, "", peer.Name, false, isDeptScope ? "DeptDeviceKey" : "DeviceKey");
-                    }
+                        return new AuthDecision(true, 200, "", peer.Name, false, "DeptDeviceKey");
                 }
             }
 
-            if (!isDeptScope && !string.IsNullOrWhiteSpace(browserCookieToken))
+            if (!string.IsNullOrWhiteSpace(browserCookieToken))
             {
                 var hash = NodeIdentityStore.Sha256Hex(browserCookieToken.Trim());
                 foreach (var peer in peers)
@@ -795,21 +770,17 @@ public sealed class PeerAuthService
     public static ShareScope GetEffectiveScope(
         WorkspaceConfig cfg,
         LibraryProfile? library,
-        bool allowLanScope = true,
-        bool allowPeopleScope = true,
+        bool allowLanScope = false,
+        bool allowPeopleScope = false,
         bool forceLocalOnly = false)
     {
+        _ = allowLanScope;
+        _ = allowPeopleScope;
         if (forceLocalOnly || cfg.DefaultScope == ShareScope.LocalOnly || library?.Scope == ShareScope.LocalOnly)
             return ShareScope.LocalOnly;
-        if (allowLanScope && cfg.DefaultScope == ShareScope.Lan && (library is null || library is { Scope: ShareScope.Lan, UseCustomAccess: false }))
-            return ShareScope.Lan;
-        if (cfg.DefaultScope == ShareScope.Department && (library is null || library is { Scope: ShareScope.Department or ShareScope.Lan, UseCustomAccess: false }))
+        if (cfg.DefaultScope == ShareScope.Department && (library is null || library.Scope == ShareScope.Department))
             return ShareScope.Department;
-        if (library is { Scope: ShareScope.Department, UseCustomAccess: false })
-            return ShareScope.Department;
-        if (!allowPeopleScope)
-            return ShareScope.LocalOnly;
-        return ShareScope.People;
+        return ShareScope.LocalOnly;
     }
 
     private static bool PeerNameMatches(string claimed, string registered)

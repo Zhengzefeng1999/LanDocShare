@@ -194,10 +194,10 @@ public sealed class DiscoveryAndFederationService : IDisposable
         try
         {
             var isAdmin = _isAdmin();
-            var effectiveScope = PeerAuthService.GetEffectiveScope(cfg, null, allowLanScope: isAdmin, allowPeopleScope: isAdmin, forceLocalOnly: _isSessionMissing());
+            var effectiveScope = PeerAuthService.GetEffectiveScope(cfg, null, forceLocalOnly: _isSessionMissing());
             var (port, publicDocs, publicName) = GetPublicAnnouncement(cfg, isAdmin);
             var allowPeopleDict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var sourcePeers = effectiveScope == ShareScope.Department ? _getDeptPeers() : cfg.AllowedPeers;
+            var sourcePeers = effectiveScope == ShareScope.Department ? _getDeptPeers() : Array.Empty<AuthorizedPeer>();
             foreach (var p in sourcePeers)
             {
                 if (string.IsNullOrWhiteSpace(p.Name)) continue;
@@ -215,7 +215,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
                     allowPeopleDict[keyName] = ips[i];
                 }
             }
-            if ((effectiveScope == ShareScope.People || effectiveScope == ShareScope.Department) &&
+            if (effectiveScope == ShareScope.Department &&
                 allowPeopleDict.Count == 0 && !string.IsNullOrWhiteSpace(_fence.Current.ActiveIp))
             {
                 // 白名单为空时写入占位键，防止旧版 v0.2.x 登记中心把空 allow_people 误判为全院公开，同时绝不抢占库主同名键
@@ -238,7 +238,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 version = AppConstants.Version,
                 allow_cidrs = allowCidrs,
                 deny_cidrs = cfg.Fence.DeniedCidrs,
-                allow_people = effectiveScope is ShareScope.People or ShareScope.Department
+                allow_people = effectiveScope == ShareScope.Department
                     ? allowPeopleDict
                     : new Dictionary<string, string>()
             });
@@ -314,8 +314,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
             {
                 var cfg = _getConfig();
                 var isAdmin = _isAdmin();
-                var effectiveScope = PeerAuthService.GetEffectiveScope(cfg, null, allowLanScope: isAdmin, allowPeopleScope: isAdmin, forceLocalOnly: _isSessionMissing());
-                if (cfg.EnableLanDiscovery && !cfg.Paused && _fence.Current.IsAllowedToShare && effectiveScope != ShareScope.LocalOnly)
+                var effectiveScope = PeerAuthService.GetEffectiveScope(cfg, null, forceLocalOnly: _isSessionMissing());
+                if (cfg.EnableLanDiscovery && !cfg.Paused && _fence.Current.IsAllowedToShare && effectiveScope == ShareScope.Department)
                 {
                     var (port, publicDocs, publicName) = GetPublicAnnouncement(cfg, isAdmin);
                     if (port > 0)
@@ -331,9 +331,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
                             docs = publicDocs,
                             ver = AppConstants.Version,
                             scope = effectiveScope.ToString(),
-                            peers = effectiveScope == ShareScope.People
-                                ? cfg.AllowedPeers.SelectMany(p => p.StaticIps).Distinct().ToArray()
-                                : Array.Empty<string>()
+                            peers = Array.Empty<string>()
                         });
                         var bytes = Encoding.UTF8.GetBytes(beacon);
                         using var udp = new UdpClient { EnableBroadcast = true };
@@ -376,24 +374,12 @@ public sealed class DiscoveryAndFederationService : IDisposable
 
                 var port = root.GetProperty("port").GetInt32();
                 if (port <= 0 || port >= 65536) continue;
-                var scope = root.TryGetProperty("scope", out var sc) ? sc.GetString() ?? "People" : "People";
+                var scope = root.TryGetProperty("scope", out var sc) ? sc.GetString() ?? "LocalOnly" : "LocalOnly";
                 var dept = root.TryGetProperty("dept", out var dp) ? dp.GetString() ?? "" : "";
                 var myIps = NetworkUtils.GetLocalIps();
                 bool isSelf = myIps.Contains(senderIp) && port == _getSelfState().Port;
 
-                if (scope == "LocalOnly") continue;
-                if (!isSelf && scope == "Department")
-                {
-                    var myDept = (_getConfig().Department ?? "").Trim();
-                    if (string.IsNullOrEmpty(myDept) || !myDept.Equals(dept.Trim(), StringComparison.OrdinalIgnoreCase))
-                        continue;
-                }
-                else if (!isSelf && scope != "Lan")
-                {
-                    if (!root.TryGetProperty("peers", out var pArr) || pArr.ValueKind != JsonValueKind.Array) continue;
-                    var allowedIps = pArr.EnumerateArray().Select(x => x.GetString() ?? "").ToHashSet(StringComparer.OrdinalIgnoreCase);
-                    if (!myIps.Overlaps(allowedIps)) continue;
-                }
+                if (!scope.Equals("Department", StringComparison.OrdinalIgnoreCase)) continue;
 
                 var owner = root.TryGetProperty("owner", out var ow) ? ow.GetString() ?? senderIp : senderIp;
                 var lib = root.TryGetProperty("lib", out var lb) ? lb.GetString() ?? $"{owner}的资料库" : $"{owner}的资料库";
@@ -406,7 +392,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
                     key, owner, lib, senderIp, port, docs, ver,
                     DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), 0, true,
                     new UriBuilder(scheme, senderIp, port).Uri.AbsoluteUri, "lan-udp", isSelf,
-                    IsPublicAnnouncement: scope == "Lan", Department: dept, Scope: scope);
+                    IsPublicAnnouncement: false, Department: dept, Scope: scope);
             }
             catch (OperationCanceledException) { break; }
             catch { }
@@ -599,14 +585,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
             ? []
             : enabled.Where(l =>
             {
-                var eff = PeerAuthService.GetEffectiveScope(cfg, l, allowLanScope: isAdmin, allowPeopleScope: isAdmin, forceLocalOnly: sessionMissing);
-                if (eff is ShareScope.Lan or ShareScope.Department) return true;
-                if (eff == ShareScope.People)
-                {
-                    var peers = l.UseCustomAccess ? l.CustomAllowedPeers : cfg.AllowedPeers;
-                    return peers is { Count: > 0 };
-                }
-                return false;
+                var eff = PeerAuthService.GetEffectiveScope(cfg, l, forceLocalOnly: sessionMissing);
+                return eff == ShareScope.Department;
             }).ToList();
 
         int count = 0;

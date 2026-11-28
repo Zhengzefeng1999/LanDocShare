@@ -55,7 +55,7 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
       setUsers(res.users || []);
       setPendingSummaries(res.activationSummaries || []);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载全院账号失败');
+      setError(err instanceof Error ? err.message : '加载部门成员账号失败');
     } finally {
       setLoading(false);
     }
@@ -107,7 +107,7 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
   };
 
   const deleteUser = async (username: string) => {
-    if (!confirm(`确定从全院账号库中删除「${username}」吗？删除后该同事将无法登录工作台。`)) return;
+    if (!confirm(`确定从部门花名册中删除「${username}」吗？删除后该同事将无法登录工作台。`)) return;
     try {
       await apiFetch('/api/v2/admin/hub/users/delete', {
         method: 'POST',
@@ -177,7 +177,7 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
       setCsvText('');
       setCsvPreview(null);
       const warnSuffix = res.warnings && res.warnings.length > 0 ? `（提示：${res.warnings[0]}）` : '';
-      onNotify(`已导入 ${res.imported} 条记录，当前全院共 ${res.total} 个账号${warnSuffix}`);
+      onNotify(`已导入 ${res.imported} 条记录，当前部门花名册共 ${res.total} 个账号${warnSuffix}`);
       await loadUsers();
       onRefreshDashboard();
     } catch (err) {
@@ -186,7 +186,7 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
   };
 
   const importCsvFile = async () => {
-    const path = await pickNativePath('csv', '选择全院花名册 CSV（姓名,IP,部门）');
+    const path = await pickNativePath('csv', '选择部门花名册 CSV（姓名,IP,专业所/部门）');
     if (!path) return; // 用户取消文件选择时直接回到列表，不再弹窗干扰
     await previewCsvText('', path);
   };
@@ -200,10 +200,10 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
         <div>
           <h2 className="flex items-center gap-2 text-xl font-semibold text-slate-900 dark:text-zinc-100">
             <Users className="h-5 w-5 text-blue-600" />
-            全院账号与角色管理
+            部门成员与角色管理
           </h2>
           <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
-            共 {users.length} 名成员（超级管理员 {superAdminCount} 人 · 管理员 {adminCount} 人）。仅超级管理员可任命/修改管理员；普通成员仅用极简 3 页且禁用全院开放。
+            共 {users.length} 名成员（超级管理员 {superAdminCount} 人 · 管理员 {adminCount} 人）。部门共享即向此处全部启用成员（含各下属专业所）开放；仅超级管理员可任命/修改管理员。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -323,7 +323,7 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
             type="search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="按姓名、部门或登记 IP 搜索…"
+            placeholder="按姓名、专业所或登记 IP 搜索…"
             className="min-w-[220px] flex-1 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2 text-xs focus:border-blue-500 focus:bg-white focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
           />
           {departments.length >= 2 && (
@@ -482,7 +482,7 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
                 />
               </div>
               <div>
-                <label className="mb-1 block font-semibold text-slate-700 dark:text-zinc-300">所属部门</label>
+                <label className="mb-1 block font-semibold text-slate-700 dark:text-zinc-300">所属专业所</label>
                 <input
                   type="text"
                   value={editModal.department}
@@ -499,7 +499,7 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
                     onChange={(e) => setEditModal({ ...editModal, role: e.target.value as 'Member' | 'Admin' | 'SuperAdmin' })}
                     className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-800"
                   >
-                    <option value="Member">普通成员（极简 3 页界面，仅支持指定同事/仅自己共享）</option>
+                    <option value="Member">普通成员（仅支持部门共享/仅本机自用，无系统设置权限）</option>
                     <option value="Admin">管理员（完整管理工作台，可当分中心并管理普通成员）</option>
                     <option value="SuperAdmin">超级管理员（最高权限，可任命或调整管理员）</option>
                   </select>
@@ -550,8 +550,8 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
       {csvModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
           <div className="w-full max-w-xl rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900">
-            <h3 className="text-base font-semibold text-slate-900 dark:text-zinc-100">批量导入全院账号 CSV</h3>
-            <p className="mt-1 text-xs text-slate-500">每行格式：姓名,IP,部门（已有管理员角色与绑定设备会自动保留，普通管理员无法修改管理员账号）</p>
+            <h3 className="text-base font-semibold text-slate-900 dark:text-zinc-100">批量导入部门花名册 CSV</h3>
+            <p className="mt-1 text-xs text-slate-500">每行格式：姓名,IP,专业所（兼容表头「部门」；已有管理员角色与绑定设备会自动保留，普通管理员无法修改管理员账号）</p>
             <textarea
               rows={7}
               value={csvText}
@@ -559,7 +559,7 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
                 setCsvText(e.target.value);
                 setCsvPreview(null);
               }}
-              placeholder={'姓名,IP,部门\n吴涛,10.91.1.170,战略所\n杨金桥,10.91.1.103,防洪减灾所'}
+              placeholder={'姓名,IP,专业所\n吴涛,10.91.1.170,战略所\n杨金桥,10.91.1.103,防洪减灾所'}
               className="mt-3 w-full rounded-xl border border-slate-200 p-3 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-800"
             />
             {csvPreview && (
@@ -577,7 +577,7 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
                   <div className="max-h-28 overflow-y-auto rounded-lg bg-white p-2 font-mono text-[11px] dark:bg-zinc-900">
                     {csvPreview.entries.slice(0, 8).map((item, idx) => (
                       <div key={idx} className="truncate">
-                        {item.name} · {item.ip || '无固定IP'} · {item.department || '未填部门'}
+                        {item.name} · {item.ip || '无固定IP'} · {item.department || '未填专业所'}
                       </div>
                     ))}
                     {csvPreview.entries.length > 8 && (

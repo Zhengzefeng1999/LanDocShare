@@ -5,7 +5,7 @@ namespace LanDocShare.Core.Models;
 
 public static class AppConstants
 {
-    public const string Version = "1.1.0";
+    public const string Version = "1.1.1";
     public const int DefaultLibraryPort = 8766;
     public const int DefaultRegistryPort = 8767;
     public const int DefaultUdpDiscoveryPort = 48766;
@@ -51,8 +51,10 @@ public enum LibraryMode
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum ShareScope
 {
+    [Obsolete("已移除「仅指定同事共享」，仅保留反序列化旧 workspace.json 兼容；运行时统一收敛为 Department / LocalOnly")]
     People,
     Department,
+    [Obsolete("已移除「单位内网全员开放」，仅保留反序列化旧 workspace.json 兼容；运行时统一收敛为 Department / LocalOnly")]
     Lan,
     LocalOnly
 }
@@ -287,7 +289,7 @@ public sealed class LibraryProfile
     public string MountedMarkdownDir { get; set; } = "";
 
     public bool Enabled { get; set; } = true;
-    public ShareScope Scope { get; set; } = ShareScope.People;
+    public ShareScope Scope { get; set; } = ShareScope.Department;
 
     /// <summary>是否单独配置本库的授权同事（false 则继承工作区全局授权名单）</summary>
     public bool UseCustomAccess { get; set; } = false;
@@ -305,7 +307,7 @@ public sealed class WorkspaceConfig
     public int Port { get; set; } = AppConstants.DefaultLibraryPort;
     public bool Paused { get; set; } = false;
 
-    public ShareScope DefaultScope { get; set; } = ShareScope.People;
+    public ShareScope DefaultScope { get; set; } = ShareScope.Department;
     public bool StrictStaticIpOnly { get; set; } = false;
     public bool AllowIntranetHttpPairing { get; set; } = false;
 
@@ -580,7 +582,7 @@ public sealed class WorkspaceConfig
 
             var existingIndexDb = Path.Combine(legacyDir, "index.db");
             bool hasExternalIndexDb = File.Exists(existingIndexDb);
-            var scope = rosterOnly || peers.Count > 0 ? ShareScope.People : ShareScope.Lan;
+            var scope = ShareScope.Department;
             var ws = new WorkspaceConfig
             {
                 OwnerName = name.EndsWith("的资料库") && name.Length > 4 ? name[..^4] : Environment.UserName,

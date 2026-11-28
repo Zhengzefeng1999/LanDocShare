@@ -12,7 +12,6 @@ import {
   KeyRound,
   ShieldAlert,
   ShieldCheck,
-  UserCog,
   LogOut,
   HelpCircle,
   ArrowUpCircle,
@@ -26,10 +25,9 @@ import { LibrariesPanel } from './components/LibrariesPanel';
 import { SharingPanel } from './components/SharingPanel';
 import { AuditPanel, SettingsAndFencePanel } from './components/AuditAndAiAndSettings';
 import { LoginGate } from './components/LoginGate';
-import { OrgUsersPanel } from './components/OrgUsersPanel';
 import { HelpModal } from './components/HelpModal';
 
-type NavKey = 'search' | 'libraries' | 'sharing' | 'org' | 'audit' | 'settings';
+type NavKey = 'search' | 'libraries' | 'sharing' | 'audit' | 'settings';
 
 export const App: React.FC = () => {
   const [session, setSession] = useState<SessionInfo | null>(null);
@@ -72,10 +70,7 @@ export const App: React.FC = () => {
             setNav('libraries');
           }
           const isSuper = !!dash.account?.isSuperAdmin;
-          const isAdm = !!dash.account?.isAdmin;
           if (!isSuper && nav === 'settings') {
-            setNav('search');
-          } else if (!isAdm && nav === 'org') {
             setNav('search');
           }
         }
@@ -309,15 +304,9 @@ export const App: React.FC = () => {
   const fenceOk = dashboard?.fence.isAllowedToShare ?? false;
   const paused = dashboard?.config.paused ?? false;
   const librarySharing = dashboard?.libraries.map(({ profile }) => ({ profile, scope: getEffectiveShareScope(profile, dashboard) })) ?? [];
-  const allStaffLibraries = librarySharing.filter(({ scope }) => scope === 'Lan');
   const deptLibraries = librarySharing.filter(({ scope }) => scope === 'Department');
-  const restrictedLibraries = librarySharing.filter(({ scope }) => scope === 'People');
-  const namedPeers = new Set(restrictedLibraries.flatMap(({ profile }) => {
-    const peers = profile.useCustomAccess ? profile.customAllowedPeers : dashboard?.config.allowedPeers ?? [];
-    return peers.map((peer) => peer.name.trim().toLowerCase());
-  }));
   const deptCount = dashboard?.departmentSync?.memberCount ?? 0;
-  const deptName = dashboard?.departmentSync?.department || dashboard?.config.department || account?.department || '';
+  const subOfficeName = dashboard?.departmentSync?.department || dashboard?.config.department || account?.department || '';
   let shareStatus = '仅本机自用';
   let shareDetail = '';
   let sharingActive = false;
@@ -328,25 +317,14 @@ export const App: React.FC = () => {
     shareDetail = '内网围栏已锁定共享';
   } else if (paused) {
     shareDetail = '对外共享已暂停';
-  } else if (allStaffLibraries.length > 0) {
-    shareStatus = allStaffLibraries.length === librarySharing.filter(({ profile }) => profile.enabled).length
-      ? '单位内网全员可查'
-      : '部分库对内网全员开放';
-    sharingActive = true;
   } else if (deptLibraries.length > 0) {
-    shareStatus = '部门内共享中';
-    shareDetail = deptName ? `${deptName}${deptCount > 0 ? ` · ${deptCount} 位同事` : ''}` : '本部门同事自动可查';
+    shareStatus = '部门共享中';
+    shareDetail = deptCount > 0 ? `中心名单全员（${deptCount} 人）可查` : '中心名单全员可查';
     sharingActive = true;
-  } else if (namedPeers.size > 0) {
-    shareStatus = '仅限指定同事';
-    shareDetail = `已授权 ${namedPeers.size} 位同事`;
-    sharingActive = true;
-  } else if (restrictedLibraries.length > 0) {
-    shareDetail = '尚未添加授权同事';
   } else if (dashboard?.libraries.length === 0) {
     shareDetail = '尚未创建知识库';
-  } else if (dashboard?.config.defaultScope === 'LocalOnly') {
-    shareDetail = '所有资料库仅自己可见';
+  } else {
+    shareDetail = '当前资料库仅自己可见';
   }
 
   const handleCheckUpdate = async () => {
@@ -388,11 +366,10 @@ export const App: React.FC = () => {
     { key: 'libraries', label: isAdminRole ? '我的知识库' : '我的资料库', icon: <Database className="h-4 w-4" />, badge: totalVisible },
     {
       key: 'sharing',
-      label: '共享与同事',
+      label: isAdminRole ? '共享与成员管理' : '共享与同事',
       icon: <Users className="h-4 w-4" />,
-      badge: isAdminRole ? (dashboard?.config.allowedPeers.length || 0) : (deptCount || undefined),
+      badge: deptCount || undefined,
     },
-    ...(isAdminRole ? [{ key: 'org' as const, label: '全院账号与角色', icon: <UserCog className="h-4 w-4" /> }] : []),
     { key: 'audit', label: '访问与缺口审计', icon: <Shield className="h-4 w-4" /> },
     ...(isSuperAdminRole
       ? [{
@@ -667,7 +644,7 @@ export const App: React.FC = () => {
             <SearchWorkspace
               isOwnerWorkbench={true}
               isAdmin={isAdminRole}
-              userDepartment={deptName}
+              userDepartment={subOfficeName}
               initialOwnerFilter={jumpOwnerFilter}
               onNotify={notify}
             />
@@ -686,14 +663,6 @@ export const App: React.FC = () => {
                 setJumpOwnerFilter(ownerName);
                 setNav('search');
               }}
-            />
-          )}
-
-          {isAdminRole && nav === 'org' && (
-            <OrgUsersPanel
-              isSuperAdmin={isSuperAdminRole}
-              onNotify={notify}
-              onRefreshDashboard={loadSessionAndDashboard}
             />
           )}
 

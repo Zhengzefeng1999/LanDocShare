@@ -6,7 +6,9 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-Write-Host "=== [1/4] 构建 React + Tailwind 一体化工作台前端 ===" -ForegroundColor Cyan
+Write-Host "=== [1/4] 清理旧前端产物并构建 React + Tailwind 一体化工作台前端 ===" -ForegroundColor Cyan
+$wwwrootAssets = "$root\src\LanDocShare.Server\wwwroot\assets"
+if (Test-Path $wwwrootAssets) { Remove-Item $wwwrootAssets -Recurse -Force }
 Push-Location "$root\src\LanDocShare.Web"
 npm run build
 Pop-Location
@@ -52,17 +54,16 @@ Compress-Archive -Path "$pubDir\*" -DestinationPath $zipPath -Force
 $sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
 $size = (Get-Item $zipPath).Length
 $manifest = @{
-    version = "1.1.0"
+    version = "1.1.1"
     file = "LanDocShare.zip"
     sha256 = $sha
     size = $size
     released_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
     notes = @(
-        "新增软件内签名校验一键升级（自动对接院内登记中心发布包）",
-        "普通成员默认采用部门共享或本机自用，支持新成员毫秒级无感实时同步并隐藏通讯录/IP 隐私",
-        "联合检索改为按人员名单聚合筛选，内置「下载 AI Skill」按钮",
-        "访问审计自动仅保留近 30 天记录，支持今天/近三天/近7天与多字段筛选（普通成员不显示被拒栏）",
-        "内网围栏与中心锚点校验对非超级管理员强制锁定"
+        "全员共享范围统一精简为「部门共享（中心名单全员互通）」与「仅本机自用」，彻底移除「仅指定同事」与「单位内网全员」",
+        "管理员「共享与同事」与「全院账号与角色」合并为「共享与成员管理」",
+        "修复旧中心桥接 doc_count / lib_name 解析与中心首页篇数展示",
+        "支持软件内签名校验一键升级、30 天审计多维筛选及联合检索按人员/专业所聚合筛选"
     )
     platform = "windows-x64"
 } | ConvertTo-Json -Depth 4

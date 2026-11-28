@@ -232,7 +232,7 @@ public sealed class RegistryHubStore
         if (PruneExpired() > 0) SaveToDisk();
         double now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var normViewer = viewerIp is not null ? NetworkUtils.NormalizeIp(viewerIp) : null;
-        string viewerDept = "";
+        bool viewerInRoster = false;
         string resolvedViewerName = viewerName;
 
         if (normViewer is not null)
@@ -252,7 +252,7 @@ public sealed class RegistryHubStore
                 viewerAccount ??= FindUserByNameUnsafe(viewerName);
                 if (viewerAccount is not null)
                 {
-                    viewerDept = viewerAccount.Department.Trim();
+                    viewerInRoster = true;
                     if (string.IsNullOrWhiteSpace(resolvedViewerName))
                         resolvedViewerName = viewerAccount.Username;
                 }
@@ -262,7 +262,7 @@ public sealed class RegistryHubStore
         var list = new List<Dictionary<string, object>>();
         foreach (var e in _entries.Values)
         {
-            if (normViewer is not null && !AudienceAllows(e, normViewer, resolvedViewerName, viewerDept))
+            if (normViewer is not null && !AudienceAllows(e, normViewer, resolvedViewerName, viewerInRoster))
                 continue;
 
             double age = Math.Max(0, now - e.LastSeenUnix);
@@ -292,7 +292,7 @@ public sealed class RegistryHubStore
             .ToList();
     }
 
-    private static bool AudienceAllows(RegisteredLibraryEntry entry, string viewerIp, string viewerName, string viewerDept = "")
+    private static bool AudienceAllows(RegisteredLibraryEntry entry, string viewerIp, string viewerName, bool viewerInRoster = false)
     {
         if (entry.Ip == viewerIp || viewerIp is "127.0.0.1" or "::1")
             return true;
@@ -307,13 +307,7 @@ public sealed class RegistryHubStore
             return false;
 
         if (entry.Scope.Equals("Department", StringComparison.OrdinalIgnoreCase))
-        {
-            if (!string.IsNullOrWhiteSpace(entry.Department) &&
-                !string.IsNullOrWhiteSpace(viewerDept) &&
-                entry.Department.Trim().Equals(viewerDept.Trim(), StringComparison.OrdinalIgnoreCase))
-                return true;
-            return false;
-        }
+            return viewerInRoster;
 
         if (entry.AllowPeople is { Count: > 0 })
         {
@@ -1250,14 +1244,13 @@ public sealed class RegistryHubStore
 
     private DepartmentRosterSnapshot BuildDepartmentSnapshotUnsafe(HubUserAccount caller)
     {
-        var dept = (caller.Department ?? "").Trim();
-        var matchingUsers = string.IsNullOrEmpty(dept)
-            ? new List<HubUserAccount> { caller }
-            : _users.Values
-                .Where(u => u.DeletedAtUnix == 0 && u.Enabled &&
-                            u.Department.Trim().Equals(dept, StringComparison.OrdinalIgnoreCase))
-                .OrderBy(u => u.Username, StringComparer.OrdinalIgnoreCase)
-                .ToList();
+        // 「部门」指登记中心花名册中的全部启用成员（各专业所均属同一部门，专业所仅用于界面分组筛选）
+        const string scopeDeptTag = "ALL";
+        var matchingUsers = _users.Values
+            .Where(u => u.DeletedAtUnix == 0 && u.Enabled)
+            .OrderBy(u => u.Department, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(u => u.Username, StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
         var members = matchingUsers.Select(u => new DepartmentMemberAuth
         {
@@ -1283,11 +1276,11 @@ public sealed class RegistryHubStore
         var rv = RosterVersion;
         return new DepartmentRosterSnapshot
         {
-            Department = dept,
+            Department = scopeDeptTag,
             RosterVersion = rv,
             SyncedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
             HubDeviceId = _identity.DeviceId,
-            Signature = _identity.SignDepartmentRoster(dept, rv, canonicalJson),
+            Signature = _identity.SignDepartmentRoster(scopeDeptTag, rv, canonicalJson),
             Members = members
         };
     }

@@ -64,18 +64,34 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                 changed = true;
             }
         }
-        if (!IsCurrentUserAdmin)
+        // 全员统一仅保留「部门共享 (Department)」和「仅本机自用 (LocalOnly)」两档
+        if (RequiresAccountLogin)
         {
-            if (Config.DefaultScope is ShareScope.Lan or ShareScope.People)
+            if (Config.DefaultScope != ShareScope.LocalOnly)
             {
                 Config.DefaultScope = ShareScope.LocalOnly;
                 changed = true;
             }
+        }
+        else
+        {
+            if (Config.DefaultScope is ShareScope.Lan or ShareScope.People)
+            {
+                Config.DefaultScope = IsCurrentUserAdmin ? ShareScope.Department : ShareScope.LocalOnly;
+                changed = true;
+            }
+
             foreach (var lib in Config.Libraries)
             {
                 if (lib.Scope is ShareScope.Lan or ShareScope.People)
                 {
-                    lib.Scope = ShareScope.LocalOnly;
+                    lib.Scope = IsCurrentUserAdmin ? ShareScope.Department : ShareScope.LocalOnly;
+                    changed = true;
+                }
+                if (lib.UseCustomAccess || lib.CustomAllowedPeers.Count > 0)
+                {
+                    lib.UseCustomAccess = false;
+                    lib.CustomAllowedPeers.Clear();
                     changed = true;
                 }
             }
@@ -202,9 +218,8 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
         foreach (var (profile, index, _) in Coordinator.GetAllLibraryStates())
         {
             if (!profile.Enabled) continue;
-            var eff = PeerAuthService.GetEffectiveScope(Config, profile, allowLanScope: isAdmin, allowPeopleScope: isAdmin, forceLocalOnly: missing);
-            bool shared = eff is ShareScope.Lan or ShareScope.Department ||
-                          (eff == ShareScope.People && (profile.UseCustomAccess ? profile.CustomAllowedPeers : Config.AllowedPeers).Count > 0);
+            var eff = PeerAuthService.GetEffectiveScope(Config, profile, forceLocalOnly: missing);
+            bool shared = eff == ShareScope.Department;
             if (shared)
                 sum += index.Stats(includeWithdrawn: false);
         }
@@ -219,18 +234,28 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
     public IReadOnlyList<AuthorizedPeer> GetDepartmentAuthorizedPeers()
     {
         var snap = GetDepartmentRosterSnapshot();
-        var myDept = (Config.Department ?? "").Trim();
-        if (!string.IsNullOrEmpty(myDept) && !string.IsNullOrEmpty(snap.Department) &&
-            !myDept.Equals(snap.Department.Trim(), StringComparison.OrdinalIgnoreCase))
+        var localByName = Config.AllowedPeers
+            .GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        return snap.Members.Select(m =>
         {
-            return Array.Empty<AuthorizedPeer>();
-        }
-        return snap.Members.Select(m => new AuthorizedPeer
-        {
-            Name = m.Username,
-            Department = m.Department,
-            StaticIps = [.. m.StaticIps],
-            BoundDevices = [.. m.BoundDevices]
+            var devices = m.BoundDevices.ToList();
+            if (localByName.TryGetValue(m.Username, out var localPeer))
+            {
+                foreach (var d in localPeer.BoundDevices)
+                {
+                    if (!string.IsNullOrWhiteSpace(d.BrowserTokenHash) &&
+                        !devices.Any(x => x.DeviceId.Equals(d.DeviceId, StringComparison.OrdinalIgnoreCase)))
+                        devices.Add(d);
+                }
+            }
+            return new AuthorizedPeer
+            {
+                Name = m.Username,
+                Department = m.Department,
+                StaticIps = m.StaticIps.ToList(),
+                BoundDevices = devices
+            };
         }).ToList();
     }
 
@@ -316,10 +341,12 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                     snap.SyncedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
                     lock (_deptRosterLock) _deptRoster = snap;
                     snap.Save(_appDataDir);
-                    if (!string.IsNullOrWhiteSpace(snap.Department) &&
-                        !snap.Department.Trim().Equals(Config.Department.Trim(), StringComparison.OrdinalIgnoreCase))
+                    var selfMember = snap.Members.FirstOrDefault(m =>
+                        m.Username.Equals(Config.OwnerName.Trim(), StringComparison.OrdinalIgnoreCase));
+                    if (selfMember is not null && !string.IsNullOrWhiteSpace(selfMember.Department) &&
+                        !selfMember.Department.Trim().Equals(Config.Department.Trim(), StringComparison.OrdinalIgnoreCase))
                     {
-                        Config.Department = snap.Department.Trim();
+                        Config.Department = selfMember.Department.Trim();
                         SaveConfig();
                     }
                     _lastRosterSyncUtc = DateTimeOffset.UtcNow;
@@ -375,6 +402,7 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
         if (Config.EnableHubServer)
         {
             await EnsureHubStateAsync(true, Config.HubPort, ct);
+            ClampMemberShareScopes();
             _ = SyncDepartmentRosterAsync(force: true);
         }
         else

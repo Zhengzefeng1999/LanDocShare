@@ -207,9 +207,7 @@ public sealed class WorkbenchForm : Form
         var enabledLibraries = config.Libraries.Where(library => library.Enabled).ToArray();
         var sharedLibraryCount = enabledLibraries.Count(library => PeerAuthService.GetEffectiveScope(config, library, _runtime.IsCurrentUserAdmin, _runtime.IsCurrentUserAdmin, _runtime.RequiresAccountLogin) switch
         {
-            ShareScope.Lan => true,
             ShareScope.Department => _runtime.GetDepartmentRosterSnapshot().Members.Count > 0,
-            ShareScope.People => (library.UseCustomAccess ? library.CustomAllowedPeers : config.AllowedPeers).Count > 0,
             _ => false
         });
 

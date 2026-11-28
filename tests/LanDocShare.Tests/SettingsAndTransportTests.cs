@@ -81,6 +81,12 @@ public sealed class SettingsAndTransportTests : IDisposable
         };
         var configPath = Path.Combine(_root, "workspace.json");
         cfg.Save(configPath);
+        new DepartmentRosterSnapshot
+        {
+            Department = "ALL",
+            RosterVersion = 1,
+            Members = [new DepartmentMemberAuth { Username = "配对用户", Department = "防洪减灾所" }]
+        }.Save(_root);
         await using var host = new LanDocRuntimeHost(cfg, configPath, _root, certificate);
         await host.StartAsync(overridePort: 0);
         Assert.True(host.ShareUsesHttps);

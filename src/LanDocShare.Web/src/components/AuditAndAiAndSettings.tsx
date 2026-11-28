@@ -133,9 +133,11 @@ export const AuditPanel: React.FC<{
         {isAdmin && (
           <div className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
             <h3 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-              🛡️ 最近被拒访问记录（未授权 IP / 越权拦截）
+              🛡️ 最近被拒访问记录（未登记 IP / 越权拦截）
             </h3>
-            <p className="mt-0.5 text-xs text-slate-500">如果确认是同事电脑换了 IP，可直接在右侧一键核实放行</p>
+            <p className="mt-0.5 text-xs text-slate-500">
+              未在中心部门花名册中的 IP 会自动拦截；如本部门同事更换了办公 IP，请在「共享与成员管理」中更新其登记 IP
+            </p>
             <div className="mt-3 max-h-64 divide-y divide-slate-100 overflow-y-auto text-xs dark:divide-zinc-800">
               {data.deniedEvents.length === 0 && (
                 <div className="py-8 text-center text-slate-400">暂无未授权拦截记录</div>
@@ -152,16 +154,6 @@ export const AuditPanel: React.FC<{
                       {ev.ts} · {ev.api}
                     </div>
                   </div>
-                  {ev.status === 401 && (
-                    <button
-                      type="button"
-                      onClick={() => quickAuthorizeIp(ev.ip, ev.name)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 font-medium text-blue-700 hover:bg-blue-100"
-                    >
-                      <UserPlus className="h-3 w-3" />
-                      核实授权
-                    </button>
-                  )}
                 </div>
               ))}
             </div>
@@ -610,7 +602,7 @@ export const SettingsAndFencePanel: React.FC<{
                 />
               </div>
               <div>
-                <label className="mb-1 block font-semibold text-slate-700 dark:text-zinc-300">所属部门</label>
+                <label className="mb-1 block font-semibold text-slate-700 dark:text-zinc-300">所属专业所</label>
                 <input
                   type="text"
                   value={department}

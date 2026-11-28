@@ -32,10 +32,10 @@ internal sealed class WorkspaceSettingsPatch
     {
         if (DefaultScope is { } scope && !Enum.IsDefined(scope))
             return (null, "defaultScope", "共享范围无效。");
+        if (DefaultScope is ShareScope.Lan or ShareScope.People)
+            return (null, "defaultScope", "共享范围仅支持「部门共享」或「仅本机自用」。");
         if (!isAdmin)
         {
-            if (DefaultScope is ShareScope.Lan or ShareScope.People)
-                return (null, "defaultScope", "普通成员仅支持「部门共享」或「仅本机自用」。");
             if (!string.IsNullOrWhiteSpace(OwnerName) &&
                 !OwnerName.Trim().Equals(current.OwnerName, StringComparison.OrdinalIgnoreCase))
                 return (null, "ownerName", "普通成员姓名由院内登录账号决定，不可自行修改。");

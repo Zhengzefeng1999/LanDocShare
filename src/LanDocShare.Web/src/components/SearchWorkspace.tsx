@@ -471,7 +471,7 @@ export const SearchWorkspace: React.FC<Props> = ({
               }`}
             >
               <Globe className="h-3.5 w-3.5" />
-              全院联合检索（{accessibleLibs.filter((l) => l.online).length} 个在线库）
+              部门联合检索（{accessibleLibs.filter((l) => l.online).length} 个在线库）
             </button>
             <button
               type="button"
@@ -514,16 +514,6 @@ export const SearchWorkspace: React.FC<Props> = ({
               >
                 <Download className="h-3.5 w-3.5" />
                 {downloadingSkill ? '打包下载中…' : '下载 AI Skill'}
-              </button>
-            )}
-            {isOwnerWorkbench && isAdmin && (
-              <button
-                type="button"
-                onClick={() => setPairModalOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1 font-semibold text-blue-700 transition hover:bg-blue-100 dark:border-blue-800 dark:bg-blue-950/60 dark:text-blue-300"
-              >
-                <KeyRound className="h-3.5 w-3.5" />
-                输入配对码连接同事库
               </button>
             )}
             <label className="flex items-center gap-2 font-medium">
@@ -628,7 +618,7 @@ export const SearchWorkspace: React.FC<Props> = ({
                     仅查自己
                   </button>
                 )}
-                {isAdmin && myDeptOwners.length > 1 && myDeptOwners.length < ownerGroups.length && (
+                {myDeptOwners.length > 1 && myDeptOwners.length < ownerGroups.length && (
                   <button
                     type="button"
                     onClick={() => setSelectedOwners(myDeptOwners)}
@@ -645,7 +635,7 @@ export const SearchWorkspace: React.FC<Props> = ({
                         type="search"
                         value={ownerSearch}
                         onChange={(e) => setOwnerSearch(e.target.value)}
-                        placeholder="按姓名或部门筛选人员…"
+                        placeholder="按姓名或专业所筛选人员…"
                         className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs focus:border-blue-500 focus:bg-white focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
                       />
                       <button
@@ -676,7 +666,7 @@ export const SearchWorkspace: React.FC<Props> = ({
                             !ownerDeptFilter ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-600 dark:bg-zinc-800 dark:text-zinc-300'
                           }`}
                         >
-                          全部部门
+                          全部专业所
                         </button>
                         {ownerDepartments.map((d) => (
                           <button

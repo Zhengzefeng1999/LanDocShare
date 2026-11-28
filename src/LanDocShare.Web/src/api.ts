@@ -116,7 +116,7 @@ export interface LibraryProfile {
   mountedIndexDbPath: string;
   mountedMarkdownDir: string;
   enabled: boolean;
-  scope: 'People' | 'Department' | 'Lan' | 'LocalOnly';
+  scope: 'Department' | 'LocalOnly';
   useCustomAccess: boolean;
   customAllowedPeers: AuthorizedPeer[];
 }
@@ -167,7 +167,7 @@ export interface AdminDashboard {
     department: string;
     port: number;
     paused: boolean;
-    defaultScope: 'People' | 'Department' | 'Lan' | 'LocalOnly';
+    defaultScope: 'Department' | 'LocalOnly';
     strictStaticIpOnly: boolean;
     allowIntranetHttpPairing?: boolean;
     registryUrl: string;
@@ -231,16 +231,11 @@ export interface DiscoveredLib {
   scope?: string;
 }
 
-export function getEffectiveShareScope(profile: LibraryProfile, dashboard: AdminDashboard): LibraryProfile['scope'] {
+export function getEffectiveShareScope(profile: LibraryProfile, dashboard: AdminDashboard): 'Department' | 'LocalOnly' {
   const { config, fence } = dashboard;
-  const isAdmin = dashboard.account?.isAdmin ?? true;
   if (!profile.enabled || config.paused || !fence.isAllowedToShare ||
       profile.scope === 'LocalOnly' || config.defaultScope === 'LocalOnly') return 'LocalOnly';
-  if (isAdmin && config.defaultScope === 'Lan' && profile.scope === 'Lan' && !profile.useCustomAccess) return 'Lan';
-  if (config.defaultScope === 'Department' && (profile.scope === 'Department' || profile.scope === 'Lan') && !profile.useCustomAccess) return 'Department';
-  if (profile.scope === 'Department' && !profile.useCustomAccess) return 'Department';
-  if (!isAdmin) return 'LocalOnly';
-  return 'People';
+  return 'Department';
 }
 
 function resolveAdminToken(): string {

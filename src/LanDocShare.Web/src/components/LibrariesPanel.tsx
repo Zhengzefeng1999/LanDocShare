@@ -29,11 +29,9 @@ const REASON_LABELS: Record<string, string> = {
   empty_text: '文档未提取出有效正文',
 };
 
-const SCOPE_LABELS: Record<LibraryProfile['scope'], string> = {
+const SCOPE_LABELS: Record<'Department' | 'LocalOnly', string> = {
   LocalOnly: '仅本机自用',
-  Department: '部门共享',
-  People: '仅指定同事可查',
-  Lan: '单位内网全员可查',
+  Department: '部门共享（中心名单全员可查）',
 };
 
 export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify }) => {
@@ -50,9 +48,8 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
   const openNewModal = (mode: 'SourceFolders' | 'MountedIndex') => {
     setDbInspect(null);
     setFolderInput('');
-    const defaultScope: LibraryProfile['scope'] = !isAdmin
-      ? (dashboard.config.defaultScope === 'LocalOnly' ? 'LocalOnly' : 'Department')
-      : dashboard.config.defaultScope;
+    const defaultScope: 'Department' | 'LocalOnly' =
+      dashboard.config.defaultScope === 'LocalOnly' ? 'LocalOnly' : 'Department';
     setEditing({
       id: '',
       name:
@@ -605,14 +602,12 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                 <label htmlFor="library-scope" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">本库共享范围</label>
                 <select
                   id="library-scope"
-                  value={!isAdmin && (editing.scope === 'Lan' || editing.scope === 'People') ? 'LocalOnly' : editing.scope}
-                  onChange={(e) => setEditing({ ...editing, scope: e.target.value as LibraryProfile['scope'] })}
+                  value={editing.scope === 'LocalOnly' ? 'LocalOnly' : 'Department'}
+                  onChange={(e) => setEditing({ ...editing, scope: e.target.value as 'Department' | 'LocalOnly' })}
                   className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-800"
                 >
+                  <option value="Department">部门共享（中心名单全员可查）</option>
                   <option value="LocalOnly">仅本机自用</option>
-                  <option value="Department">部门共享</option>
-                  {isAdmin && <option value="People">仅指定同事可查</option>}
-                  {isAdmin && <option value="Lan">单位内网全员</option>}
                 </select>
                 <p className="mt-2 text-xs text-slate-600 dark:text-zinc-400">
                   实际共享取决于工作区共享上限、共享暂停状态和内网围栏。当前为{SCOPE_LABELS[getEffectiveShareScope(editing, dashboard)]}。

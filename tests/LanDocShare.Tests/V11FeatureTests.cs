@@ -120,7 +120,9 @@ public sealed class V11FeatureTests : IDisposable
             () => false,
             host.GetDepartmentAuthorizedPeers);
 
-        Assert.False(deptAuth.Authorize("10.91.1.150", "GET", "/api/search?q=防洪", "外所同事", null, null, null, cfg.Libraries[0]).Allowed);
+        // 中心花名册中的其他专业所同事（外所同事）同样属于本部门全员，部门共享模式下应允许访问；未入花名册的 IP 一律拦截
+        Assert.True(deptAuth.Authorize("10.91.1.150", "GET", "/api/search?q=防洪", "外所同事", null, null, null, cfg.Libraries[0]).Allowed);
+        Assert.False(deptAuth.Authorize("10.91.1.199", "GET", "/api/search?q=防洪", "未入名单外部人员", null, null, null, cfg.Libraries[0]).Allowed);
         Assert.False(deptAuth.Authorize("10.91.1.121", "GET", "/api/search?q=防洪", "新入部同事", null, null, null, cfg.Libraries[0]).Allowed);
 
         long vBefore = store.RosterVersion;
@@ -129,16 +131,18 @@ public sealed class V11FeatureTests : IDisposable
 
         Assert.True(await host.SyncDepartmentRosterAsync(force: true));
         Assert.True(deptAuth.Authorize("10.91.1.121", "GET", "/api/search?q=防洪", "新入部同事", null, null, null, cfg.Libraries[0]).Allowed);
-        Assert.False(deptAuth.Authorize("10.91.1.150", "GET", "/api/search?q=防洪", "外所同事", null, null, null, cfg.Libraries[0]).Allowed);
+        Assert.True(deptAuth.Authorize("10.91.1.150", "GET", "/api/search?q=防洪", "外所同事", null, null, null, cfg.Libraries[0]).Allowed);
+        Assert.False(deptAuth.Authorize("10.91.1.199", "GET", "/api/search?q=防洪", "未入名单外部人员", null, null, null, cfg.Libraries[0]).Allowed);
 
         simIp = "192.168.0.101";
         Assert.False(simFence.RefreshNow().IsAllowedToShare);
         Assert.False(deptAuth.Authorize("10.91.1.121", "GET", "/api/search?q=防洪", "新入部同事", null, null, null, cfg.Libraries[0]).Allowed);
 
-        // 3) 校验 Hub 下发的部门名单签名防篡改
+        // 3) 校验 Hub 下发的部门全员名单签名防篡改（ALL 覆盖各下属专业所）
         var snap = host.GetDepartmentRosterSnapshot();
-        Assert.All(snap.Members, m => Assert.Equal("防洪减灾所", m.Department));
-        Assert.DoesNotContain(snap.Members, m => m.Username == "外所同事");
+        Assert.Equal("ALL", snap.Department);
+        Assert.Contains(snap.Members, m => m.Username == "新入部同事" && m.Department == "防洪减灾所");
+        Assert.Contains(snap.Members, m => m.Username == "外所同事");
 
         // 4) skill-package 可直接下载有效 zip
         using var skillResp = await adminHttp.GetAsync("/api/v2/admin/skill-package");

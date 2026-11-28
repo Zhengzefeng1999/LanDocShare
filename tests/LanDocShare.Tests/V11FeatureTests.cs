@@ -287,9 +287,11 @@ public sealed class V11FeatureTests : IDisposable
             var b = Encoding.UTF8.GetBytes("dummy-exe");
             s.Write(b, 0, b.Length);
         }
+        // 动态取一个必然高于当前版本的版本号，避免每次发版都要手改这个测试
+        var newerVersion = (int.Parse(AppConstants.Version.Split('.')[0]) + 1) + ".0.0";
         File.WriteAllText(Path.Combine(_root, "latest.json"), JsonSerializer.Serialize(new
         {
-            version = "1.2.0",
+            version = newerVersion,
             released_at = "2026-11-28 12:00:00",
             notes = new[] { "测试发版说明" }
         }));
@@ -311,7 +313,7 @@ public sealed class V11FeatureTests : IDisposable
         var updater = new UpdateService(() => clientCfg);
         var status = await updater.CheckNowAsync();
         Assert.True(status.HasUpdate);
-        Assert.Equal("1.2.0", status.LatestVersion);
+        Assert.Equal(newerVersion, status.LatestVersion);
         Assert.Single(status.Notes);
 
         // 篡改公钥后必须拒绝识别为可信更新

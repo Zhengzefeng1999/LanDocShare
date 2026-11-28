@@ -300,7 +300,16 @@ public static class NetworkUtils
     }
 
     /// <summary>创建直连内网的 HttpClient，显式禁用系统 HTTP 代理（防止 Clash/VPN 代理将 10.x 内网流量劫持报 502）</summary>
-    public static HttpClient CreateIntranetHttpClient(TimeSpan timeout, int maxConnectionsPerServer = 16, bool allowAutoRedirect = true)
+    /// <param name="pinnedCertSha256">
+    /// 可选：中心证书的 SHA-256 指纹。院内部署使用自签名证书，公共 CA 无法校验，
+    /// 因此改为「证书指纹必须完全一致」的固定信任（pinning），比忽略校验安全得多。
+    /// 传空表示沿用系统默认的证书链校验。
+    /// </param>
+    public static HttpClient CreateIntranetHttpClient(
+        TimeSpan timeout,
+        int maxConnectionsPerServer = 16,
+        bool allowAutoRedirect = true,
+        string? pinnedCertSha256 = null)
     {
         var handler = new SocketsHttpHandler
         {
@@ -310,6 +319,22 @@ public static class NetworkUtils
             AllowAutoRedirect = allowAutoRedirect,
             UseCookies = false
         };
+
+        var expected = NormalizeThumbprint(pinnedCertSha256);
+        if (!string.IsNullOrEmpty(expected))
+        {
+            handler.SslOptions.RemoteCertificateValidationCallback = (_, cert, _, _) =>
+            {
+                if (cert is null) return false;
+                return NormalizeThumbprint(Convert.ToHexString(cert.GetCertHash(System.Security.Cryptography.HashAlgorithmName.SHA256)))
+                       == expected;
+            };
+        }
+
         return new HttpClient(handler) { Timeout = timeout };
     }
+
+    /// <summary>把证书指纹规整成「小写、无分隔符」，便于比对。</summary>
+    public static string NormalizeThumbprint(string? value)
+        => (value ?? "").Replace(":", "").Replace(" ", "").Replace("-", "").Trim().ToLowerInvariant();
 }

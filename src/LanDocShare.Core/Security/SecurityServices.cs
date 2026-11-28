@@ -293,7 +293,9 @@ public sealed class IntranetFenceService : IDisposable
     private readonly Func<WorkspaceConfig> _getConfig;
     private readonly Func<bool> _isSuperAdmin;
     private readonly Func<IReadOnlyList<AdapterAddressInfo>> _getAdapters;
-    private readonly HttpClient _http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(2.0), maxConnectionsPerServer: 4);
+    private HttpClient _http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(2.0), maxConnectionsPerServer: 4);
+    private string _httpPinnedFor = "";
+    private readonly object _httpLock = new();
     private FenceStatus _current = new(false, "Offline", "127.0.0.1", "", "正在检测网络环境…", DateTime.Now);
     private readonly object _lock = new();
     private string _lastAnchorVerifiedIp = "";
@@ -313,6 +315,20 @@ public sealed class IntranetFenceService : IDisposable
         NetworkChange.NetworkAddressChanged += OnNetworkChanged;
         NetworkChange.NetworkAvailabilityChanged += OnAvailabilityChanged;
         RefreshNow();
+    }
+
+    /// <summary>取当前应使用的 HttpClient：中心切到 HTTPS 自签名时按预置指纹校验。</summary>
+    private HttpClient GetHttp()
+    {
+        var pinned = NetworkUtils.NormalizeThumbprint(_getConfig().Fence.PinnedHubCertSha256);
+        lock (_httpLock)
+        {
+            if (string.Equals(_httpPinnedFor, pinned, StringComparison.Ordinal)) return _http;
+            _http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(2.0), maxConnectionsPerServer: 4,
+                allowAutoRedirect: true, pinnedCertSha256: pinned);
+            _httpPinnedFor = pinned;
+            return _http;
+        }
     }
 
     public FenceStatus Current
@@ -454,7 +470,7 @@ public sealed class IntranetFenceService : IDisposable
             try
             {
                 var nonce = Guid.NewGuid().ToString("N");
-                var resp = _http.GetStringAsync($"{regUrl}/api/anchor-challenge?nonce={nonce}").GetAwaiter().GetResult();
+                var resp = GetHttp().GetStringAsync($"{regUrl}/api/anchor-challenge?nonce={nonce}").GetAwaiter().GetResult();
                 using var doc = JsonDocument.Parse(resp);
                 var root = doc.RootElement;
                 var hubId = root.GetProperty("hubId").GetString() ?? "";

@@ -13,7 +13,9 @@ public sealed class UpdateService
     private readonly Func<WorkspaceConfig> _getConfig;
     private readonly Func<NodeIdentityStore?> _getLocalHubIdentity;
     private readonly Action? _requestShutdown;
-    private readonly HttpClient _http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(15), allowAutoRedirect: false);
+    private HttpClient _http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(15), allowAutoRedirect: false);
+    private string _httpPinnedFor = "";
+    private readonly object _httpLock = new();
     private readonly object _stateLock = new();
     private readonly SemaphoreSlim _applyLock = new(1, 1);
 
@@ -27,6 +29,20 @@ public sealed class UpdateService
         _getConfig = getConfig;
         _getLocalHubIdentity = getLocalHubIdentity ?? (() => null);
         _requestShutdown = requestShutdown;
+    }
+
+    /// <summary>中心 HTTPS 自签名：按预置指纹校验，指纹变了就重建。</summary>
+    private HttpClient GetHttp()
+    {
+        var pinned = NetworkUtils.NormalizeThumbprint(_getConfig().Fence.PinnedHubCertSha256);
+        lock (_httpLock)
+        {
+            if (string.Equals(_httpPinnedFor, pinned, StringComparison.Ordinal)) return _http;
+            _http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(15),
+                allowAutoRedirect: false, pinnedCertSha256: pinned);
+            _httpPinnedFor = pinned;
+            return _http;
+        }
     }
 
     public UpdateStatusDto CurrentStatus
@@ -209,7 +225,7 @@ public sealed class UpdateService
             using (var dlCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
                 dlCts.CancelAfter(TimeSpan.FromMinutes(3));
-                using var resp = await _http.GetAsync($"{chosenHub}{downloadPath}", HttpCompletionOption.ResponseHeadersRead, dlCts.Token);
+                using var resp = await GetHttp().GetAsync($"{chosenHub}{downloadPath}", HttpCompletionOption.ResponseHeadersRead, dlCts.Token);
                 if (!resp.IsSuccessStatusCode)
                     return FailApply($"下载更新包失败（HTTP {(int)resp.StatusCode}）。");
 
@@ -310,7 +326,7 @@ public sealed class UpdateService
     private async Task<ReleaseManifestDto?> FetchManifestAsync(string regUrl, CancellationToken ct)
     {
         using var req = new HttpRequestMessage(HttpMethod.Get, $"{regUrl}/api/update");
-        using var resp = await _http.SendAsync(req, ct);
+        using var resp = await GetHttp().SendAsync(req, ct);
         if (!resp.IsSuccessStatusCode) return null;
         var json = await resp.Content.ReadAsStringAsync(ct);
         return JsonSerializer.Deserialize<ReleaseManifestDto>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });

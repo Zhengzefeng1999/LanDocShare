@@ -58,16 +58,16 @@ Compress-Archive -Path "$pubDir\*" -DestinationPath $zipPath -Force
 $sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
 $size = (Get-Item $zipPath).Length
 $manifest = @{
-    version = "1.1.4"
+    version = "1.2.0"
     file = "LanDocShare.zip"
     sha256 = $sha
     size = $size
     released_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
     notes = @(
+        "安全：登记中心启用 HTTPS（自签名证书），客户端按证书 SHA-256 指纹固定校验；一次性激活码不再明文过网",
         "安全：登记中心不再凭「来源 IP」授予管理权限（挂反向代理后所有人变超管的隐患已消除），本机工作台改用专用令牌",
         "安全：协同同步只认中心密钥，管理员个人设备不再是合法同步节点；花名册版本倒退快照一律丢弃",
         "安全：围栏不再自动信任首次连接的中心公钥，必须由安装包预置（site_defaults.json）",
-        "安全：登记中心支持 HTTPS（LANDOC_HUB_CERT_PATH），一次性激活码不再只能明文过网",
         "修复：批量挂载中断后篇数正常但正文搜不到；现在 FTS 重建成功后才写同步标记，启动时自动检测并修复",
         "修复：只改 Markdown 正文、源 index.db 未变时增量同步会漏更新",
         "修复：单个库扫描异常会拖死整个后台扫描线程；现在按库隔离并继续处理其余库",

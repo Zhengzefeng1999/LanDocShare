@@ -121,7 +121,9 @@ public sealed class DiscoveryAndFederationService : IDisposable
     private readonly Func<bool> _isAdmin;
     private readonly Func<bool> _isSessionMissing;
     private readonly Func<IReadOnlyList<AuthorizedPeer>> _getDeptPeers;
-    private readonly HttpClient _http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(5), maxConnectionsPerServer: 32, allowAutoRedirect: false);
+    private HttpClient _http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(5), maxConnectionsPerServer: 32, allowAutoRedirect: false);
+    private string _httpPinnedFor = "";
+    private readonly object _httpLock = new();
     private readonly LatencyBook _latency = new();
     private readonly ConcurrentDictionary<string, DiscoveredLibraryDto> _udpPeers = new();
     private readonly ConcurrentDictionary<string, (string LibName, int DocCount, string Version, bool Online, DateTime FetchedAt)> _remoteHealthCache = new(StringComparer.OrdinalIgnoreCase);
@@ -156,6 +158,28 @@ public sealed class DiscoveryAndFederationService : IDisposable
         _getDeptPeers = getDeptPeers ?? (() => Array.Empty<AuthorizedPeer>());
         _getSharedDocs = getSharedDocs;
         _http.MaxResponseContentBufferSize = 2_000_000;
+    }
+
+    /// <summary>
+    /// 取当前应使用的 HttpClient。中心若切到 HTTPS + 自签名证书，
+    /// 客户端必须按预置指纹校验，否则 TLS 握手会因证书不受信而失败。
+    /// 指纹变化（首次加载/管理员改配置）时重建 handler。
+    /// </summary>
+    private HttpClient GetHttp()
+    {
+        var pinned = NetworkUtils.NormalizeThumbprint(_getConfig().Fence.PinnedHubCertSha256);
+        lock (_httpLock)
+        {
+            if (string.Equals(_httpPinnedFor, pinned, StringComparison.Ordinal)) return _http;
+            var old = _http;
+            _http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(5), maxConnectionsPerServer: 32,
+                allowAutoRedirect: false, pinnedCertSha256: pinned);
+            _http.MaxResponseContentBufferSize = 2_000_000;
+            _httpPinnedFor = pinned;
+            // 旧 handler 不立刻 Dispose：可能还有在途请求，交给 GC 更稳妥
+            _ = old;
+            return _http;
+        }
     }
 
     public void StartBackgroundLoops()
@@ -250,7 +274,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 try
                 {
                     using var content = new StringContent(payloadJson, Encoding.UTF8, "application/json");
-                    using var resp = await _http.PostAsync($"{regUrl}/register", content, ct);
+                    using var resp = await GetHttp().PostAsync($"{regUrl}/register", content, ct);
                     if (!resp.IsSuccessStatusCode)
                     {
                         lastErr = $"登记中心返回 HTTP {(int)resp.StatusCode}";
@@ -435,7 +459,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
                     using var regReq = TryGetRemoteOrigin(regUrl + "/", out var regOrigin)
                         ? CreateRemoteReadRequest(regOrigin, libsPath, cfg.OwnerName)
                         : new HttpRequestMessage(HttpMethod.Get, $"{regUrl}{libsPath}");
-                    using var regResp = await _http.SendAsync(regReq, ct);
+                    using var regResp = await GetHttp().SendAsync(regReq, ct);
                     regResp.EnsureSuccessStatusCode();
                     var json = await regResp.Content.ReadAsStringAsync(ct);
                     if (!anySuccess)
@@ -525,7 +549,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
                         using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
                         cts.CancelAfter(TimeSpan.FromMilliseconds(1500));
                         using var request = CreateRemoteReadRequest(uri, healthPath, cfg.OwnerName);
-                        using var response = await _http.SendAsync(request, cts.Token);
+                        using var response = await GetHttp().SendAsync(request, cts.Token);
                         if (!response.IsSuccessStatusCode)
                         {
                             if (lib.Source == "paired" && response.StatusCode is not (HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden))
@@ -710,7 +734,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
             cts.CancelAfter(TimeSpan.FromMilliseconds(1200));
             if (!TryGetRemoteOrigin(baseUrl, out var origin)) return false;
             using var request = CreateRemoteReadRequest(origin, "/api/health", _getConfig().OwnerName);
-            using var resp = await _http.SendAsync(request, cts.Token);
+            using var resp = await GetHttp().SendAsync(request, cts.Token);
             return resp.IsSuccessStatusCode;
         }
         catch
@@ -786,7 +810,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
             {
                 using var req = CreateRemoteReadRequest(origin, pathAndQuery, cfg.OwnerName);
 
-                using var resp = await _http.SendAsync(req, timeoutCts.Token);
+                using var resp = await GetHttp().SendAsync(req, timeoutCts.Token);
                 var body = await resp.Content.ReadAsStringAsync(timeoutCts.Token);
                 itemSw.Stop();
 
@@ -922,7 +946,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
 
         try
         {
-            using var resp = await _http.SendAsync(req, ct);
+            using var resp = await GetHttp().SendAsync(req, ct);
             if (!resp.IsSuccessStatusCode) return null;
             var result = JsonSerializer.Deserialize<RemoteTablesPayload>(await resp.Content.ReadAsStringAsync(ct), WebJson);
             if (result?.Tables is null) return null;
@@ -942,6 +966,6 @@ public sealed class DiscoveryAndFederationService : IDisposable
     {
         _cts.Cancel();
         try { _udpListener?.Close(); } catch { }
-        _http.Dispose();
+        GetHttp().Dispose();
     }
 }

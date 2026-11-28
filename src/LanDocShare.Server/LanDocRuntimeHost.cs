@@ -34,6 +34,20 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
     /// </summary>
     public X509Certificate2? HubCertificate { get; private set; }
     public bool HubUsesHttps => HubCertificate is not null;
+    /// <summary>中心切到 HTTPS 自签名时，按预置指纹校验；指纹变化即重建 handler。</summary>
+    public HttpClient HubSyncHttp()
+    {
+        var pinned = NetworkUtils.NormalizeThumbprint(Config.Fence.PinnedHubCertSha256);
+        lock (_hubSyncHttpLock)
+        {
+            if (string.Equals(_hubSyncPinnedFor, pinned, StringComparison.Ordinal)) return _hubSyncHttp;
+            _hubSyncHttp = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(4),
+                allowAutoRedirect: false, pinnedCertSha256: pinned);
+            _hubSyncPinnedFor = pinned;
+            return _hubSyncHttp;
+        }
+    }
+
     public bool HasValidAccountSession =>
         Config.AccountSession is { } s && NodeIdentityStore.VerifyAccountSession(s, Identity.DeviceId, Config.Fence.PinnedHubPublicKeyPem);
 
@@ -151,7 +165,9 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
     private WebApplication? _hubApp;
     private CancellationTokenSource? _hubSyncCts;
     private CancellationTokenSource? _accountRefreshCts;
-    private readonly HttpClient _hubSyncHttp = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(4), allowAutoRedirect: false);
+    private HttpClient _hubSyncHttp = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(4), allowAutoRedirect: false);
+    private string _hubSyncPinnedFor = "";
+    private readonly object _hubSyncHttpLock = new();
     private readonly SemaphoreSlim _hubLock = new(1, 1);
     private readonly SemaphoreSlim _rosterSyncLock = new(1, 1);
     private readonly object _sessionLock = new();
@@ -325,7 +341,7 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                     using var req = new HttpRequestMessage(HttpMethod.Get, $"{regUrl}{path}");
                     foreach (var (hk, hv) in Identity.SignOutboundHeaders("GET", path, Config.OwnerName))
                         req.Headers.TryAddWithoutValidation(hk, hv);
-                    using var resp = await _hubSyncHttp.SendAsync(req, cts.Token);
+                    using var resp = await HubSyncHttp().SendAsync(req, cts.Token);
                     if (!resp.IsSuccessStatusCode) continue;
 
                     var body = await resp.Content.ReadAsStringAsync(cts.Token);
@@ -610,7 +626,7 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             try
             {
                 // 1) 桥接另一个（协同/备用）中心的在线知识库目录，兼容 snake_case 与 camelCase
-                var rawLibs = await _hubSyncHttp.GetStringAsync($"{peerUrl}/libraries", ct);
+                var rawLibs = await HubSyncHttp().GetStringAsync($"{peerUrl}/libraries", ct);
                 using var doc = System.Text.Json.JsonDocument.Parse(rawLibs);
                 if (doc.RootElement.TryGetProperty("libraries", out var arr) && arr.ValueKind == System.Text.Json.JsonValueKind.Array)
                 {
@@ -632,7 +648,7 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                 foreach (var (hk, hv) in Identity.SignSyncPayload("POST", syncPath, payloadJson, reqNonce))
                     req.Headers.TryAddWithoutValidation(hk, hv);
                 req.Content = new StringContent(payloadJson, System.Text.Encoding.UTF8, "application/json");
-                using var resp = await _hubSyncHttp.SendAsync(req, ct);
+                using var resp = await HubSyncHttp().SendAsync(req, ct);
                 if (resp.IsSuccessStatusCode)
                 {
                     var body = await resp.Content.ReadAsStringAsync(ct);
@@ -746,17 +762,25 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
     private List<string> GetDistinctPeerHubUrls()
     {
         var list = new List<string>();
+        var scheme = HubUsesHttps ? "https" : "http";
         var selfAuthority = string.IsNullOrWhiteSpace(Fence.Current.ActiveIp) || ActiveHubPort is null
             ? ""
+            : $"{scheme}://{Fence.Current.ActiveIp}:{ActiveHubPort}";
+        var localAuthority = ActiveHubPort is null ? "" : $"{scheme}://127.0.0.1:{ActiveHubPort}";
+        // 兼容：切换到 HTTPS 后，历史配置里可能还留着 http:// 的同机地址，也要当作自己排除掉
+        var legacySelf = string.IsNullOrWhiteSpace(Fence.Current.ActiveIp) || ActiveHubPort is null
+            ? ""
             : $"http://{Fence.Current.ActiveIp}:{ActiveHubPort}";
-        var localAuthority = ActiveHubPort is null ? "" : $"http://127.0.0.1:{ActiveHubPort}";
+        var legacyLocal = ActiveHubPort is null ? "" : $"http://127.0.0.1:{ActiveHubPort}";
 
         void AddIfPeer(string? raw)
         {
             var u = (raw ?? "").Trim().TrimEnd('/');
             if (string.IsNullOrEmpty(u)) return;
             if (u.Equals(selfAuthority, StringComparison.OrdinalIgnoreCase) ||
-                u.Equals(localAuthority, StringComparison.OrdinalIgnoreCase))
+                u.Equals(localAuthority, StringComparison.OrdinalIgnoreCase) ||
+                u.Equals(legacySelf, StringComparison.OrdinalIgnoreCase) ||
+                u.Equals(legacyLocal, StringComparison.OrdinalIgnoreCase))
                 return;
             if (!list.Contains(u, StringComparer.OrdinalIgnoreCase))
                 list.Add(u);
@@ -807,7 +831,7 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                 System.Text.Json.JsonSerializer.Serialize(new { username = cur.Username, deviceId = Identity.DeviceId }),
                 System.Text.Encoding.UTF8, "application/json");
 
-            using var resp = await _hubSyncHttp.SendAsync(req, ct);
+            using var resp = await HubSyncHttp().SendAsync(req, ct);
             var body = await resp.Content.ReadAsStringAsync(ct);
             if ((int)resp.StatusCode == 403)
             {
@@ -859,7 +883,7 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
         _accountRefreshCts?.Dispose();
         _hubSyncCts?.Cancel();
         _hubSyncCts?.Dispose();
-        _hubSyncHttp.Dispose();
+        HubSyncHttp().Dispose();
         Federation.Dispose();
         Coordinator.Dispose();
         Fence.Dispose();

@@ -351,6 +351,9 @@ public sealed class RegistryHubStore
                 continue;
             }
 
+            var fallbackLibName = string.IsNullOrWhiteSpace(item.Name)
+                ? key
+                : (item.Name.EndsWith("资料库") || item.Name.EndsWith("知识库") ? item.Name : $"{item.Name}的资料库");
             _entries[key] = new RegisteredLibraryEntry
             {
                 Key = key,
@@ -358,7 +361,7 @@ public sealed class RegistryHubStore
                 Ip = normIp,
                 Port = item.Port,
                 Https = item.Https,
-                LibName = string.IsNullOrWhiteSpace(item.LibName) ? $"{item.Name}的资料库" : item.LibName,
+                LibName = string.IsNullOrWhiteSpace(item.LibName) ? fallbackLibName : item.LibName,
                 DocCount = item.DocCount,
                 Version = item.Version,
                 Department = item.Department ?? "",
@@ -1864,14 +1867,27 @@ public static class RegistryHubServerHost
         app.MapGet("/", (HttpContext ctx) =>
         {
             if (!GuardCidr(ctx, out var ip)) return Results.Content("403 Forbidden", "text/plain", Encoding.UTF8, ctx.Response.StatusCode);
-            var libs = store.GetVisibleLibraries(ip);
+            var libs = store.GetVisibleLibraries(ip, "", ExtractHeaders(ctx), ctx.Request.Method, "/");
             var host = ctx.Request.Host.Value;
             var baseUrl = string.IsNullOrWhiteSpace(host) ? $"http://127.0.0.1:{port}" : $"http://{host}";
+            var nameCounts = libs
+                .GroupBy(l => Convert.ToString(l["name"]) ?? "", StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
             var rows = string.Join("", libs.Select(l =>
-                $"<tr><td>{System.Net.WebUtility.HtmlEncode(Convert.ToString(l["name"]))}</td>" +
-                $"<td><a href='{System.Net.WebUtility.HtmlEncode(Convert.ToString(l["url"]))}'>{System.Net.WebUtility.HtmlEncode(Convert.ToString(l["lib_name"]))}</a></td>" +
-                $"<td>{l["doc_count"]} 篇</td>" +
-                $"<td>{((bool)l["online"] ? "<span style='color:#16a34a'>● 在线</span>" : "<span style='color:#94a3b8'>○ 离线</span>")}</td></tr>"));
+            {
+                var ownerName = Convert.ToString(l["name"]) ?? "";
+                var ownerDisplay = nameCounts.GetValueOrDefault(ownerName) > 1
+                    ? $"{ownerName} <span style='color:#94a3b8;font-size:12px'>({Convert.ToString(l["ip"])})</span>"
+                    : System.Net.WebUtility.HtmlEncode(ownerName);
+                if (nameCounts.GetValueOrDefault(ownerName) > 1)
+                    ownerDisplay = $"{System.Net.WebUtility.HtmlEncode(ownerName)} <span style='color:#94a3b8;font-size:12px'>({System.Net.WebUtility.HtmlEncode(Convert.ToString(l["ip"]))})</span>";
+                var docCount = Convert.ToInt32(l["doc_count"]);
+                var docDisplay = docCount > 0 ? $"{docCount} 篇" : "<span style='color:#94a3b8'>—</span>";
+                return $"<tr><td>{ownerDisplay}</td>" +
+                       $"<td><a href='{System.Net.WebUtility.HtmlEncode(Convert.ToString(l["url"]))}'>{System.Net.WebUtility.HtmlEncode(Convert.ToString(l["lib_name"]))}</a></td>" +
+                       $"<td>{docDisplay}</td>" +
+                       $"<td>{((bool)l["online"] ? "<span style='color:#16a34a'>● 在线</span>" : "<span style='color:#94a3b8'>○ 离线</span>")}</td></tr>";
+            }));
             if (string.IsNullOrEmpty(rows))
                 rows = "<tr><td colspan='4' style='color:#64748b;text-align:center;padding:20px'>当前没有对你的 IP 开放的在线资料库</td></tr>";
 

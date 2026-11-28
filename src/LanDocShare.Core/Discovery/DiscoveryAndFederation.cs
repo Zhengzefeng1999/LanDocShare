@@ -115,6 +115,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
     private readonly IntranetFenceService _fence;
     private readonly NodeIdentityStore _identity;
     private readonly Func<(int Port, int TotalDocs, string PrimaryLibName)> _getSelfState;
+    private readonly Func<int>? _getSharedDocs;
     private readonly Func<int> _getLocalPort;
     private readonly Func<bool> _isShareHttps;
     private readonly Func<bool> _isAdmin;
@@ -141,7 +142,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
         Func<bool>? isShareHttps = null,
         Func<bool>? isAdmin = null,
         Func<bool>? isSessionMissing = null,
-        Func<IReadOnlyList<AuthorizedPeer>>? getDeptPeers = null)
+        Func<IReadOnlyList<AuthorizedPeer>>? getDeptPeers = null,
+        Func<int>? getSharedDocs = null)
     {
         _getConfig = getConfig;
         _fence = fence;
@@ -152,6 +154,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
         _isAdmin = isAdmin ?? (() => true);
         _isSessionMissing = isSessionMissing ?? (() => false);
         _getDeptPeers = getDeptPeers ?? (() => Array.Empty<AuthorizedPeer>());
+        _getSharedDocs = getSharedDocs;
         _http.MaxResponseContentBufferSize = 2_000_000;
     }
 
@@ -591,17 +594,29 @@ public sealed class DiscoveryAndFederationService : IDisposable
     {
         var (port, totalDocs, _) = _getSelfState();
         var enabled = cfg.Libraries.Where(l => l.Enabled).ToList();
-        var publicLibraries = cfg.Paused
+        var sessionMissing = _isSessionMissing();
+        var sharedLibraries = cfg.Paused || sessionMissing
             ? []
-            : enabled.Where(l => PeerAuthService.GetEffectiveScope(cfg, l, allowLanScope: isAdmin, allowPeopleScope: isAdmin) == ShareScope.Lan).ToList();
-        var deptLibraries = cfg.Paused
-            ? []
-            : enabled.Where(l => PeerAuthService.GetEffectiveScope(cfg, l, allowLanScope: isAdmin, allowPeopleScope: isAdmin) == ShareScope.Department).ToList();
-        var announced = publicLibraries.Count > 0 ? publicLibraries : deptLibraries;
-        var count = publicLibraries.Count > 0 && enabled.Count == publicLibraries.Count
-            ? totalDocs
-            : (deptLibraries.Count > 0 && enabled.Count == deptLibraries.Count ? totalDocs : 0);
-        return (port, count, announced.FirstOrDefault()?.Name ?? $"{cfg.OwnerName}的资料库");
+            : enabled.Where(l =>
+            {
+                var eff = PeerAuthService.GetEffectiveScope(cfg, l, allowLanScope: isAdmin, allowPeopleScope: isAdmin, forceLocalOnly: sessionMissing);
+                if (eff is ShareScope.Lan or ShareScope.Department) return true;
+                if (eff == ShareScope.People)
+                {
+                    var peers = l.UseCustomAccess ? l.CustomAllowedPeers : cfg.AllowedPeers;
+                    return peers is { Count: > 0 };
+                }
+                return false;
+            }).ToList();
+
+        int count = 0;
+        if (sharedLibraries.Count > 0)
+        {
+            count = _getSharedDocs is not null
+                ? _getSharedDocs()
+                : (sharedLibraries.Count == enabled.Count ? totalDocs : 0);
+        }
+        return (port, Math.Max(0, count), sharedLibraries.FirstOrDefault()?.Name ?? $"{cfg.OwnerName}的资料库");
     }
 
     public List<DiscoveredLibraryDto> GetDirectVisitorLibraries() =>

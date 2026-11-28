@@ -172,7 +172,8 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             isShareHttps: () => ShareUsesHttps,
             isAdmin: () => IsCurrentUserAdmin,
             isSessionMissing: () => RequiresAccountLogin,
-            getDeptPeers: GetDepartmentAuthorizedPeers);
+            getDeptPeers: GetDepartmentAuthorizedPeers,
+            getSharedDocs: GetSharedDocCount);
 
         var hubStateDir = Path.Combine(_appDataDir, "hub");
         HubStore = new RegistryHubStore(hubStateDir, Identity);
@@ -190,6 +191,24 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
 
         Fence.StatusChanged += _ => RuntimeStatusChanged?.Invoke();
         Coordinator.StateChanged += () => RuntimeStatusChanged?.Invoke();
+    }
+
+    public int GetSharedDocCount()
+    {
+        if (Config.Paused || RequiresAccountLogin) return 0;
+        var isAdmin = IsCurrentUserAdmin;
+        var missing = RequiresAccountLogin;
+        int sum = 0;
+        foreach (var (profile, index, _) in Coordinator.GetAllLibraryStates())
+        {
+            if (!profile.Enabled) continue;
+            var eff = PeerAuthService.GetEffectiveScope(Config, profile, allowLanScope: isAdmin, allowPeopleScope: isAdmin, forceLocalOnly: missing);
+            bool shared = eff is ShareScope.Lan or ShareScope.Department ||
+                          (eff == ShareScope.People && (profile.UseCustomAccess ? profile.CustomAllowedPeers : Config.AllowedPeers).Count > 0);
+            if (shared)
+                sum += index.Stats(includeWithdrawn: false);
+        }
+        return sum;
     }
 
     public DepartmentRosterSnapshot GetDepartmentRosterSnapshot()
@@ -531,13 +550,13 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             if (ct.IsCancellationRequested) break;
             try
             {
-                // 1) 桥接协同中心 / 兼容旧版中心的在线知识库目录（如 10.91.1.197:8767 上的陈鋆库）
+                // 1) 桥接协同中心 / 兼容旧版中心的在线知识库目录（如 10.91.1.197:8767 上的陈鋆库，兼容 snake_case 与 camelCase）
                 var rawLibs = await _hubSyncHttp.GetStringAsync($"{peerUrl}/libraries", ct);
                 using var doc = System.Text.Json.JsonDocument.Parse(rawLibs);
                 if (doc.RootElement.TryGetProperty("libraries", out var arr) && arr.ValueKind == System.Text.Json.JsonValueKind.Array)
                 {
-                    var items = System.Text.Json.JsonSerializer.Deserialize<List<RegisteredLibraryEntry>>(arr.GetRawText(), jsonOpts);
-                    if (items is { Count: > 0 })
+                    var items = ParsePeerHubLibraries(arr);
+                    if (items.Count > 0)
                         HubStore.MergePeerHubLibraries(items, selfIp, localPort);
                 }
             }
@@ -585,6 +604,84 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             }
             catch { }
         }
+    }
+
+    public static List<RegisteredLibraryEntry> ParsePeerHubLibraries(System.Text.Json.JsonElement arr)
+    {
+        static string GetStr(System.Text.Json.JsonElement el, params string[] names)
+        {
+            foreach (var n in names)
+            {
+                if (el.TryGetProperty(n, out var p) && p.ValueKind == System.Text.Json.JsonValueKind.String)
+                    return (p.GetString() ?? "").Trim();
+            }
+            return "";
+        }
+        static int GetInt(System.Text.Json.JsonElement el, params string[] names)
+        {
+            foreach (var n in names)
+            {
+                if (el.TryGetProperty(n, out var p) && p.TryGetInt32(out var v))
+                    return v;
+            }
+            return 0;
+        }
+        static List<string>? GetStrList(System.Text.Json.JsonElement el, params string[] names)
+        {
+            foreach (var n in names)
+            {
+                if (el.TryGetProperty(n, out var p) && p.ValueKind == System.Text.Json.JsonValueKind.Array)
+                    return p.EnumerateArray().Select(x => x.GetString() ?? "").Where(s => s.Length > 0).ToList();
+            }
+            return null;
+        }
+        static Dictionary<string, string>? GetStrMap(System.Text.Json.JsonElement el, params string[] names)
+        {
+            foreach (var n in names)
+            {
+                if (el.TryGetProperty(n, out var p) && p.ValueKind == System.Text.Json.JsonValueKind.Object)
+                {
+                    var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var prop in p.EnumerateObject())
+                        map[prop.Name.Trim()] = (prop.Value.GetString() ?? "").Trim();
+                    return map;
+                }
+            }
+            return null;
+        }
+
+        var list = new List<RegisteredLibraryEntry>();
+        if (arr.ValueKind != System.Text.Json.JsonValueKind.Array) return list;
+        foreach (var el in arr.EnumerateArray())
+        {
+            var ip = GetStr(el, "ip", "Ip");
+            var port = GetInt(el, "port", "Port");
+            var key = GetStr(el, "key", "Key");
+            if (string.IsNullOrEmpty(key) && !string.IsNullOrEmpty(ip) && port > 0)
+                key = $"{ip}:{port}";
+            if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(ip) || port <= 0)
+                continue;
+
+            var https = el.TryGetProperty("https", out var hp) && hp.ValueKind == System.Text.Json.JsonValueKind.True;
+            list.Add(new RegisteredLibraryEntry
+            {
+                Key = key,
+                Name = GetStr(el, "name", "Name"),
+                Ip = ip,
+                Port = port,
+                Https = https,
+                LibName = GetStr(el, "lib_name", "libName", "LibName"),
+                DocCount = Math.Max(0, GetInt(el, "doc_count", "docCount", "DocCount")),
+                Version = GetStr(el, "version", "Version"),
+                Department = GetStr(el, "department", "Department"),
+                Scope = GetStr(el, "scope", "Scope"),
+                AllowCidrs = GetStrList(el, "allow_cidrs", "allowCidrs", "AllowCidrs"),
+                DenyCidrs = GetStrList(el, "deny_cidrs", "denyCidrs", "DenyCidrs"),
+                AllowPeople = GetStrMap(el, "allow_people", "allowPeople", "AllowPeople"),
+                BridgedFromPeer = true
+            });
+        }
+        return list;
     }
 
     private List<string> GetDistinctPeerHubUrls()

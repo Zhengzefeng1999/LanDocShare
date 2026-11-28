@@ -319,6 +319,54 @@ public sealed class V11FeatureTests : IDisposable
         Assert.Contains("签名", badStatus.Error);
     }
 
+    [Fact]
+    public void Legacy_PeerHub_SnakeCase_Bridge_Preserves_DocCount_And_LibName_Without_Duplicate_Suffix()
+    {
+        Directory.CreateDirectory(_root);
+        var hubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "bridge_hub_id"));
+        var store = new RegistryHubStore(Path.Combine(_root, "bridge_hub"), hubId);
+
+        using var doc = JsonDocument.Parse("""
+            {
+              "libraries": [
+                {
+                  "key": "10.91.1.197:8768",
+                  "name": "陈鋆的资料库",
+                  "ip": "10.91.1.197",
+                  "port": 8768,
+                  "lib_name": "陈鋆的资料库",
+                  "doc_count": 1093,
+                  "version": "0.2.31"
+                },
+                {
+                  "key": "10.91.1.198:8768",
+                  "name": "陈鋆的资料库",
+                  "ip": "10.91.1.198",
+                  "port": 8768,
+                  "doc_count": 55,
+                  "version": "0.2.31"
+                }
+              ]
+            }
+            """);
+
+        var parsed = LanDocRuntimeHost.ParsePeerHubLibraries(doc.RootElement.GetProperty("libraries"));
+        Assert.Equal(2, parsed.Count);
+        Assert.Equal(1093, parsed[0].DocCount);
+        Assert.Equal("陈鋆的资料库", parsed[0].LibName);
+
+        store.MergePeerHubLibraries(parsed);
+        var visible = store.GetVisibleLibraries("10.91.1.206");
+        var chen1 = visible.First(x => (string)x["key"] == "10.91.1.197:8768");
+        Assert.Equal(1093, (int)chen1["doc_count"]);
+        Assert.Equal("陈鋆的资料库", (string)chen1["lib_name"]);
+
+        // 即使旧节点没传 lib_name 且 name 本身已以“资料库”结尾，也不应拼出“的资料库的资料库”
+        var chen2 = visible.First(x => (string)x["key"] == "10.91.1.198:8768");
+        Assert.Equal(55, (int)chen2["doc_count"]);
+        Assert.Equal("陈鋆的资料库", (string)chen2["lib_name"]);
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_root))

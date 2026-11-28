@@ -34,6 +34,9 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
     /// </summary>
     public X509Certificate2? HubCertificate { get; private set; }
     public bool HubUsesHttps => HubCertificate is not null;
+    /// <summary>登记中心证书加载失败的原因（界面可提示，避免「配了证书却还是 HTTP」无从排查）。</summary>
+    public string HubCertError { get; private set; } = "";
+
     /// <summary>中心切到 HTTPS 自签名时，按预置指纹校验；指纹变化即重建 handler。</summary>
     public HttpClient HubSyncHttp()
     {
@@ -493,12 +496,20 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             {
                 if (HubCertificate is null)
                 {
-                    var hubCertPath = Environment.GetEnvironmentVariable("LANDOC_HUB_CERT_PATH");
+                    // 只读配置：开机自启由 Explorer 拉起时进程环境可能还没带上环境变量，
+                    // 而且环境变量会让单元测试互相污染（本来跑 HTTP 的用例被拉成 HTTPS）。
+                    var hubCertPath = (Config.HubCertPath ?? "").Trim();
+                    var hubCertPassword = Config.HubCertPassword ?? "";
                     if (!string.IsNullOrWhiteSpace(hubCertPath) && File.Exists(hubCertPath))
                     {
                         HubCertificate = new X509Certificate2(hubCertPath,
-                            Environment.GetEnvironmentVariable("LANDOC_HUB_CERT_PASSWORD"),
+                            hubCertPassword,
                             X509KeyStorageFlags.UserKeySet);
+                        HubCertError = "";
+                    }
+                    else if (!string.IsNullOrWhiteSpace(hubCertPath))
+                    {
+                        HubCertError = $"已配置 LANDOC_HUB_CERT_PATH 但文件不存在：{hubCertPath}，登记中心回退为 HTTP。";
                     }
                 }
                 var hub = RegistryHubServerHost.BuildHubApp(HubStore, () => Config, port, HubCertificate);

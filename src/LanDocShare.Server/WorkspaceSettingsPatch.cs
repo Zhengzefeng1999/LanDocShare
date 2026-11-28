@@ -1,4 +1,4 @@
-using LanDocShare.Core.Models;
+﻿using LanDocShare.Core.Models;
 using LanDocShare.Core.Network;
 
 namespace LanDocShare.Server;
@@ -24,6 +24,8 @@ internal sealed class WorkspaceSettingsPatch
     public int? HubPort { get; init; }
     public bool? HubRosterPublic { get; init; }
     public string? HubPackageZipPath { get; init; }
+    public string? HubCertPath { get; init; }
+    public string? HubCertPassword { get; init; }
 
     public (WorkspaceConfig? Config, string? Field, string? Error) Prepare(
         WorkspaceConfig current,
@@ -45,6 +47,7 @@ internal sealed class WorkspaceSettingsPatch
             if (RegistryUrl is not null || BackupRegistryUrlsText is not null || BackupRegistryUrls is not null ||
                 AllowIntranetHttpPairing.HasValue || EnableHubServer.HasValue || HubPort.HasValue ||
                 HubRosterPublic.HasValue || HubPackageZipPath is not null ||
+                HubCertPath is not null || HubCertPassword is not null ||
                 Fence is not null || EnableLanDiscovery.HasValue || AcrobatToolDir is not null)
                 return (null, "role", "仅超级管理员可修改内网围栏、登记中心与高级系统设置。");
         }
@@ -109,6 +112,8 @@ internal sealed class WorkspaceSettingsPatch
         next.HubPort = HubPort ?? current.HubPort;
         next.HubRosterPublic = HubRosterPublic ?? current.HubRosterPublic;
         next.HubPackageZipPath = HubPackageZipPath?.Trim() ?? current.HubPackageZipPath;
+        next.HubCertPath = HubCertPath?.Trim() ?? current.HubCertPath;
+        next.HubCertPassword = HubCertPassword ?? current.HubCertPassword;
         return (next, null, null);
     }
 

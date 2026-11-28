@@ -329,6 +329,13 @@ public sealed class WorkspaceConfig
     public bool HubRosterPublic { get; set; } = true;
     public string HubPackageZipPath { get; set; } = "";
 
+    /// <summary>
+    /// 登记中心（Hub）自身的 HTTPS 证书路径。留空则跟随环境变量 LANDOC_HUB_CERT_PATH，
+    /// 都没有就走 HTTP。放在配置里是因为开机自启时进程拿不到刚写入的用户环境变量。
+    /// </summary>
+    public string HubCertPath { get; set; } = "";
+    public string HubCertPassword { get; set; } = "";
+
     // 转换与 OCR 策略
     public bool OcrScannedPdfs { get; set; } = true;
     public int OcrDpi { get; set; } = 250;

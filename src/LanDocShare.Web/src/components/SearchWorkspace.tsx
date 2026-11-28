@@ -890,7 +890,10 @@ export const SearchWorkspace: React.FC<Props> = ({
                           </span>
                         )}
                         {hit.duplicateLocations && hit.duplicateLocations.length > 1 && (
-                          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] text-slate-500 dark:bg-zinc-800">
+                          <span
+                            title={hit.duplicateLocations.join("\n")}
+                            className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] text-slate-500 dark:bg-zinc-800"
+                          >
                             同文共 {hit.duplicateLocations.length} 处
                           </span>
                         )}
@@ -898,6 +901,13 @@ export const SearchWorkspace: React.FC<Props> = ({
                       <div className="mt-0.5 break-all font-mono text-xs text-slate-500 dark:text-zinc-400">
                         {hit.libName} · {hit.path}
                       </div>
+                      {hit.duplicateLocations && hit.duplicateLocations.length > 1 && (
+                        <ul className="mt-1 space-y-0.5 text-[11px] text-slate-400 dark:text-zinc-500">
+                          {hit.duplicateLocations.map((loc) => (
+                            <li key={loc} className="break-all">· {loc}</li>
+                          ))}
+                        </ul>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">

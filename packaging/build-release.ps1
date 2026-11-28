@@ -58,12 +58,15 @@ Compress-Archive -Path "$pubDir\*" -DestinationPath $zipPath -Force
 $sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
 $size = (Get-Item $zipPath).Length
 $manifest = @{
-    version = "1.2.1"
+    version = "1.2.2"
     file = "LanDocShare.zip"
     sha256 = $sha
     size = $size
     released_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
     notes = @(
+        "安全：中心证书口令改为 DPAPI 加密存盘（换机器/换用户解不开，不会再明文躺在 workspace.json）",
+        "修复：主备中心花名册版本跨中心递增，不再出现「同版本不同内容」互相替换；快照超过 7 天自动拒收",
+        "修复：联合检索不再按文件名把不同项目的同名文档压成一条，折叠时列出全部来源",
         "修复：老工作区升级后自动补齐中心地址与证书指纹（此前换 1.2.0 后可能仍连 http）",
         "修复：中心证书配置了但加载失败时不再静默回退 HTTP，改为不启动中心并显示原因",
         "修复：证书指纹只校验中心地址，不再误杀同事库 / 备用中心的其它证书（跨库检索曾被这一项打断）",

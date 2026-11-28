@@ -544,6 +544,56 @@ public sealed class IntranetFenceService : IDisposable
     }
 }
 
+/// <summary>
+/// 用 Windows DPAPI（CurrentUser 作用域）保护本机敏感配置，例如中心证书的 PFX 口令。
+/// 明文口令落在 workspace.json 里，任何能读到该文件的进程都能拿到（复审第四轮「证书密码」项）。
+/// DPAPI 密文只能被同一台机器的同一用户解密，且不需要额外管理密钥。
+/// 非 Windows 或解密失败时自动退回明文，保证可用性。
+/// </summary>
+public static class LocalSecretProtector
+{
+    private const string Prefix = "dpapi:";
+
+    public static bool IsProtected(string? value) =>
+        !string.IsNullOrEmpty(value) && value.StartsWith(Prefix, StringComparison.Ordinal);
+
+    /// <summary>加密为 dpapi:base64。空值原样返回。已加密的不二次加密。</summary>
+    public static string Protect(string? plain)
+    {
+        if (string.IsNullOrEmpty(plain) || IsProtected(plain)) return plain ?? "";
+        if (!OperatingSystem.IsWindows()) return plain;
+        try
+        {
+            var bytes = System.Text.Encoding.UTF8.GetBytes(plain);
+            var cipher = System.Security.Cryptography.ProtectedData.Protect(
+                bytes, null, System.Security.Cryptography.DataProtectionScope.CurrentUser);
+            return Prefix + Convert.ToBase64String(cipher);
+        }
+        catch
+        {
+            return plain;
+        }
+    }
+
+    /// <summary>解密；不是 dpapi: 前缀则原样返回。</summary>
+    public static string Unprotect(string? stored)
+    {
+        if (string.IsNullOrEmpty(stored) || !IsProtected(stored)) return stored ?? "";
+        if (!OperatingSystem.IsWindows()) return "";
+        try
+        {
+            var cipher = Convert.FromBase64String(stored[Prefix.Length..]);
+            var bytes = System.Security.Cryptography.ProtectedData.Unprotect(
+                cipher, null, System.Security.Cryptography.DataProtectionScope.CurrentUser);
+            return System.Text.Encoding.UTF8.GetString(bytes);
+        }
+        catch
+        {
+            return ""; // 换机器/换用户后解不开，当作未设置
+        }
+    }
+}
+
 public sealed class SlidingWindowRateLimiter
 {
     private readonly int _maxPerWindow;

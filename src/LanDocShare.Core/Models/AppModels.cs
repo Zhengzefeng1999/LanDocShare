@@ -1,11 +1,12 @@
 using System.Text.Json;
+using LanDocShare.Core.Security;
 using System.Text.Json.Serialization;
 
 namespace LanDocShare.Core.Models;
 
 public static class AppConstants
 {
-    public const string Version = "1.2.1";
+    public const string Version = "1.2.2";
     public const int DefaultLibraryPort = 8766;
     public const int DefaultRegistryPort = 8767;
     public const int DefaultUdpDiscoveryPort = 48766;
@@ -406,7 +407,10 @@ public sealed class WorkspaceConfig
         var tmp = Path.Combine(dir, $".workspace.{Guid.NewGuid():N}.tmp");
         try
         {
-            var json = JsonSerializer.Serialize(this, JsonOpts);
+            // 口令等敏感字段落盘前用 DPAPI 加密（同一台机器同一用户才解得开）
+            var snapshot = (WorkspaceConfig)MemberwiseClone();
+            snapshot.HubCertPassword = LocalSecretProtector.Protect(HubCertPassword);
+            var json = JsonSerializer.Serialize(snapshot, JsonOpts);
             File.WriteAllText(tmp, json);
             File.Move(tmp, target, overwrite: true);
         }
@@ -426,6 +430,7 @@ public sealed class WorkspaceConfig
                 var loaded = JsonSerializer.Deserialize<WorkspaceConfig>(File.ReadAllText(target), JsonOpts);
                 if (loaded is not null)
                 {
+                    loaded.HubCertPassword = LocalSecretProtector.Unprotect(loaded.HubCertPassword);
                     loaded.LoadedFromPath = target;
                     // 升级迁移（复审第四轮 #1）：老工作区会在这里直接返回，
                     // 拿不到新安装包里的中心地址/证书指纹，导致换上 1.2.0 后

@@ -915,12 +915,18 @@ public sealed class DiscoveryAndFederationService : IDisposable
             .ThenBy(x => x.LibOwner, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        // 跨库重复文档折叠（标题 + 扩展名 + 文件名完全一致时合并）
+        // 跨库重复文档折叠：只有「同一篇文档被多个库收录」才合并。
+        // 复审第四轮「挂载和联合检索界面」项：原来只比 标题+扩展名+文件名，
+        // 会把不同项目里的同名文件（例如各项目都有的「第4章.md」）压成一条，丢掉来源。
+        // 现在要求「相对路径（去掉库名前缀后）也一致」才算同一篇。
         var deduped = new List<FederatedHitDto>();
         var seen = new Dictionary<string, (int Index, List<string> Locations)>(StringComparer.OrdinalIgnoreCase);
         foreach (var hit in allHits)
         {
-            var docKey = $"{NormText(hit.Title)}|{NormText(hit.Ext)}|{NormText(Path.GetFileName(hit.Path))}";
+            var normalizedPath = NormText(hit.Path ?? "");
+            var docKey = normalizedPath.Length > 0
+                ? $"{NormText(hit.Ext)}|{normalizedPath}"
+                : $"{NormText(hit.Title)}|{NormText(hit.Ext)}|{NormText(Path.GetFileName(hit.Path ?? ""))}";
             if (!seen.TryGetValue(docKey, out var entry))
             {
                 var locs = new List<string> { $"{hit.LibOwner}:{hit.Path}" };

@@ -380,6 +380,15 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                         NodeIdentityStore.VerifyDepartmentRoster(k, snap.Department, snap.RosterVersion, membersJson, snap.Signature));
                     if (!verified) continue;
 
+                    // 快照有效期：签名有效但过旧的快照也不该被当成新数据（复审第四轮「主备名单」项）
+                    if (!string.IsNullOrWhiteSpace(snap.SyncedAt) &&
+                        DateTime.TryParse(snap.SyncedAt, out var snapAt) &&
+                        DateTime.Now - snapAt > TimeSpan.FromDays(7))
+                    {
+                        RosterSyncNote = $"已跳过过期花名册快照（生成于 {snap.SyncedAt}）";
+                        continue;
+                    }
+
                     // 安全红线（第三轮复审第 3 项）：花名册版本必须单调递增。
                     // 否则主备中心未同步完时，客户端可能收到一份「版本更旧但签名有效」的快照并直接替换，
                     // 使已撤销访问权限的人重新出现在可查名单里。
@@ -670,8 +679,9 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             {
                 // 2) 与新版协同中心互相同步全院账号与角色（请求体 SHA-256 + ECDSA + nonce 防重放；严格验签响应后再合并）
                 const string syncPath = "/api/v2/hub/sync-users";
+                // 带上本中心的花名册版本，供对端抬高它的版本下限（防「同版本不同内容」互换）
                 var payloadJson = System.Text.Json.JsonSerializer.Serialize(
-                    new { users = HubStore.ListUsersIncludingTombstones() }, jsonOpts);
+                    new { users = HubStore.ListUsersIncludingTombstones(), rosterVersion = HubStore.RosterVersion }, jsonOpts);
                 var reqNonce = Guid.NewGuid().ToString("N");
                 using var req = new HttpRequestMessage(HttpMethod.Post, $"{peerUrl}{syncPath}");
                 foreach (var (hk, hv) in Identity.SignSyncPayload("POST", syncPath, payloadJson, reqNonce))
@@ -701,8 +711,11 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                     if (verified && !string.IsNullOrWhiteSpace(respUsersJson))
                     {
                         var remoteUsers = System.Text.Json.JsonSerializer.Deserialize<List<HubUserAccount>>(respUsersJson, jsonOpts);
+                        long remoteRosterVersion = 0;
+                        if (r.TryGetProperty("rosterVersion", out var rrvP) && rrvP.TryGetInt64(out var rrv)) remoteRosterVersion = rrv;
+                        else if (r.TryGetProperty("roster_version", out var rrvP2) && rrvP2.TryGetInt64(out var rrv2)) remoteRosterVersion = rrv2;
                         if (remoteUsers is { Count: > 0 })
-                            HubStore.MergePeerUsers(remoteUsers);
+                            HubStore.MergePeerUsers(remoteUsers, remoteRosterVersion);
                     }
                 }
             }

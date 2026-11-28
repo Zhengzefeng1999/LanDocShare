@@ -58,6 +58,9 @@ public sealed class RegistryHubStore
     private readonly object _usersLock = new();
     private readonly object _releaseCacheLock = new();
     private long _rosterVersion;
+    /// <summary>从对端中心同步时见过的最大花名册版本。保证本中心后续生成的版本严格高于它，
+    /// 避免「两个中心各自计数、出现同版本不同内容」时客户端互相替换（复审第四轮「主备名单」项）。</summary>
+    private long _peerRosterFloor;
     private (string CacheKey, ReleaseManifestDto Manifest)? _releaseCache;
 
     private static readonly JsonSerializerOptions HubJsonOpts = new()
@@ -436,7 +439,10 @@ public sealed class RegistryHubStore
                 var tmp = _usersFile + ".tmp";
                 File.WriteAllText(tmp, JsonSerializer.Serialize(ordered, HubJsonOpts), Encoding.UTF8);
                 File.Move(tmp, _usersFile, overwrite: true);
-                Interlocked.Increment(ref _rosterVersion);
+                // 版本必须严格大于「本中心上次」和「对端中心见过的最大版本」
+                var next = Math.Max(Interlocked.Read(ref _rosterVersion) + 1,
+                                    Interlocked.Read(ref _peerRosterFloor) + 1);
+                Interlocked.Exchange(ref _rosterVersion, next);
                 SaveRosterMetaUnsafe();
 
                 // 同步导出标准 roster.csv，保持旧版客户端 /roster.csv 拉取 100% 兼容
@@ -666,9 +672,14 @@ public sealed class RegistryHubStore
         }
     }
 
-    public int MergePeerUsers(IEnumerable<HubUserAccount> incoming)
+    public int MergePeerUsers(IEnumerable<HubUserAccount> incoming, long peerRosterVersion = 0)
     {
         int changed = 0;
+        if (peerRosterVersion > 0)
+        {
+            var cur = Interlocked.Read(ref _peerRosterFloor);
+            if (peerRosterVersion > cur) Interlocked.Exchange(ref _peerRosterFloor, peerRosterVersion);
+        }
         lock (_usersLock)
         {
             foreach (var remote in incoming ?? [])
@@ -1775,7 +1786,12 @@ public static class RegistryHubServerHost
                     var incoming = JsonSerializer.Deserialize<List<HubUserAccount>>(
                         arr.GetRawText(),
                         new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? [];
-                    store.MergePeerUsers(incoming);
+                    long peerVersion = 0;
+                    if (doc.RootElement.TryGetProperty("rosterVersion", out var prv) && prv.TryGetInt64(out var pv))
+                        peerVersion = pv;
+                    else if (doc.RootElement.TryGetProperty("roster_version", out var prv2) && prv2.TryGetInt64(out var pv2))
+                        peerVersion = pv2;
+                    store.MergePeerUsers(incoming, peerVersion);
                 }
             }
             catch { }
@@ -1794,6 +1810,7 @@ public static class RegistryHubServerHost
                 ok = true,
                 usersJson,
                 users = allUsers,
+                rosterVersion = store.RosterVersion,
                 hubDeviceId = signHeaders["X-LanDoc-Device"],
                 ts = signHeaders["X-LanDoc-Ts"],
                 nonce = signHeaders["X-LanDoc-Nonce"],

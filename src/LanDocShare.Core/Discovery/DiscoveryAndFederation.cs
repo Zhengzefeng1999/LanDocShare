@@ -485,10 +485,16 @@ public sealed class DiscoveryAndFederationService : IDisposable
 
         // 登记中心对“仅指定同事(People)”模式隐藏文档数以防未授权窥探；
         // 对本机可见的 docCount==0 远端库（含已配对远端），由本机携带签名身份探测 /api/health 补全真实库名与文档数（带 30 秒缓存）
+        // 另外：中心把库标成「离线」并不代表库真离线（备用/老中心的陈旧快照、心跳间隔都会误判），
+        // 因此 registry/cache 来源的离线库也要直连探活一次，探活成功即恢复为在线，避免整库从人员名单里消失。
         if (_fence.Current.IsAllowedToShare)
         {
             var toEnrich = merged.Values
-                .Where(l => !l.IsSelf && l.Online && (l.DocCount == 0 || l.Source == "paired"))
+                .Where(l => !l.IsSelf &&
+                            ((l.Online && (l.DocCount == 0 || l.Source == "paired")) ||
+                             (!l.Online && l.Source is "registry" or "cache")))
+                .OrderByDescending(l => l.Online)
+                .Take(24)
                 .ToList();
             if (toEnrich.Count > 0)
             {
@@ -508,7 +514,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
                                 LibName = string.IsNullOrWhiteSpace(cached.LibName) ? lib.LibName : cached.LibName,
                                 DocCount = cached.DocCount,
                                 Version = string.IsNullOrWhiteSpace(cached.Version) ? lib.Version : cached.Version,
-                                Online = lib.Source == "paired" ? cached.Online : lib.Online
+                                Online = lib.Source == "paired" ? cached.Online : (cached.Online || lib.Online)
                             };
                         }
                         return;
@@ -677,6 +683,19 @@ public sealed class DiscoveryAndFederationService : IDisposable
                      published.Host == ip && published.Port == port)
                 scheme = published.Scheme;
             var url = new UriBuilder(scheme, ip, port).Uri.AbsoluteUri;
+
+            // 同一个库可能被主中心与备用/协同中心重复返回。
+            // 必须保留「更新鲜」的那条，否则备用中心的陈旧快照会把主中心的新鲜数据整条盖掉，
+            // 表现为：库明明在线却在工作台里显示离线（连带版本号回退、lastSeen 倒退），人员名单里直接看不到人。
+            if (target.TryGetValue(key, out var existing))
+            {
+                bool keepExisting =
+                    // 在线状态绝不回退为离线
+                    (existing.Online && !online) ||
+                    // 同在线状态时比较数据新鲜度（age 越小越新），相等则保留已有
+                    (existing.Online == online && existing.AgeSeconds > 0 && existing.AgeSeconds <= age);
+                if (keepExisting) continue;
+            }
 
             target[key] = new DiscoveredLibraryDto(key, name, libName, ip, port, docs, ver, lastSeen, age, online, url, sourceTag, false,
                 Department: dept, Scope: scopeStr);

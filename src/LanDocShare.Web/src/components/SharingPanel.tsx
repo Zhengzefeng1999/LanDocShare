@@ -27,7 +27,9 @@ export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, 
   const [syncing, setSyncing] = useState(false);
 
   const cfg = dashboard.config;
-  const currentScope: 'Department' | 'LocalOnly' = cfg.defaultScope === 'LocalOnly' ? 'LocalOnly' : 'Department';
+  const deptLibCount = dashboard.libraries.filter((x) => x.profile.enabled && x.profile.scope === 'Department').length;
+  const localLibCount = dashboard.libraries.filter((x) => x.profile.enabled && x.profile.scope === 'LocalOnly').length;
+  const hasDeptShared = !cfg.paused && deptLibCount > 0;
   const memberCount = dashboard.departmentSync?.memberCount ?? 0;
   const rosterVersion = dashboard.departmentSync?.rosterVersion ?? 0;
   const syncedAt = dashboard.departmentSync?.syncedAt || '';
@@ -48,19 +50,6 @@ export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, 
     if (!isAdmin && subTab === 'members') setSubTab('myshare');
     if (subTab === 'inbound') loadDiscovered();
   }, [subTab, isAdmin]);
-
-  const updateScope = async (scope: 'Department' | 'LocalOnly') => {
-    try {
-      const result = await apiFetch<{ warnings?: string[] }>('/api/v2/admin/settings', {
-        method: 'POST',
-        body: JSON.stringify({ defaultScope: scope }),
-      });
-      onNotify(result.warnings?.join('。') || (scope === 'Department' ? '已切换为「部门共享（中心名单全员可查）」' : '已切换为「仅本机自用」'));
-      onRefresh();
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : '更新共享设置失败');
-    }
-  };
 
   const syncDepartmentRoster = async () => {
     setSyncing(true);
@@ -123,27 +112,16 @@ export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, 
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="font-medium text-slate-600 dark:text-zinc-300">工作区共享范围</span>
-          {(
-            [
-              ['Department', '部门共享'],
-              ['LocalOnly', '仅本机自用'],
-            ] as const
-          ).map(([val, label]) => (
-            <button
-              key={val}
-              type="button"
-              onClick={() => updateScope(val)}
-              className={`rounded-lg border px-3 py-1.5 font-semibold transition ${
-                currentScope === val
-                  ? 'border-blue-600 bg-blue-600 text-white'
-                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-zinc-300">
+          <span className={`inline-flex items-center rounded-lg px-2.5 py-1 font-semibold ${
+            hasDeptShared
+              ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/40 dark:text-blue-300'
+              : 'bg-slate-100 text-slate-600 dark:bg-zinc-800 dark:text-zinc-300'
+          }`}>
+            {cfg.paused
+              ? '对外共享已暂停（左上角可恢复）'
+              : `已开部门共享 ${deptLibCount} 个库 · 仅本机自用 ${localLibCount} 个库`}
+          </span>
         </div>
       </div>
 
@@ -164,7 +142,7 @@ export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, 
               <div className="flex items-center gap-2">
                 <ShieldCheck className="h-4 w-4 text-blue-600" />
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-                  部门全员名单自动实时同步（由超级管理员统一管理）
+                  部门全员名单自动实时同步（由管理员统一管理）
                 </h3>
               </div>
               <p className="text-xs text-slate-500">
@@ -194,34 +172,34 @@ export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, 
           <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
             <div
               className={`rounded-xl border p-4 text-xs transition ${
-                currentScope === 'Department'
+                hasDeptShared
                   ? 'border-blue-500 bg-blue-50/60 dark:border-blue-700 dark:bg-blue-950/30'
                   : 'border-slate-200 bg-slate-50/50 dark:border-zinc-800 dark:bg-zinc-800/30'
               }`}
             >
-              <div className="font-semibold text-slate-900 dark:text-zinc-100">部门共享（推荐）</div>
+              <div className="font-semibold text-slate-900 dark:text-zinc-100">部门共享（按单库设置生效）</div>
               <p className="mt-1 leading-relaxed text-slate-600 dark:text-zinc-300">
-                向登记中心花名册中的全部启用成员（含各专业所共 {memberCount || '40+'} 人）开放检索；未在中心名单里的任何外部 IP 均自动拦截。新同事加入后系统会在后台自动实时同步并秒级生效。
+                在左侧「{isAdmin ? '我的知识库' : '我的资料库'}」中将具体知识库设为「部门共享」后，即向登记中心花名册中的全部启用成员（含各专业所共 {memberCount || '40+'} 人）开放检索；未在中心名单里的任何外部 IP 均自动拦截。
               </p>
             </div>
 
             <div
               className={`rounded-xl border p-4 text-xs transition ${
-                currentScope === 'LocalOnly'
+                !hasDeptShared
                   ? 'border-amber-500 bg-amber-50/60 dark:border-amber-700 dark:bg-amber-950/30'
                   : 'border-slate-200 bg-slate-50/50 dark:border-zinc-800 dark:bg-zinc-800/30'
               }`}
             >
-              <div className="font-semibold text-slate-900 dark:text-zinc-100">仅本机自用</div>
+              <div className="font-semibold text-slate-900 dark:text-zinc-100">仅本机自用 / 一键暂停</div>
               <p className="mt-1 leading-relaxed text-slate-600 dark:text-zinc-300">
-                关闭对外访问，仅本人与本机 AI Agent 可检索；也可在「我的知识库」中对单个库单独设为「仅本机自用」。
+                可在「{isAdmin ? '我的知识库' : '我的资料库'}」中将任意单个库设为「仅本机自用」；如需临时关闭本机全部对外共享，直接点击左上角「暂停」按钮即可。
               </p>
             </div>
           </div>
 
           {!isAdmin && (
             <p className="mt-3 text-[11px] text-slate-400">
-              为保护同事网络隐私，普通成员界面不展示全员通讯录明细与内网 IP；成员增删与设备绑定由超级管理员在中心统一维护。
+              为保护同事网络隐私，普通用户界面不展示全员通讯录明细与内网 IP；成员增删与设备绑定由管理员在中心统一维护。
             </p>
           )}
         </div>

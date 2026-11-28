@@ -45,8 +45,8 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
         }
     }
 
-    public bool IsCurrentUserSuperAdmin => CurrentUserRole == UserRole.SuperAdmin;
     public bool IsCurrentUserAdmin => CurrentUserRole is UserRole.Admin or UserRole.SuperAdmin;
+    public bool IsCurrentUserSuperAdmin => IsCurrentUserAdmin;
 
     public bool ClampMemberShareScopes()
     {

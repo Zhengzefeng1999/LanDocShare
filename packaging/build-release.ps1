@@ -54,13 +54,15 @@ Compress-Archive -Path "$pubDir\*" -DestinationPath $zipPath -Force
 $sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
 $size = (Get-Item $zipPath).Length
 $manifest = @{
-    version = "1.1.1"
+    version = "1.1.2"
     file = "LanDocShare.zip"
     sha256 = $sha
     size = $size
     released_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
     notes = @(
-        "全员共享范围统一精简为「部门共享（中心名单全员互通）」与「仅本机自用」，彻底移除「仅指定同事」与「单位内网全员」",
+        "角色体系精简为「管理员 / 普通用户」两级（兼容历史超管账号），统一管理权限与界面口径",
+        "移除冗余「工作区共享范围」总闸，统一按单库「部门共享 / 仅本机自用」+ 左上角暂停开关生效，消除歧义",
+        "全员共享范围精简为「部门共享（中心名单全员互通）」与「仅本机自用」，彻底移除「仅指定同事」与「单位内网全员」",
         "管理员「共享与同事」与「全院账号与角色」合并为「共享与成员管理」",
         "修复旧中心桥接 doc_count / lib_name 解析与中心首页篇数展示",
         "支持软件内签名校验一键升级、30 天审计多维筛选及联合检索按人员/专业所聚合筛选"

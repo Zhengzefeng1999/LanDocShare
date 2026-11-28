@@ -587,30 +587,23 @@ public sealed class RegistryHubStore
         var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         lock (_usersLock)
         {
+            var normalizedRole = role is UserRole.Admin or UserRole.SuperAdmin ? UserRole.Admin : UserRole.Member;
             if (_users.TryGetValue(cleanName, out var existing) && existing.DeletedAtUnix == 0)
             {
-                if (actorRole != UserRole.SuperAdmin)
+                bool wasActiveAdmin = existing.Enabled && existing.Role is UserRole.Admin or UserRole.SuperAdmin;
+                bool willBeActiveAdmin = enabled && normalizedRole == UserRole.Admin;
+                if (wasActiveAdmin && !willBeActiveAdmin)
                 {
-                    if (existing.Role is UserRole.Admin or UserRole.SuperAdmin)
-                        return (false, "仅超级管理员可修改或调整管理员账号", null);
-                    if (role is UserRole.Admin or UserRole.SuperAdmin)
-                        return (false, "仅超级管理员可任命管理员角色", null);
-                }
-
-                bool wasActiveSuper = existing.Enabled && existing.Role == UserRole.SuperAdmin;
-                bool willBeActiveSuper = enabled && role == UserRole.SuperAdmin;
-                if (wasActiveSuper && !willBeActiveSuper)
-                {
-                    int otherSupers = _users.Values.Count(u =>
+                    int otherAdmins = _users.Values.Count(u =>
                         u.DeletedAtUnix == 0 &&
                         !u.Username.Equals(existing.Username, StringComparison.OrdinalIgnoreCase) &&
-                        u.Enabled && u.Role == UserRole.SuperAdmin);
-                    if (otherSupers == 0)
-                        return (false, "系统至少需要保留一名启用的超级管理员，无法降级或停用最后一位超管。", null);
+                        u.Enabled && u.Role is UserRole.Admin or UserRole.SuperAdmin);
+                    if (otherAdmins == 0)
+                        return (false, "系统至少需要保留一名启用的管理员，无法降级或停用最后一位管理员。", null);
                 }
 
                 existing.Department = (department ?? "").Trim();
-                existing.Role = role;
+                existing.Role = normalizedRole;
                 existing.StaticIps = cleanIps;
                 existing.Enabled = enabled;
                 existing.DeletedAtUnix = 0;
@@ -619,15 +612,12 @@ public sealed class RegistryHubStore
                 return (true, "", existing);
             }
 
-            if (actorRole != UserRole.SuperAdmin && role is UserRole.Admin or UserRole.SuperAdmin)
-                return (false, "仅超级管理员可任命管理员角色", null);
-
             var prevTs = _users.TryGetValue(cleanName, out var tomb) ? tomb.UpdatedAtUnix : 0;
             var created = new HubUserAccount
             {
                 Username = cleanName,
                 Department = (department ?? "").Trim(),
-                Role = role,
+                Role = normalizedRole,
                 StaticIps = cleanIps,
                 Enabled = enabled,
                 UpdatedAtUnix = Math.Max(nowUnix, prevTs + 1),
@@ -652,16 +642,10 @@ public sealed class RegistryHubStore
         var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         lock (_usersLock)
         {
-            if (actorRole != UserRole.SuperAdmin &&
-                _users.Values.Any(u => u.DeletedAtUnix == 0 && targets.Contains(u.Username) && u.Role is UserRole.Admin or UserRole.SuperAdmin))
-            {
-                return (false, "仅超级管理员可删除管理员或超管账号", 0);
-            }
-
-            int remainingSupers = _users.Values.Count(u => u.DeletedAtUnix == 0 && u.Enabled && u.Role == UserRole.SuperAdmin && !targets.Contains(u.Username));
-            bool deletingSuper = _users.Values.Any(u => u.DeletedAtUnix == 0 && u.Enabled && u.Role == UserRole.SuperAdmin && targets.Contains(u.Username));
-            if (deletingSuper && remainingSupers == 0)
-                return (false, "系统至少需要保留一名超级管理员账号，不能删除最后一位超管。", 0);
+            int remainingAdmins = _users.Values.Count(u => u.DeletedAtUnix == 0 && u.Enabled && u.Role is UserRole.Admin or UserRole.SuperAdmin && !targets.Contains(u.Username));
+            bool deletingAdmin = _users.Values.Any(u => u.DeletedAtUnix == 0 && u.Enabled && u.Role is UserRole.Admin or UserRole.SuperAdmin && targets.Contains(u.Username));
+            if (deletingAdmin && remainingAdmins == 0)
+                return (false, "系统至少需要保留一名管理员账号，不能删除最后一位管理员。", 0);
 
             int removed = 0;
             foreach (var name in targets)
@@ -749,10 +733,10 @@ public sealed class RegistryHubStore
                 // 按时间戳同步更新较新的删号墓碑、角色、部门、IP 与启用状态（绝不清空最后一位超管）
                 if (remote.UpdatedAtUnix > local.UpdatedAtUnix)
                 {
-                    bool protectLastSuper = local.DeletedAtUnix == 0 && local.Enabled && local.Role == UserRole.SuperAdmin &&
-                        (remote.DeletedAtUnix > 0 || !remote.Enabled || remote.Role != UserRole.SuperAdmin) &&
+                    bool protectLastSuper = local.DeletedAtUnix == 0 && local.Enabled && local.Role is UserRole.Admin or UserRole.SuperAdmin &&
+                        (remote.DeletedAtUnix > 0 || !remote.Enabled || remote.Role == UserRole.Member) &&
                         _users.Values.Count(u => u.DeletedAtUnix == 0 && !u.Username.Equals(local.Username, StringComparison.OrdinalIgnoreCase) &&
-                            u.Enabled && u.Role == UserRole.SuperAdmin) == 0;
+                            u.Enabled && u.Role is UserRole.Admin or UserRole.SuperAdmin) == 0;
                     if (!protectLastSuper)
                     {
                         local.Role = remote.Role;
@@ -807,11 +791,7 @@ public sealed class RegistryHubStore
                 var existing = _users.TryGetValue(name, out var exact) ? exact : FindUserByNameUnsafe(baseName);
                 if (existing is not null && existing.DeletedAtUnix == 0)
                 {
-                    if (actorRole != UserRole.SuperAdmin && existing.Role is UserRole.Admin or UserRole.SuperAdmin)
-                    {
-                        warnings.Add($"已跳过管理员账号「{existing.Username}」（仅超级管理员可修改管理员 IP 或资料）");
-                        continue;
-                    }
+                    _ = actorRole;
                     if (!string.IsNullOrWhiteSpace(entry.Ip) &&
                         !existing.StaticIps.Contains(entry.Ip, StringComparer.OrdinalIgnoreCase))
                     {
@@ -853,8 +833,8 @@ public sealed class RegistryHubStore
             var user = FindUserByNameUnsafe(clean);
             if (user is null) return (false, $"未在全院账号列表中找到「{clean}」", null);
             if (!user.Enabled) return (false, $"账号「{user.Username}」已被停用", null);
-            if (actorRole != UserRole.SuperAdmin && user.Role is UserRole.Admin or UserRole.SuperAdmin)
-                return (false, "仅超级管理员可为管理员账号签发设备激活码", null);
+            if (actorRole == UserRole.Member)
+                return (false, "普通用户无权签发设备激活码", null);
 
             foreach (var kv in _activationCodes)
             {
@@ -879,7 +859,7 @@ public sealed class RegistryHubStore
             {
                 var target = FindUserByNameUnsafe(x.Username);
                 if (target is null || target.DeletedAtUnix > 0) continue;
-                if (actorRole != UserRole.SuperAdmin && target.Role is UserRole.Admin or UserRole.SuperAdmin)
+                if (actorRole == UserRole.Member)
                     continue;
                 list.Add(new { username = x.Username, expiresAt = x.ExpiresAt.ToString("O") });
             }
@@ -893,8 +873,8 @@ public sealed class RegistryHubStore
         {
             var user = FindUserByNameUnsafe(username);
             if (user is null) return (false, "未找到该账号");
-            if (actorRole != UserRole.SuperAdmin && user.Role is UserRole.Admin or UserRole.SuperAdmin)
-                return (false, "仅超级管理员可解绑管理员设备");
+            if (actorRole == UserRole.Member)
+                return (false, "普通用户无权解绑设备");
             int removed = user.BoundDevices.RemoveAll(d => d.DeviceId.Equals(deviceId, StringComparison.OrdinalIgnoreCase));
             var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             if (removed > 0)
@@ -1121,7 +1101,7 @@ public sealed class RegistryHubStore
         }
         lock (_usersLock)
         {
-            foreach (var u in _users.Values.Where(u => u.DeletedAtUnix == 0 && u.Enabled && u.Role == UserRole.SuperAdmin))
+            foreach (var u in _users.Values.Where(u => u.DeletedAtUnix == 0 && u.Enabled && u.Role is UserRole.Admin or UserRole.SuperAdmin))
             {
                 foreach (var dev in u.BoundDevices.Where(d => !string.IsNullOrWhiteSpace(d.PublicKeyPem)))
                     candidateKeys.Add(dev.PublicKeyPem.Trim());

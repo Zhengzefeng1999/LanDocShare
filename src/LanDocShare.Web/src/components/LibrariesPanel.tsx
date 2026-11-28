@@ -48,8 +48,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
   const openNewModal = (mode: 'SourceFolders' | 'MountedIndex') => {
     setDbInspect(null);
     setFolderInput('');
-    const defaultScope: 'Department' | 'LocalOnly' =
-      dashboard.config.defaultScope === 'LocalOnly' ? 'LocalOnly' : 'Department';
+    const defaultScope: 'Department' | 'LocalOnly' = 'Department';
     setEditing({
       id: '',
       name:
@@ -610,7 +609,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                   <option value="LocalOnly">仅本机自用</option>
                 </select>
                 <p className="mt-2 text-xs text-slate-600 dark:text-zinc-400">
-                  实际共享取决于工作区共享上限、共享暂停状态和内网围栏。当前为{SCOPE_LABELS[getEffectiveShareScope(editing, dashboard)]}。
+                  按本库设置直接生效（受左上角暂停开关与单位内网围栏约束）。当前实际状态：{SCOPE_LABELS[getEffectiveShareScope(editing, dashboard)]}。
                 </p>
               </div>
             </div>

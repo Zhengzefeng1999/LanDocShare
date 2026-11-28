@@ -65,9 +65,9 @@ public sealed class AccountAndRoleTests : IDisposable
         Assert.True(roamRes.Ok);
         Assert.Equal("DeviceKey", roamRes.Session!.AuthMode);
 
-        // 5) 保护最后一位超级管理员不可被删除或降级
+        // 5) 保护最后一位管理员不可被删除或降级为普通用户
         Assert.False(store.DeleteUsers(["郑泽锋"]).Ok);
-        Assert.False(store.UpsertUser("郑泽锋", "规划院", UserRole.Admin, ["10.91.1.206"]).Ok);
+        Assert.False(store.UpsertUser("郑泽锋", "规划院", UserRole.Member, ["10.91.1.206"]).Ok);
     }
 
     [Fact]
@@ -77,21 +77,20 @@ public sealed class AccountAndRoleTests : IDisposable
         var hubA = new RegistryHubStore(Path.Combine(_root, "hub_a"), hubAId);
         hubA.EnsureBootstrapAdmin("郑泽锋", "规划院", "10.91.1.206", hubAId);
 
-        // 1) 超管任命第二位超管「陈鋆」与一名普通「管理员」
-        Assert.True(hubA.UpsertUser("陈鋆", "规划院", UserRole.SuperAdmin, ["10.91.1.197"], actorRole: UserRole.SuperAdmin).Ok);
-        Assert.True(hubA.UpsertUser("科室管理", "水文所", UserRole.Admin, ["10.91.1.180"], actorRole: UserRole.SuperAdmin).Ok);
-        Assert.True(hubA.UpsertUser("普通同事A", "水文所", UserRole.Member, ["10.91.1.170"], actorRole: UserRole.Admin).Ok);
+        // 1) 两级角色（管理员 / 普通用户）：管理员拥有完整账号与角色管理权限
+        Assert.True(hubA.UpsertUser("陈鋆", "综合所", UserRole.Admin, ["10.91.1.197"], actorRole: UserRole.Admin).Ok);
+        Assert.True(hubA.UpsertUser("科室管理", "水资源所", UserRole.Admin, ["10.91.1.180"], actorRole: UserRole.Admin).Ok);
+        Assert.True(hubA.UpsertUser("普通同事A", "水资源所", UserRole.Member, ["10.91.1.170"], actorRole: UserRole.Admin).Ok);
 
-        // 2) 普通管理员禁止任命、修改或删除管理员/超管，也禁止给管理员发激活码；但可以管理普通成员
-        Assert.False(hubA.UpsertUser("普通同事B", "水文所", UserRole.Admin, ["10.91.1.171"], actorRole: UserRole.Admin).Ok);
-        Assert.False(hubA.UpsertUser("陈鋆", "规划院", UserRole.Member, ["10.91.1.197"], actorRole: UserRole.Admin).Ok);
-        Assert.False(hubA.DeleteUsers(["陈鋆"], actorRole: UserRole.Admin).Ok);
-        Assert.False(hubA.DeleteUsers(["科室管理"], actorRole: UserRole.Admin).Ok);
-        Assert.False(hubA.CreateActivationCode("陈鋆", actorRole: UserRole.Admin).Ok);
+        // 2) 普通用户禁止增删改账号或签发激活码；管理员可正常管理所有账号与激活码
+        Assert.False(hubA.UpsertUser("普通同事B", "水资源所", UserRole.Admin, ["10.91.1.171"], actorRole: UserRole.Member).Ok);
+        Assert.False(hubA.DeleteUsers(["陈鋆"], actorRole: UserRole.Member).Ok);
+        Assert.False(hubA.CreateActivationCode("普通同事A", actorRole: UserRole.Member).Ok);
+        Assert.True(hubA.CreateActivationCode("陈鋆", actorRole: UserRole.Admin).Ok);
         Assert.True(hubA.CreateActivationCode("普通同事A", actorRole: UserRole.Admin).Ok);
 
-        // 3) 另一位超管（陈鋆）可以调整或降级管理员（两人共同掌管最高权限）
-        Assert.True(hubA.UpsertUser("科室管理", "水文所", UserRole.Member, ["10.91.1.180"], actorRole: UserRole.SuperAdmin).Ok);
+        // 3) 管理员可将另一位管理员降级为普通用户（只要至少保留一名启用管理员）
+        Assert.True(hubA.UpsertUser("科室管理", "水资源所", UserRole.Member, ["10.91.1.180"], actorRole: UserRole.Admin).Ok);
 
         // 4) 桥接协同中心/旧中心库条目（如 10.91.1.197:8768），同时绝不覆盖已直接向本中心注册的新鲜条目
         hubA.Register("10.91.1.206", JsonDocument.Parse("""{"name":"郑泽锋","lib_name":"郑泽锋的资料库","port":8766,"doc_count":14116,"allow_cidrs":["10.91.0.0/16"]}""").RootElement);
@@ -109,7 +108,7 @@ public sealed class AccountAndRoleTests : IDisposable
         var hubB = new RegistryHubStore(Path.Combine(_root, "hub_b"), hubBId);
         Assert.True(hubB.MergePeerUsers(hubA.ListUsers()) >= 3);
         var bChen = hubB.ListUsers().First(u => u.Username == "陈鋆");
-        Assert.Equal(UserRole.SuperAdmin, bChen.Role);
+        Assert.Equal(UserRole.Admin, bChen.Role);
     }
 
     [Fact]
@@ -280,7 +279,7 @@ public sealed class AccountAndRoleTests : IDisposable
         Assert.DoesNotContain(superCode!.Code, adminSummariesJson);
         Assert.DoesNotContain(memberCode!.Code, adminSummariesJson);
         Assert.DoesNotContain("\"code\"", adminSummariesJson, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("郑泽锋", adminSummariesJson);
+        Assert.Contains("郑泽锋", adminSummariesJson);
         Assert.Contains("吴涛", adminSummariesJson);
 
         // 4) 会话校验：必须使用已锁定的发行者公钥（不接受伪造密钥），且拒绝过期会话
@@ -302,16 +301,21 @@ public sealed class AccountAndRoleTests : IDisposable
         expiredSession.ExpiresAt = now.AddMinutes(-5).ToString("O");
         Assert.False(NodeIdentityStore.VerifyAccountSession(expiredSession, devId, hubId.PublicKeyPem));
 
-        // 5) Hub HTTP 接口：普通管理员禁止调用 /api/v2/hub/sync-users
+        // 5) Hub HTTP 接口：普通用户禁止调用 /api/v2/hub/sync-users；管理员查询 /api/v2/hub/users 仍不含激活码明文
         var cfg = new WorkspaceConfig
         {
             EnableLanDiscovery = false,
             Fence = new IntranetFenceConfig { EnforceIntranetOnly = false, AllowedIntranetCidrs = ["10.91.0.0/16"] }
         };
         var adminDev = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "admin_dev"));
-        var (_, _, adminCode) = store.CreateActivationCode("科室管理", UserRole.SuperAdmin);
+        var (_, _, adminCode) = store.CreateActivationCode("科室管理", UserRole.Admin);
         var adminLogin = store.AuthenticateUser("10.91.1.180", "科室管理", adminDev.DeviceId, adminDev.PublicKeyPem, "科室电脑", adminCode!.Code, null, "POST", "/api/v2/auth/login", "http://127.0.0.1");
         Assert.True(adminLogin.Ok);
+
+        var memberDev = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "member_dev"));
+        var (_, _, memCode) = store.CreateActivationCode("吴涛", UserRole.Admin);
+        var memLogin = store.AuthenticateUser("10.91.1.170", "吴涛", memberDev.DeviceId, memberDev.PublicKeyPem, "普通电脑", memCode!.Code, null, "POST", "/api/v2/auth/login", "http://127.0.0.1");
+        Assert.True(memLogin.Ok);
 
         var hubPort = NetworkUtils.PickAvailablePort(18779);
         await using var hubApp = RegistryHubServerHost.BuildHubApp(store, () => cfg, hubPort);
@@ -321,7 +325,7 @@ public sealed class AccountAndRoleTests : IDisposable
             BaseAddress = new Uri($"http://127.0.0.1:{hubPort}")
         };
         var req = new HttpRequestMessage(HttpMethod.Post, "/api/v2/hub/sync-users");
-        foreach (var (hk, hv) in adminDev.SignOutboundHeaders("POST", "/api/v2/hub/sync-users", "科室管理"))
+        foreach (var (hk, hv) in memberDev.SignOutboundHeaders("POST", "/api/v2/hub/sync-users", "吴涛"))
             req.Headers.TryAddWithoutValidation(hk, hv);
         req.Content = JsonContent.Create(new { users = Array.Empty<HubUserAccount>() });
         using var syncResp = await http.SendAsync(req);
@@ -409,8 +413,7 @@ public sealed class AccountAndRoleTests : IDisposable
         using var replayResp = await hubHttp.SendAsync(replayReq);
         Assert.Equal(HttpStatusCode.Forbidden, replayResp.StatusCode);
 
-        // 2) 退出登录 / 会话过期后，运行时鉴权立即降级为 LocalOnly，部门成员也无法继续访问
-        Assert.True(store.UpsertUser("同事甲", "水资源所", UserRole.Member, ["10.91.88.99"], actorRole: UserRole.SuperAdmin).Ok);
+        // 2) 退出登录 / 会话过期后，运行时鉴权立即将 ShareScope.Lan 降级为 People（即使配置尚未重启也不会继续对全院开放）
         var clientDir = Path.Combine(_root, "r2_client");
         var clientId = NodeIdentityStore.LoadOrCreate(clientDir);
         var now = DateTimeOffset.UtcNow;
@@ -419,7 +422,7 @@ public sealed class AccountAndRoleTests : IDisposable
         {
             OwnerName = "郑泽锋",
             RegistryUrl = $"http://127.0.0.1:{hubPort}",
-            DefaultScope = ShareScope.Department,
+            DefaultScope = ShareScope.Lan,
             EnableLanDiscovery = false,
             AllowedPeers = [],
             Fence = new IntranetFenceConfig
@@ -443,20 +446,19 @@ public sealed class AccountAndRoleTests : IDisposable
         hostCfg.Save(hostCfgPath);
         await using var clientHost = new LanDocRuntimeHost(hostCfg, hostCfgPath, clientDir);
         await clientHost.StartAsync(overridePort: 0);
-        Assert.True(await clientHost.SyncDepartmentRosterAsync(force: true));
 
-        Assert.True(clientHost.Auth.Authorize("10.91.88.99", "GET", "/api/info", "同事甲", null, null, null).Allowed);
-        // 模拟会话过期：同事甲立即失去访问权限
+        Assert.True(clientHost.Auth.Authorize("10.91.88.99", "GET", "/api/info", "访客", null, null, null).Allowed);
+        // 模拟会话过期：访客立即失去 LanOpen 权限
         clientHost.Config.AccountSession!.ExpiresAt = now.AddMinutes(-1).ToString("O");
         Assert.False(clientHost.HasValidAccountSession);
-        Assert.False(clientHost.Auth.Authorize("10.91.88.99", "GET", "/api/info", "同事甲", null, null, null).Allowed);
+        Assert.False(clientHost.Auth.Authorize("10.91.88.99", "GET", "/api/info", "访客", null, null, null).Allowed);
 
-        // 恢复会话后正式退出：ClearAccountSession 立即清空并收紧 DefaultScope 为 LocalOnly
+        // 恢复会话后正式退出：ClearAccountSession 立即清空并收紧 DefaultScope
         clientHost.Config.AccountSession.ExpiresAt = now.AddDays(7).ToString("O");
-        clientHost.Config.DefaultScope = ShareScope.Department;
+        clientHost.Config.DefaultScope = ShareScope.Lan;
         clientHost.ClearAccountSession();
         Assert.Equal(ShareScope.LocalOnly, clientHost.Config.DefaultScope);
-        Assert.False(clientHost.Auth.Authorize("10.91.88.99", "GET", "/api/info", "同事甲", null, null, null).Allowed);
+        Assert.False(clientHost.Auth.Authorize("10.91.88.99", "GET", "/api/info", "访客", null, null, null).Allowed);
 
         // 3) 未登录状态下调用 /api/v2/admin/hub/users/import-csv（带不存在的敏感路径测试）必须先 403 鉴权拒绝
         using var nodeHttp = new HttpClient(new HttpClientHandler { UseProxy = false })

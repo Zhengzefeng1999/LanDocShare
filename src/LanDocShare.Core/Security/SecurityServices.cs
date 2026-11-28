@@ -776,11 +776,15 @@ public sealed class PeerAuthService
     {
         _ = allowLanScope;
         _ = allowPeopleScope;
-        if (forceLocalOnly || cfg.DefaultScope == ShareScope.LocalOnly || library?.Scope == ShareScope.LocalOnly)
+        if (forceLocalOnly)
             return ShareScope.LocalOnly;
-        if (cfg.DefaultScope == ShareScope.Department && (library is null || library.Scope == ShareScope.Department))
-            return ShareScope.Department;
-        return ShareScope.LocalOnly;
+        if (library is not null)
+            return library.Scope == ShareScope.Department ? ShareScope.Department : ShareScope.LocalOnly;
+        if (cfg.Libraries.Count > 0)
+            return cfg.Libraries.Any(l => l.Enabled && l.Scope == ShareScope.Department)
+                ? ShareScope.Department
+                : ShareScope.LocalOnly;
+        return cfg.DefaultScope == ShareScope.Department ? ShareScope.Department : ShareScope.LocalOnly;
     }
 
     private static bool PeerNameMatches(string claimed, string registered)

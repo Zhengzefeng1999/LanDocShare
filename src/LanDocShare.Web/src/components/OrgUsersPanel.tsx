@@ -191,8 +191,8 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
     await previewCsvText('', path);
   };
 
-  const superAdminCount = users.filter((u) => u.enabled && u.role === 'SuperAdmin').length;
-  const adminCount = users.filter((u) => u.enabled && u.role === 'Admin').length;
+  const adminCount = users.filter((u) => u.enabled && (u.role === 'Admin' || u.role === 'SuperAdmin')).length;
+  const memberCount = users.filter((u) => u.enabled && u.role === 'Member').length;
 
   return (
     <div className="space-y-5">
@@ -203,7 +203,7 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
             部门成员与角色管理
           </h2>
           <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
-            共 {users.length} 名成员（超级管理员 {superAdminCount} 人 · 管理员 {adminCount} 人）。部门共享即向此处全部启用成员（含各下属专业所）开放；仅超级管理员可任命/修改管理员。
+            共 {users.length} 名成员（管理员 {adminCount} 人 · 普通用户 {memberCount} 人）。部门共享即向此处全部启用成员（含各下属专业所）开放。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -358,7 +358,8 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
             <div className="py-10 text-center text-xs text-slate-400">暂无匹配的成员账号</div>
           )}
           {filtered.map((u) => {
-            const targetProtected = !isSuperAdmin && (u.role === 'Admin' || u.role === 'SuperAdmin');
+            const isUserAdmin = u.role === 'Admin' || u.role === 'SuperAdmin';
+            const targetProtected = !isSuperAdmin && isUserAdmin;
             return (
             <div key={u.username} className={`p-3.5 text-xs ${!u.enabled ? 'opacity-55' : ''}`}>
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -366,15 +367,13 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
                   <span className="text-sm font-semibold text-slate-900 dark:text-zinc-100">{u.username}</span>
                   <span
                     className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-                      u.role === 'SuperAdmin'
-                        ? 'bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
-                        : u.role === 'Admin'
-                          ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
-                          : 'bg-slate-100 text-slate-600 dark:bg-zinc-800 dark:text-zinc-300'
+                      isUserAdmin
+                        ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
+                        : 'bg-slate-100 text-slate-600 dark:bg-zinc-800 dark:text-zinc-300'
                     }`}
                   >
-                    {(u.role === 'SuperAdmin' || u.role === 'Admin') && <Shield className="h-3 w-3" />}
-                    {u.role === 'SuperAdmin' ? '超级管理员' : u.role === 'Admin' ? '管理员' : '普通成员'}
+                    {isUserAdmin && <Shield className="h-3 w-3" />}
+                    {isUserAdmin ? '管理员' : '普通用户'}
                   </span>
                   {u.department && (
                     <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] text-slate-500 dark:bg-zinc-800">
@@ -493,21 +492,14 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
               </div>
               <div>
                 <label className="mb-1 block font-semibold text-slate-700 dark:text-zinc-300">角色权限</label>
-                {isSuperAdmin ? (
-                  <select
-                    value={editModal.role}
-                    onChange={(e) => setEditModal({ ...editModal, role: e.target.value as 'Member' | 'Admin' | 'SuperAdmin' })}
-                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-800"
-                  >
-                    <option value="Member">普通成员（仅支持部门共享/仅本机自用，无系统设置权限）</option>
-                    <option value="Admin">管理员（完整管理工作台，可当分中心并管理普通成员）</option>
-                    <option value="SuperAdmin">超级管理员（最高权限，可任命或调整管理员）</option>
-                  </select>
-                ) : (
-                  <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
-                    普通成员（仅超级管理员可任命或调整管理员）
-                  </div>
-                )}
+                <select
+                  value={editModal.role === 'SuperAdmin' ? 'Admin' : editModal.role}
+                  onChange={(e) => setEditModal({ ...editModal, role: e.target.value as 'Member' | 'Admin' })}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-800"
+                >
+                  <option value="Member">普通用户（管理个人资料库与部门共享，无成员管理与系统设置权限）</option>
+                  <option value="Admin">管理员（完整权限：成员与角色管理、Wi-Fi 激活码、内网围栏与登记中心设置）</option>
+                </select>
               </div>
               <div>
                 <label className="mb-1 block font-semibold text-slate-700 dark:text-zinc-300">

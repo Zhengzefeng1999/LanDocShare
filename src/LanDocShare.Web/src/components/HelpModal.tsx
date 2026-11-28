@@ -66,7 +66,7 @@ export const HelpModal: React.FC<Props> = ({ open, isAdmin, isSuperAdmin, onClos
                 LanDocShare 产品使用说明
               </h2>
               <p className="text-xs text-slate-500 dark:text-zinc-400">
-                按功能分类查看操作指南与检索技巧（当前身份：{isSuperAdmin ? '超级管理员' : isAdmin ? '管理员' : '普通成员'}）
+                按功能分类查看操作指南与检索技巧（当前身份：{isAdmin ? '管理员' : '普通用户'}）
               </p>
             </div>
           </div>
@@ -231,14 +231,13 @@ export const HelpModal: React.FC<Props> = ({ open, isAdmin, isSuperAdmin, onClos
 
             {tab === 'admin' && isAdmin && (
               <>
-                <h3 className="text-base font-bold text-slate-900 dark:text-zinc-100">管理员与超级管理员操作指南</h3>
+                <h3 className="text-base font-bold text-slate-900 dark:text-zinc-100">管理员操作指南</h3>
                 <div className="space-y-3">
                   <div className="rounded-xl border border-amber-200/80 bg-amber-50/50 p-4 dark:border-amber-900/50 dark:bg-amber-950/20">
-                    <div className="font-semibold text-amber-900 dark:text-amber-300">三级权限划分</div>
+                    <div className="font-semibold text-amber-900 dark:text-amber-300">两级权限划分</div>
                     <ul className="mt-1.5 space-y-1">
-                      <li>• <strong>超级管理员</strong>：最高权限，在「共享与成员管理」统一维护全员名单与管理员角色，并拥有「内网围栏与设置」及发版权限。</li>
-                      <li>• <strong>管理员</strong>：可在「共享与成员管理」维护普通成员账号与签发 Wi-Fi 激活码、查看被拒拦截记录，但不可更改围栏或其他管理员/超管。</li>
-                      <li>• <strong>普通成员</strong>：使用「联合检索 / 我的资料库 / 共享与同事 / 访问与缺口审计（无被拒栏）」四页，强制开启单位内网与中心锚点校验。</li>
+                      <li>• <strong>管理员</strong>：拥有完整管理权限，可在「共享与成员管理」统一维护部门全员花名册、角色与 Wi-Fi 激活码、查看被拒拦截记录，并管理「内网围栏与设置」与版本发布。</li>
+                      <li>• <strong>普通用户</strong>：使用「联合检索 / 我的资料库 / 共享与同事 / 访问与缺口审计（无被拒栏）」四页，强制开启单位内网与中心锚点校验。</li>
                     </ul>
                   </div>
                   <div className="rounded-xl border border-slate-200/90 p-4 dark:border-zinc-800">

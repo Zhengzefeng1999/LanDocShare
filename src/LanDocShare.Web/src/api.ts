@@ -234,7 +234,7 @@ export interface DiscoveredLib {
 export function getEffectiveShareScope(profile: LibraryProfile, dashboard: AdminDashboard): 'Department' | 'LocalOnly' {
   const { config, fence } = dashboard;
   if (!profile.enabled || config.paused || !fence.isAllowedToShare ||
-      profile.scope === 'LocalOnly' || config.defaultScope === 'LocalOnly') return 'LocalOnly';
+      profile.scope === 'LocalOnly') return 'LocalOnly';
   return 'Department';
 }
 

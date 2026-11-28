@@ -49,8 +49,10 @@ public sealed class LibraryAccessPolicyTests
             Assert.False(CanRead("198.51.100.7", legacyLanLib));
             Assert.False(CanRead("198.51.100.7", legacyPeopleLib));
 
-            // 工作区切为仅本机自用：所有外部同事均被拦截，本机 loopback 仍可读
+            // 即使 DefaultScope 为 LocalOnly，单库设为 Department 仍直接生效；开启全局暂停开关后所有外部同事立即拦截，本机 loopback 仍可读
             cfg.DefaultScope = ShareScope.LocalOnly;
+            Assert.True(CanRead("198.51.100.7", deptLib));
+            cfg.Paused = true;
             Assert.False(CanRead("198.51.100.7", deptLib));
             Assert.True(CanRead("127.0.0.1", localLib));
         }

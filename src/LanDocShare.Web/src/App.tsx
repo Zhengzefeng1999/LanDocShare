@@ -69,8 +69,8 @@ export const App: React.FC = () => {
           if (dash.libraries.length === 0 && nav === 'search') {
             setNav('libraries');
           }
-          const isSuper = !!dash.account?.isSuperAdmin;
-          if (!isSuper && nav === 'settings') {
+          const isAdm = !!dash.account?.isAdmin;
+          if (!isAdm && nav === 'settings') {
             setNav('search');
           }
         }
@@ -296,7 +296,7 @@ export const App: React.FC = () => {
 
   const account = dashboard?.account ?? session.account;
   const isAdminRole = account?.isAdmin ?? true;
-  const isSuperAdminRole = account?.isSuperAdmin ?? false;
+  const isSuperAdminRole = isAdminRole;
   const updateInfo = dashboard?.update;
   const hasUpdate = !!updateInfo?.hasUpdate;
   const totalVisible = dashboard?.libraries.reduce((s, x) => s + x.progress.visibleDocs, 0) ?? 0;
@@ -555,14 +555,12 @@ export const App: React.FC = () => {
                   <span className="truncate font-semibold text-slate-900 dark:text-zinc-100">{account.username}</span>
                   <span
                     className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
-                      account.role === 'SuperAdmin'
-                        ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
-                        : account.isAdmin
-                          ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
-                          : 'bg-slate-200/80 text-slate-600 dark:bg-zinc-700 dark:text-zinc-300'
+                      account.isAdmin
+                        ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
+                        : 'bg-slate-200/80 text-slate-600 dark:bg-zinc-700 dark:text-zinc-300'
                     }`}
                   >
-                    {account.role === 'SuperAdmin' ? '超级管理员' : account.isAdmin ? '管理员' : '普通成员'}
+                    {account.isAdmin ? '管理员' : '普通用户'}
                   </span>
                 </div>
                 {account.verifiedIp && (

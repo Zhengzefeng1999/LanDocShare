@@ -5,7 +5,7 @@ namespace LanDocShare.Core.Models;
 
 public static class AppConstants
 {
-    public const string Version = "1.2.0";
+    public const string Version = "1.2.1";
     public const int DefaultLibraryPort = 8766;
     public const int DefaultRegistryPort = 8767;
     public const int DefaultUdpDiscoveryPort = 48766;
@@ -427,6 +427,10 @@ public sealed class WorkspaceConfig
                 if (loaded is not null)
                 {
                     loaded.LoadedFromPath = target;
+                    // 升级迁移（复审第四轮 #1）：老工作区会在这里直接返回，
+                    // 拿不到新安装包里的中心地址/证书指纹，导致换上 1.2.0 后
+                    // 仍连 http 或缺少自签名 HTTPS 所需的指纹。
+                    if (MigrateShippedSiteDefaults(loaded)) loaded.Save(target);
                     return loaded;
                 }
             }
@@ -544,6 +548,48 @@ public sealed class WorkspaceConfig
         }
         catch { }
         return result;
+    }
+
+    /// <summary>
+    /// 把安装包 site_defaults.json 里的中心地址与证书指纹补进已有工作区。
+    /// 只在「本地缺失」或「本地是 http 而预置是 https」时覆盖，绝不把用户的 https 降回 http。
+    /// </summary>
+    private static bool MigrateShippedSiteDefaults(WorkspaceConfig cfg)
+    {
+        bool changed = false;
+        try
+        {
+            var shippedUrl = TryReadShippedRegistryUrl();
+            if (!string.IsNullOrWhiteSpace(shippedUrl))
+            {
+                var cur = (cfg.RegistryUrl ?? "").Trim().TrimEnd('/');
+                bool curIsHttp = cur.StartsWith("http://", StringComparison.OrdinalIgnoreCase);
+                bool shippedIsHttps = shippedUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+                if (string.IsNullOrWhiteSpace(cur) || (curIsHttp && shippedIsHttps))
+                {
+                    cfg.RegistryUrl = shippedUrl;
+                    changed = true;
+                }
+            }
+
+            var shippedCert = TryReadShippedHubCertSha256();
+            if (!string.IsNullOrWhiteSpace(shippedCert) &&
+                string.IsNullOrWhiteSpace(cfg.Fence.PinnedHubCertSha256))
+            {
+                cfg.Fence.PinnedHubCertSha256 = shippedCert;
+                changed = true;
+            }
+
+            var shippedHubKey = TryReadShippedHubPublicKeyPem();
+            if (!string.IsNullOrWhiteSpace(shippedHubKey) &&
+                string.IsNullOrWhiteSpace(cfg.Fence.PinnedHubPublicKeyPem))
+            {
+                cfg.Fence.PinnedHubPublicKeyPem = shippedHubKey;
+                changed = true;
+            }
+        }
+        catch { }
+        return changed;
     }
 
     public static string TryReadShippedRegistryUrl()

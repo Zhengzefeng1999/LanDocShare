@@ -918,11 +918,14 @@ public sealed class RegistryHubStore
 
             string? authMode = null;
             bool isLoopback = NetworkUtils.IsLoopbackOrLocal(normIp);
+            // 复审第四轮 #3：中心前面一旦挂反向代理，所有外部请求的来源都会变成 loopback。
+            // 因此 loopback 必须额外证明「我是本机工作台」（携带本机专用令牌），否则按普通来源处理。
+            bool loopbackProven = isLoopback && IsLocalAdminToken(headers);
 
-            // 1) 固定 IP 一致（台式机有线网 / 中心本机）
-            if (isLoopback || user.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normIp))
+            // 1) 本机工作台（loopback + 本机令牌）或固定 IP 一致（台式机有线网）
+            if (loopbackProven || user.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normIp))
             {
-                authMode = isLoopback ? "LocalHubBootstrap" : "StaticIp";
+                authMode = loopbackProven ? "LocalHubBootstrap" : "StaticIp";
                 if (!string.IsNullOrWhiteSpace(deviceId) && !string.IsNullOrWhiteSpace(publicKeyPem))
                     BindDeviceToUserUnsafe(user, deviceId, string.IsNullOrWhiteSpace(deviceLabel) ? "固定IP办公机" : deviceLabel, publicKeyPem, normIp);
             }
@@ -1000,7 +1003,8 @@ public sealed class RegistryHubStore
             if (user is null || user.DeletedAtUnix > 0 || !user.Enabled)
                 return (false, true, "该账号已被停用或已从全院花名册移除", null);
 
-            bool isLoopback = NetworkUtils.IsLoopbackOrLocal(normIp);
+            // loopback 必须带本机令牌才按「本机工作台」处理（防反向代理下全员变本机）
+            bool loopbackProven = NetworkUtils.IsLoopbackOrLocal(normIp) && IsLocalAdminToken(headers);
             string authMode;
             if (VerifyUserDeviceHeadersUnsafe(user, method, pathAndQuery, headers, out var matched))
             {
@@ -1008,9 +1012,9 @@ public sealed class RegistryHubStore
                 matched!.LastIp = normIp;
                 matched.LastUsedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
             }
-            else if (isLoopback || user.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normIp))
+            else if (loopbackProven || user.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normIp))
             {
-                authMode = isLoopback ? "LocalHubBootstrap" : "StaticIp";
+                authMode = loopbackProven ? "LocalHubBootstrap" : "StaticIp";
             }
             else
             {
@@ -1046,6 +1050,16 @@ public sealed class RegistryHubStore
     /// 3) 不再因为「来源 IP 命中管理员的固定 IP」就授予管理员——同网段 ARP 欺骗可冒用该 IP。
     /// 固定 IP 只保留给「只读检索」场景（由 PeerAuthService 单独判定），管理写操作一律要签名或令牌。
     /// </summary>
+    /// <summary>请求是否携带本机工作台专用令牌（只有本机 node_identity.json 里才有）。</summary>
+    private bool IsLocalAdminToken(IReadOnlyDictionary<string, string>? headers)
+    {
+        if (headers is null) return false;
+        if (!headers.TryGetValue("X-LanDoc-Admin", out var token)) return false;
+        if (string.IsNullOrWhiteSpace(token)) return false;
+        if (string.IsNullOrWhiteSpace(_identity.LocalAdminToken)) return false;
+        return string.Equals(token, _identity.LocalAdminToken, StringComparison.Ordinal);
+    }
+
     public UserRole? GetRequestActorRole(string clientIp, string method, string pathAndQuery, IReadOnlyDictionary<string, string>? headers)
     {
         var normIp = NetworkUtils.NormalizeIp(clientIp);
@@ -1066,12 +1080,7 @@ public sealed class RegistryHubStore
 
         // 本机工作台：必须是 loopback 且携带本机管理员令牌（令牌只存在本机 node_identity.json）
         if (!NetworkUtils.IsLoopbackOrLocal(normIp)) return null;
-        if (headers is null) return null;
-        if (!headers.TryGetValue("X-LanDoc-Admin", out var token)) return null;
-        if (string.IsNullOrWhiteSpace(token)) return null;
-        if (string.IsNullOrWhiteSpace(_identity.LocalAdminToken)) return null;
-        if (!string.Equals(token, _identity.LocalAdminToken, StringComparison.Ordinal)) return null;
-        return UserRole.SuperAdmin;
+        return IsLocalAdminToken(headers) ? UserRole.SuperAdmin : null;
     }
 
     public bool IsHubAdminRequest(string clientIp, string method, string pathAndQuery, IReadOnlyDictionary<string, string>? headers)

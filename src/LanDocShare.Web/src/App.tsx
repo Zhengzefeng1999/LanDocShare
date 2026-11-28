@@ -69,6 +69,9 @@ export const App: React.FC = () => {
           if (dash.libraries.length === 0 && nav === 'search') {
             setNav('libraries');
           }
+          // 旧配置迁移的一次性提示（如「仅指定同事」库被收紧为仅本机自用）
+          const migNotice = (dash as any).migrationNotice as string | undefined;
+          if (migNotice) notify(migNotice);
           const isAdm = !!dash.account?.isAdmin;
           if (!isAdm && nav === 'settings') {
             setNav('search');

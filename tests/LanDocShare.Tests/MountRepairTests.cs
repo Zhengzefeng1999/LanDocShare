@@ -60,9 +60,12 @@ public sealed class MountRepairTests : IDisposable
         var overlay = Path.Combine(_root, "overlay", "mounted_overlay.db");
         Assert.True(File.Exists(overlay));
         SqliteConnection.ClearAllPools();
-        // 'delete-all' 对外部内容表只是标记式删除；这里改成把 FTS 的行真的清空，
-        // 并同时抹掉「FTS 已就绪」标记，模拟历史上真实的病态库状态
-        Exec(overlay, "INSERT INTO documents_fts(documents_fts) VALUES('delete-all'); DELETE FROM meta WHERE key = 'fts_doc_count';");
+        // 模拟两种真实的病态库：
+        // a) 老版本留下的（没有 fts_ready 键），只能靠计数比对发现
+        // b) 新版本在「提交事务后、重建前」被杀（fts_ready=0）
+        // 这里按 a 处理：抹掉全部就绪标记，让自愈走「老库兜底」分支。
+        Exec(overlay, "INSERT INTO documents_fts(documents_fts) VALUES('delete-all'); " +
+                      "DELETE FROM meta WHERE key IN ('fts_doc_count','fts_ready');");
         SqliteConnection.ClearAllPools();
 
         using var reopened = new LibraryIndex(profile, deferInitialMountSync: true);
@@ -134,5 +137,67 @@ public sealed class MountRepairTests : IDisposable
         // 首次升级不应触发全量重读（进度回调一次都不该有内容遍历）
         Assert.Equal(0, progress);
         Assert.Equal(3, upgraded.Stats());
+    }
+
+    [Fact]
+    public void InterruptedBulkMount_With_NotReady_Flag_SelfHeals()
+    {
+        var src = CreateLegacyDb(201);
+        var profile = new LibraryProfile
+        {
+            Mode = LibraryMode.MountedIndex,
+            MountedIndexDbPath = src,
+            DataDir = Path.Combine(_root, "overlay2")
+        };
+
+        using (var first = new LibraryIndex(profile))
+            Assert.Equal(201, first.Stats());
+
+        var overlay = Path.Combine(_root, "overlay2", "mounted_overlay.db");
+        SqliteConnection.ClearAllPools();
+        // 新版本的中断点：事务里已写 fts_ready=0，但 FTS 还没重建、签名也还没写
+        Exec(overlay, "INSERT INTO documents_fts(documents_fts) VALUES('delete-all'); " +
+                      "DELETE FROM meta WHERE key = 'mounted_src_db_sig'; " +
+                      "UPDATE meta SET value='0' WHERE key='fts_ready';");
+        SqliteConnection.ClearAllPools();
+
+        using var reopened = new LibraryIndex(profile, deferInitialMountSync: true);
+        int count = reopened.RefreshMountedLibrary(force: false);
+
+        Assert.Equal(201, count);
+        Assert.NotEmpty(reopened.Search("QWERTY").Results);
+    }
+
+    [Fact]
+    public void EqualLengthEdit_With_Preserved_Mtime_Is_Picked_Up_By_Forced_Refresh()
+    {
+        var src = CreateLegacyDb(2);
+        var md = Directory.CreateDirectory(Path.Combine(_root, "markdown_eq")).FullName;
+        var fa = Path.Combine(md, "doc0.md");
+        var fb = Path.Combine(md, "doc1.md");
+        File.WriteAllText(fa, "AAAAAA");
+        File.WriteAllText(fb, "BBBBBB");
+        var oldTime = DateTime.UtcNow.AddHours(-2);
+        File.SetLastWriteTimeUtc(fa, oldTime);
+
+        var profile = new LibraryProfile
+        {
+            Mode = LibraryMode.MountedIndex,
+            MountedIndexDbPath = src,
+            MountedMarkdownDir = md,
+            DataDir = Path.Combine(_root, "overlay_eq")
+        };
+        using (var first = new LibraryIndex(profile))
+            Assert.Equal(2, first.Stats());
+
+        // 等长替换 + 保留旧时间戳（资料同步工具的常见行为）
+        File.WriteAllText(fa, "ZZZZZZ");
+        File.SetLastWriteTimeUtc(fa, oldTime);
+        SqliteConnection.ClearAllPools();
+
+        using var second = new LibraryIndex(profile, deferInitialMountSync: true);
+        second.RefreshMountedLibrary(force: true);
+
+        Assert.NotEmpty(second.Search("ZZZZZZ", includeWithdrawn: true).Results);
     }
 }

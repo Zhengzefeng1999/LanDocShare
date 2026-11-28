@@ -671,9 +671,11 @@ public static class LibraryServerBuilder
             var env = FileProbe.InspectEnvironment(host.Config.AcrobatToolDir);
             var isAdminRole = host.IsCurrentUserAdmin;
             var deptSnap = host.GetDepartmentRosterSnapshot();
-            var cfgPayload = isAdminRole
-                ? host.Config
-                : BuildSanitizedMemberConfig(host.Config);
+            // 证书私钥口令绝不随配置序列化下发（哪怕是管理员页面）：
+            // 前端只需要知道「有没有配」，改密码时重新输入即可。
+            var cfgPayload = (isAdminRole ? host.Config : BuildSanitizedMemberConfig(host.Config)).CopyForSettings();
+            var hasCertPassword = !string.IsNullOrWhiteSpace(cfgPayload.HubCertPassword);
+            cfgPayload.HubCertPassword = "";
             return Results.Json(new
             {
                 version = AppConstants.Version,
@@ -687,6 +689,11 @@ public static class LibraryServerBuilder
                 registryStatus = host.Federation.LastRegistryStatus,
                 activeHubPort = host.ActiveHubPort,
                 hubError = host.HubError,
+                hubCertError = host.HubCertError,
+                hubUsesHttps = host.HubUsesHttps,
+                hubCertPasswordSet = hasCertPassword,
+                rosterSyncNote = host.RosterSyncNote,
+                migrationNotice = host.MigrationNotice,
                 autostartEnabled = host.IsAutostartEnabled?.Invoke() ?? false,
                 environment = env,
                 account = BuildAccountState(host),
@@ -720,7 +727,7 @@ public static class LibraryServerBuilder
             }
             else if (candidates.Count > 0)
             {
-                using var http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(3), allowAutoRedirect: false, pinnedCertSha256: host.Config.Fence.PinnedHubCertSha256);
+                using var http = CreateHubHttp(host, TimeSpan.FromSeconds(3));
                 foreach (var regUrl in candidates)
                 {
                     try
@@ -799,7 +806,7 @@ public static class LibraryServerBuilder
                 return Results.Json(new { error = "尚未配置院内登记中心地址，无法校验登录" }, statusCode: 400);
 
             Exception? lastConnectError = null;
-            using var http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(5), allowAutoRedirect: false, pinnedCertSha256: host.Config.Fence.PinnedHubCertSha256);
+            using var http = CreateHubHttp(host, TimeSpan.FromSeconds(5));
             foreach (var regUrl in candidates)
             {
                 try
@@ -1233,7 +1240,7 @@ public static class LibraryServerBuilder
                     var (imported, total, _) = host.HubStore.ImportUsersFromCsv(csv);
                     return Results.Json(new { ok = true, count = total, imported });
                 }
-                using var http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(5), allowAutoRedirect: false, pinnedCertSha256: host.Config.Fence.PinnedHubCertSha256);
+                using var http = CreateHubHttp(host, TimeSpan.FromSeconds(5));
                 using var req = new HttpRequestMessage(HttpMethod.Post, $"{regUrl}/roster");
                 foreach (var (hk, hv) in host.Identity.SignOutboundHeaders("POST", "/roster", host.Config.OwnerName))
                     req.Headers.TryAddWithoutValidation(hk, hv);
@@ -1393,7 +1400,7 @@ public static class LibraryServerBuilder
             {
                 try
                 {
-                    using var http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(4), allowAutoRedirect: false, pinnedCertSha256: host.Config.Fence.PinnedHubCertSha256);
+                    using var http = CreateHubHttp(host, TimeSpan.FromSeconds(4));
                     using var resp = await http.GetAsync($"{regUrl}/skill.zip", ctx.RequestAborted);
                     if (resp.IsSuccessStatusCode)
                     {
@@ -1458,7 +1465,7 @@ public static class LibraryServerBuilder
             }
 
             Exception? lastEx = null;
-            using var http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(5), allowAutoRedirect: false, pinnedCertSha256: host.Config.Fence.PinnedHubCertSha256);
+            using var http = CreateHubHttp(host, TimeSpan.FromSeconds(5));
             foreach (var regUrl in candidates)
             {
                 try
@@ -1581,6 +1588,29 @@ public static class LibraryServerBuilder
         });
     }
 
+    /// <summary>
+    /// 造一个「只对中心地址做证书指纹校验」的客户端。
+    /// 直接给全局指纹会让同事库/备用中心的另一张证书被误杀（复审第四轮 #2）。
+    /// </summary>
+    private static HttpClient CreateHubHttp(LanDocRuntimeHost host, TimeSpan timeout, bool allowRedirect = false)
+    {
+        var hubUrls = new List<string>();
+        void AddHub(string? raw)
+        {
+            var u = (raw ?? "").Trim().TrimEnd('/');
+            if (!string.IsNullOrWhiteSpace(u)) hubUrls.Add(u);
+        }
+        AddHub(host.Config.RegistryUrl);
+        foreach (var b in host.Config.BackupRegistryUrls ?? []) AddHub(b);
+        if (host.Config.EnableHubServer && host.ActiveHubPort is { } hp)
+            AddHub($"{(host.HubUsesHttps ? "https" : "http")}://127.0.0.1:{hp}");
+
+        return NetworkUtils.CreateIntranetHttpClient(timeout, allowAutoRedirect: allowRedirect,
+            pinnedCertSha256: host.Config.Fence.PinnedHubCertSha256,
+            pinScopePolicy: uri => hubUrls.Any(h =>
+                uri.GetLeftPart(UriPartial.Authority).Equals(h, StringComparison.OrdinalIgnoreCase)));
+    }
+
     private static bool HasAnyDepartmentLibrary(LanDocRuntimeHost host)
     {
         var isAdmin = host.IsCurrentUserAdmin;
@@ -1597,6 +1627,8 @@ public static class LibraryServerBuilder
     private static WorkspaceConfig BuildSanitizedMemberConfig(WorkspaceConfig source)
     {
         var copy = source.CopyForSettings();
+        // 证书私钥口令属于本机凭据，任何下发/序列化的副本都必须剔除（复审第四轮「证书密码」项）
+        copy.HubCertPassword = "";
         copy.AllowedPeers = [];
         copy.AddressBook = [];
         copy.PairedRemotes = [];

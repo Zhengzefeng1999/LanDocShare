@@ -448,6 +448,11 @@ export const SettingsAndFencePanel: React.FC<{
   const [hubPort, setHubPort] = useState(String(cfg.hubPort));
   const [hubRosterPublic, setHubRosterPublic] = useState(cfg.hubRosterPublic);
   const [allowHttpPairing, setAllowHttpPairing] = useState(!!cfg.allowIntranetHttpPairing);
+  const [hubCertPath, setHubCertPath] = useState(cfg.hubCertPath || '');
+  const [hubCertPassword, setHubCertPassword] = useState('');
+  const hubUsesHttps = !!(dashboard as any).hubUsesHttps;
+  const hubCertError = ((dashboard as any).hubCertError as string) || '';
+  const hubCertPasswordSet = !!(dashboard as any).hubCertPasswordSet;
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<ApiError | null>(null);
   const [saveWarnings, setSaveWarnings] = useState<string[]>([]);
@@ -477,6 +482,8 @@ export const SettingsAndFencePanel: React.FC<{
         requireAnchorProbe: cfg.fence.requireAnchorProbe,
         allowedCidrsText: cfg.fence.allowedIntranetCidrs.join(', '),
         deniedCidrsText: cfg.fence.deniedCidrs.join(', '),
+        hubCertPath: cfg.hubCertPath || '',
+        hubCertPassword: '',
       };
       const cur = {
         ownerName, department, registryUrl,
@@ -492,7 +499,11 @@ export const SettingsAndFencePanel: React.FC<{
         requireAnchorProbe: requireAnchor,
         allowedCidrsText: allowedCidrs,
         deniedCidrsText: deniedCidrs,
+        hubCertPath,
+        hubCertPassword,
       };
+      // 口令留空表示不修改，不能当成「改成空口令」
+      if (!hubCertPassword.trim()) delete (cur as any).hubCertPassword;
       for (const key of Object.keys(cur) as (keyof typeof cur)[]) {
         if (cur[key] !== base[key]) patch[key] = cur[key];
       }
@@ -716,6 +727,37 @@ export const SettingsAndFencePanel: React.FC<{
               <div className="mt-1 text-[11px] text-slate-400">
                 开启本机中心后会自动从上述地址同步协同管理员账号并桥接旧版在线库
               </div>
+            </div>
+
+            <div>
+              <label htmlFor="hubCertPath" className="mb-1 block font-semibold text-slate-700 dark:text-zinc-300">
+                中心 HTTPS 证书（PFX 路径，留空则登记中心走 HTTP）
+              </label>
+              <input
+                id="hubCertPath"
+                type="text"
+                value={hubCertPath}
+                onChange={(e) => setHubCertPath(e.target.value)}
+                placeholder="例如：D:\LanDocShare-v1\certs\hub.pfx"
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono dark:border-zinc-700 dark:bg-zinc-800"
+              />
+              <div className="mt-1 text-[11px] text-slate-400">
+                {hubUsesHttps
+                  ? '当前已启用 HTTPS。客户端按 site_defaults.json 里的证书指纹校验。'
+                  : '当前为 HTTP，一次性激活码会明文过网，建议配置证书。'}
+                {hubCertError && <span className="ml-1 text-rose-600">{hubCertError}</span>}
+              </div>
+              <label htmlFor="hubCertPass" className="mt-2 mb-1 block font-semibold text-slate-700 dark:text-zinc-300">
+                证书口令（留空表示不修改）
+              </label>
+              <input
+                id="hubCertPass"
+                type="password"
+                value={hubCertPassword}
+                onChange={(e) => setHubCertPassword(e.target.value)}
+                placeholder={hubCertPasswordSet ? '已设置（留空保持不变）' : '未设置'}
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono dark:border-zinc-700 dark:bg-zinc-800"
+              />
             </div>
 
             <div className="space-y-2 pt-1">

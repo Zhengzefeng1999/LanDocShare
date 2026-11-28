@@ -124,6 +124,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
     private HttpClient _http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(5), maxConnectionsPerServer: 32, allowAutoRedirect: false);
     private string _httpPinnedFor = "";
     private readonly object _httpLock = new();
+    private HttpClient? _peerHttp;
+    private readonly object _peerHttpLock = new();
     private readonly LatencyBook _latency = new();
     private readonly ConcurrentDictionary<string, DiscoveredLibraryDto> _udpPeers = new();
     private readonly ConcurrentDictionary<string, (string LibName, int DocCount, string Version, bool Online, DateTime FetchedAt)> _remoteHealthCache = new(StringComparer.OrdinalIgnoreCase);
@@ -179,6 +181,22 @@ public sealed class DiscoveryAndFederationService : IDisposable
             // 旧 handler 不立刻 Dispose：可能还有在途请求，交给 GC 更稳妥
             _ = old;
             return _http;
+        }
+    }
+
+    /// <summary>
+    /// 访问「同事个人库 / 备用中心」用的客户端：**不带中心证书指纹**。
+    /// 每个库可能是自己另配的证书（哪怕已被 Windows 信任），
+    /// 强行套中心指纹会导致跨库联合检索和表格读取全部失效（复审第四轮 #2）。
+    /// </summary>
+    private HttpClient GetPeerHttp()
+    {
+        lock (_peerHttpLock)
+        {
+            _peerHttp ??= NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(5),
+                maxConnectionsPerServer: 32, allowAutoRedirect: false);
+            _peerHttp.MaxResponseContentBufferSize = 2_000_000;
+            return _peerHttp;
         }
     }
 
@@ -810,7 +828,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
             {
                 using var req = CreateRemoteReadRequest(origin, pathAndQuery, cfg.OwnerName);
 
-                using var resp = await GetHttp().SendAsync(req, timeoutCts.Token);
+                // 打的是同事个人的库，不是中心 → 用不带中心指纹的客户端
+                using var resp = await GetPeerHttp().SendAsync(req, timeoutCts.Token);
                 var body = await resp.Content.ReadAsStringAsync(timeoutCts.Token);
                 itemSw.Stop();
 
@@ -946,7 +965,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
 
         try
         {
-            using var resp = await GetHttp().SendAsync(req, ct);
+            // 同上：这是同事库的表格接口，不走中心指纹
+            using var resp = await GetPeerHttp().SendAsync(req, ct);
             if (!resp.IsSuccessStatusCode) return null;
             var result = JsonSerializer.Deserialize<RemoteTablesPayload>(await resp.Content.ReadAsStringAsync(ct), WebJson);
             if (result?.Tables is null) return null;
@@ -965,6 +985,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
     public void Dispose()
     {
         _cts.Cancel();
+        try { _peerHttp?.Dispose(); } catch { }
         try { _udpListener?.Close(); } catch { }
         GetHttp().Dispose();
     }

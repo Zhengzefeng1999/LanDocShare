@@ -285,27 +285,30 @@ public sealed class LibraryIndex : IDisposable
     }
 
     /// <summary>
-    /// Markdown 目录的轻量聚合签名：文件数 + 总字节 + 最新写入时间。
-    /// 源 index.db 未变、但职工改了 markdown 正文时，必须靠这段才能触发重新同步
-    /// （否则只比较 db 元数据会永远跳过，正文改动永远搜不到）。
+    /// Markdown 目录签名：按「相对路径 | 大小 | 修改时间」逐文件参与滚动哈希。
+    /// 源 index.db 未变、但职工改了 markdown 正文时必须靠它触发重新同步。
+    /// 注意（复审第四轮 #6）：只统计「文件数 + 总字节 + 最大 mtime」抓不到
+    /// 「等长替换 + 保留旧时间戳」这类同步工具常见行为，会永久漏更新，
+    /// 因此改成逐文件参与哈希。
     /// </summary>
     private static string ComputeMarkdownDirSignature(string mdDir)
     {
         if (string.IsNullOrWhiteSpace(mdDir) || !Directory.Exists(mdDir)) return "";
         try
         {
-            int count = 0;
-            long totalBytes = 0;
-            long newestTicks = 0;
-            foreach (var f in Directory.EnumerateFiles(mdDir, "*.md", SearchOption.AllDirectories))
+            var fullRoot = Path.GetFullPath(mdDir);
+            var sb = new StringBuilder();
+            foreach (var f in Directory.EnumerateFiles(fullRoot, "*.md", SearchOption.AllDirectories)
+                                      .OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
             {
                 var fi = new FileInfo(f);
-                count++;
-                totalBytes += fi.Length;
-                var t = fi.LastWriteTimeUtc.Ticks;
-                if (t > newestTicks) newestTicks = t;
+                sb.Append(Path.GetRelativePath(fullRoot, f).Replace(Path.DirectorySeparatorChar, '/')).Append('|')
+                  .Append(fi.Length).Append('|')
+                  .Append(fi.LastWriteTimeUtc.Ticks).Append("\n");
             }
-            return $"{count}|{totalBytes}|{newestTicks}";
+            using var sha = System.Security.Cryptography.SHA256.Create();
+            var hash = sha.ComputeHash(Encoding.UTF8.GetBytes(sb.ToString()));
+            return Convert.ToHexString(hash).ToLowerInvariant();
         }
         catch
         {
@@ -357,13 +360,26 @@ public sealed class LibraryIndex : IDisposable
         {
             // 注意：documents_fts 是 content='documents' 的外部内容表，
             // 直接 COUNT(*) 读的是 documents，永远相等，检测不出「FTS 为空」。
-            // 因此用 meta 里记录的「上次 FTS 就绪时的文档数」来判定。
-            var readyCount = Convert.ToInt32(ExecuteScalar(dst, "SELECT value FROM meta WHERE key = 'fts_doc_count'") ?? -1);
-            if (readyCount == docCount) return;
+            // 优先看持久化的 fts_ready 标志（1=上次完整建完）；老库没有该键时退回计数比对。
+            var ready = Convert.ToString(ExecuteScalar(dst, "SELECT value FROM meta WHERE key = 'fts_ready'"));
+            bool needsRebuild;
+            if (ready is "1" or "0")
+            {
+                needsRebuild = ready == "0";
+            }
+            else
+            {
+                var readyCount = Convert.ToInt32(ExecuteScalar(dst, "SELECT value FROM meta WHERE key = 'fts_doc_count'") ?? -1);
+                needsRebuild = readyCount != docCount;
+            }
+            if (!needsRebuild) return;
+
             ExecuteNonQuery(dst, "INSERT INTO documents_fts(documents_fts) VALUES('rebuild');");
             ExecuteNonQuery(dst,
                 "INSERT INTO meta (key, value) VALUES ('fts_doc_count', $v) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 ("$v", docCount.ToString()));
+            ExecuteNonQuery(dst,
+                "INSERT INTO meta (key, value) VALUES ('fts_ready', '1') ON CONFLICT(key) DO UPDATE SET value='1'");
         }
         catch { }
     }
@@ -382,9 +398,20 @@ public sealed class LibraryIndex : IDisposable
             var savedMdSig = Convert.ToString(ExecuteScalar(dst, "SELECT value FROM meta WHERE key = 'mounted_md_sig'")) ?? "";
             // 首次升级到带 md 签名的版本时 savedMdSig 为空：此时只登记当前签名，不强制全量重读，
             // 否则每个老用户升级后都要把上万篇文档重读一遍（实测 14k 篇要跑十几分钟）。
-            bool mdSigInitialized = !string.IsNullOrEmpty(savedMdSig);
-            bool mdDirChanged = mdSigInitialized && !string.IsNullOrEmpty(currentMdSig) &&
-                                !string.Equals(savedMdSig, currentMdSig, StringComparison.Ordinal);
+            // force=true（手动「立即刷新」）时无视「首次未初始化」的限制，直接按签名比对，
+            // 否则用户手动点了刷新却发现等长改动没被读到（复审第四轮 #6）。
+            bool mdDirChanged = !string.IsNullOrEmpty(currentMdSig) &&
+                                (!string.Equals(savedMdSig, currentMdSig, StringComparison.Ordinal)) &&
+                                (!string.IsNullOrEmpty(savedMdSig) || force);
+
+            // 先做一次「上次是否完整建完」的自愈检查，无论走不走快路径。
+            // 复审第四轮 #5：签名现在是在 FTS 重建之后才写，若在中间被杀，
+            // 签名对不上会走全量同步；但如果文档内容没变，逐行 Diff 会把所有行都跳过，
+            // 于是仍留下空 FTS。这里在任何分支前先补一次。
+            {
+                int existingCount = Convert.ToInt32(ExecuteScalar(dst, "SELECT COUNT(*) FROM documents") ?? 0);
+                if (existingCount > 0) EnsureFtsHealthy(dst, existingCount);
+            }
 
             // 热启动极速通道：校验 SQLite 官方 change_counter + 文件长度/mtime + -wal 盐值，源库未发生任何改动时毫秒级就绪
             if (!force && !string.IsNullOrEmpty(currentSig))
@@ -393,14 +420,7 @@ public sealed class LibraryIndex : IDisposable
                 if (string.Equals(savedSig, currentSig, StringComparison.Ordinal))
                 {
                     int cachedCount = Convert.ToInt32(ExecuteScalar(dst, "SELECT COUNT(*) FROM documents") ?? 0);
-                    if (cachedCount > 0)
-                    {
-                        // 自愈：历史版本可能在「提交事务后、重建 FTS 前」被中断，
-                        // 留下 documents 有内容但 documents_fts 为空的病态库。
-                        // 这里用极廉价的计数比对发现并就地重建，避免「篇数正常、正文搜不到」。
-                        EnsureFtsHealthy(dst, cachedCount);
-                        return cachedCount;
-                    }
+                    if (cachedCount > 0) return cachedCount;
                 }
             }
 
@@ -527,7 +547,10 @@ public sealed class LibraryIndex : IDisposable
                     // 增量元数据 Diff：若已有旁路记录且元数据未变，零磁盘读取、零正文重写；仅撤回状态变化时极速原地更新 withdrawn
                     if (!bulkRebuildMode && existing.TryGetValue(rel, out var cur))
                     {
-                        bool metaSame = !mdDirChanged && cur.SourceMissing == 0
+                        // force=true（手动「立即刷新」）一律重读正文：
+                        // 逐文件 path|size|mtime 签名抓不到「等长替换 + 保留旧时间戳」，
+                        // 只有真读一遍才能保证手动刷新一定看到最新正文（复审第四轮 #6）。
+                        bool metaSame = !mdDirChanged && !force && cur.SourceMissing == 0
                             && string.Equals(cur.Title, title, StringComparison.Ordinal)
                             && string.Equals(cur.Ext, ext, StringComparison.Ordinal)
                             && string.Equals(cur.SourcePath, srcPath, StringComparison.Ordinal)
@@ -596,6 +619,11 @@ public sealed class LibraryIndex : IDisposable
                         onProgress?.Invoke(scanned, srcTotal, rel);
                 }
                 DeleteObsoleteMountedDocuments(dst, tx, obsolete);
+                // 关键（复审第四轮 #5）：事务提交前先把「FTS 未就绪」写进同一事务。
+                // 这样即使进程在「提交后、重建前」被杀，重启也一定走重建分支，
+                // 不会出现「篇数正常、正文搜不到、且签名还没写所以自愈不触发」的病态库。
+                ExecuteNonQuery(dst, tx,
+                    "INSERT INTO meta (key, value) VALUES ('fts_ready', '0') ON CONFLICT(key) DO UPDATE SET value='0'");
                 tx.Commit();
 
                 // 注意：mounted_src_db_sig 必须等 FTS 重建成功后才写！
@@ -631,6 +659,8 @@ public sealed class LibraryIndex : IDisposable
                 ExecuteNonQuery(dst,
                     "INSERT INTO meta (key, value) VALUES ('fts_doc_count', $v) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     ("$v", finalCount.ToString()));
+                ExecuteNonQuery(dst,
+                    "INSERT INTO meta (key, value) VALUES ('fts_ready', '1') ON CONFLICT(key) DO UPDATE SET value='1'");
             }
             finally
             {

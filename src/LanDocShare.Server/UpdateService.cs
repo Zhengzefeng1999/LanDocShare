@@ -432,13 +432,33 @@ public sealed class UpdateService
             Write-Log "Files copied. Starting new version for health check..."
             $proc = Start-Process -FilePath $exePath -WorkingDirectory $appDir -PassThru
             $healthy = $false
-            for ($i = 0; $i -lt 30; $i++) {
+            # 健康判定只看「进程活着 + 端口上返回的是本产品的 /api/health 且版本号匹配」。
+            # 复审第四轮 #7：写死 8766 会在自定义端口 / 端口冲突后换端口 / HTTPS 单独回环端口时
+            # 把正常启动误判为失败，也可能被占用该端口的其它服务蒙混过关。
+            $expectedVersion = '{{Esc(AppConstants.Version)}}'
+            $probePorts = @()
+            if ($env:LANDOC_PROBE_PORTS) { $probePorts = $env:LANDOC_PROBE_PORTS.Split(',') }
+            if ($probePorts.Count -eq 0) { $probePorts = @(8766, 8767, 8768, 8769) }
+            for ($i = 0; $i -lt 40; $i++) {
                 Start-Sleep -Seconds 1
                 if ($proc.HasExited) { break }
-                try {
-                    $resp = Invoke-WebRequest -Uri 'http://127.0.0.1:8766/api/health' -UseBasicParsing -TimeoutSec 2
-                    if ($resp.StatusCode -eq 200) { $healthy = $true; break }
-                } catch { }
+                foreach ($p in $probePorts) {
+                    foreach ($scheme in @('http','https')) {
+                        try {
+                            if ($scheme -eq 'https') {
+                                # PS 5.1 没有 -SkipCertificateCheck，本机回环用委托放行
+                                [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+                                [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+                            }
+                            $resp = Invoke-WebRequest -Uri "$($scheme)://127.0.0.1:$($port)/api/health" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+                            if ($resp.StatusCode -ne 200) { continue }
+                            $j = $resp.Content | ConvertFrom-Json
+                            if ($j.service -eq 'landoc' -and $j.version -eq $expectedVersion) { $healthy = $true; break }
+                        } catch { }
+                    }
+                    if ($healthy) { break }
+                }
+                if ($healthy) { break }
             }
 
             if (-not $healthy) {
@@ -446,6 +466,17 @@ public sealed class UpdateService
                 try { if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } } catch {}
                 Start-Sleep -Seconds 2
                 try {
+                    # 先删掉「备份里没有、但升级新增」的文件，避免新旧混装
+                    $backupNames = @{}
+                    Get-ChildItem -LiteralPath $backup -Recurse -File -ErrorAction SilentlyContinue |
+                        ForEach-Object { $backupNames[$_.FullName.Substring($backup.Length).TrimStart('\')] = $true }
+                    Get-ChildItem -LiteralPath $appDir -Recurse -File -ErrorAction SilentlyContinue |
+                        ForEach-Object {
+                            $rel = $_.FullName.Substring($appDir.Length).TrimStart('\')
+                            if (-not $backupNames.ContainsKey($rel)) {
+                                try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue } catch { }
+                            }
+                        }
                     Copy-Item -Path (Join-Path $backup '*') -Destination $appDir -Recurse -Force
                     Write-Log "Rollback done, relaunching previous version."
                 } catch {

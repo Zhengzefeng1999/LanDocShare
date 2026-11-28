@@ -48,7 +48,9 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
   const openNewModal = (mode: 'SourceFolders' | 'MountedIndex') => {
     setDbInspect(null);
     setFolderInput('');
-    const defaultScope: 'Department' | 'LocalOnly' = 'Department';
+    // 默认先「仅本机自用」：让库主显式决定要不要向部门开放，
+    // 避免新建库一落地就全员可查（复审第四轮 #4）。
+    const defaultScope: 'Department' | 'LocalOnly' = 'LocalOnly';
     setEditing({
       id: '',
       name:
@@ -514,8 +516,22 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                         type="text"
                         id="library-index-path"
                         value={editing.mountedIndexDbPath}
-                        onChange={(e) => setEditing({ ...editing, mountedIndexDbPath: e.target.value })}
-                        onBlur={(e) => inspectDbPath(e.target.value)}
+                        onChange={(e) => {
+                          // 手输新 DB 路径时，同样要清掉上一次自动探测填进来的 Markdown 目录，
+                          // 否则会读到旧库的同名文件（复审第四轮「挂载界面」项）
+                          const nextDb = e.target.value;
+                          const prevAuto = autoFilledMdDirRef.current;
+                          if (nextDb !== editing.mountedIndexDbPath) autoFilledMdDirRef.current = '';
+                          setEditing({
+                            ...editing,
+                            mountedIndexDbPath: nextDb,
+                            mountedMarkdownDir:
+                              editing.mountedMarkdownDir && editing.mountedMarkdownDir !== prevAuto
+                                ? editing.mountedMarkdownDir
+                                : '',
+                          });
+                        }}
+                        onBlur={(e) => inspectDbPath(e.target.value, e.target.value)}
                         placeholder="例如：E:\Jeff-KB\index.db"
                         className="min-w-0 flex-1 rounded-xl border border-slate-200 px-3.5 py-2 font-mono text-xs focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
                       />

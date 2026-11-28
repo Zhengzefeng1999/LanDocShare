@@ -305,11 +305,18 @@ public static class NetworkUtils
     /// 因此改为「证书指纹必须完全一致」的固定信任（pinning），比忽略校验安全得多。
     /// 传空表示沿用系统默认的证书链校验。
     /// </param>
+    /// <param name="pinScopePolicy">
+    /// 可选：决定「哪些请求才应用指纹校验」。
+    /// 第四轮复审 #2 的坑：同一个 HttpClient 既连登记中心、又连同事的库和备用中心。
+    /// 若全局套中心指纹，同事库换成另一张（哪怕已被 Windows 信任）证书就会被误杀，
+    /// 跨库联合检索直接失效。默认实现只对「中心地址」做指纹校验，其余走系统默认校验。
+    /// </param>
     public static HttpClient CreateIntranetHttpClient(
         TimeSpan timeout,
         int maxConnectionsPerServer = 16,
         bool allowAutoRedirect = true,
-        string? pinnedCertSha256 = null)
+        string? pinnedCertSha256 = null,
+        Func<Uri, bool>? pinScopePolicy = null)
     {
         var handler = new SocketsHttpHandler
         {
@@ -323,11 +330,16 @@ public static class NetworkUtils
         var expected = NormalizeThumbprint(pinnedCertSha256);
         if (!string.IsNullOrEmpty(expected))
         {
-            handler.SslOptions.RemoteCertificateValidationCallback = (_, cert, _, _) =>
+            handler.SslOptions.RemoteCertificateValidationCallback = (_, cert, chain, errors) =>
             {
                 if (cert is null) return false;
-                return NormalizeThumbprint(Convert.ToHexString(cert.GetCertHash(System.Security.Cryptography.HashAlgorithmName.SHA256)))
-                       == expected;
+                // 指纹一致：放行（自签名中心）
+                var thumb = NormalizeThumbprint(Convert.ToHexString(
+                    cert.GetCertHash(System.Security.Cryptography.HashAlgorithmName.SHA256)));
+                if (thumb == expected) return true;
+                // 指纹不一致但系统信任链本身没问题（同事库/备用中心用别的证书）：交给系统判断，
+                // 避免「一个中心指纹杀掉全部跨库访问」。
+                return errors == System.Net.Security.SslPolicyErrors.None;
             };
         }
 

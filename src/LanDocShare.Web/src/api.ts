@@ -177,6 +177,8 @@ export interface AdminDashboard {
     hubPort: number;
     hubRosterPublic: boolean;
     hubPackageZipPath: string;
+    hubCertPath?: string;
+    hubCertPassword?: string;
     ocrScannedPdfs: boolean;
     idleOnlyHeavyConversion: boolean;
     acrobatToolDir: string;

@@ -107,8 +107,18 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
 
             foreach (var lib in Config.Libraries)
             {
-                if (lib.Scope is ShareScope.Lan or ShareScope.People)
+                // 复审第四轮 #4：旧的「仅指定同事(People)」是有意收窄到少数人的库，
+                // 直接升成「部门共享」= 向全中心名单开放摘要与表格，属于隐私回归。
+                // 这里一律先落为「仅本机自用」，由库主在界面里确认后再自行改成部门共享。
+                if (lib.Scope == ShareScope.People)
                 {
+                    lib.Scope = ShareScope.LocalOnly;
+                    MigrationNotice = $"原「仅指定同事共享」的库「{lib.Name}」已收紧为「仅本机自用」，请确认后再决定是否向部门共享。";
+                    changed = true;
+                }
+                else if (lib.Scope == ShareScope.Lan)
+                {
+                    // 「单位内网全员」在旧语义下本就是全内网开放，收敛为部门共享不扩大范围
                     lib.Scope = IsCurrentUserAdmin ? ShareScope.Department : ShareScope.LocalOnly;
                     changed = true;
                 }
@@ -254,6 +264,9 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
 
     /// <summary>最近一次花名册同步的异常说明（版本倒退被拒等），供界面提示。</summary>
     public string RosterSyncNote { get; private set; } = "";
+
+    /// <summary>旧配置迁移的一次性提示（如「仅指定同事」库被收紧为仅本机自用）。</summary>
+    public string MigrationNotice { get; private set; } = "";
 
     public DepartmentRosterSnapshot GetDepartmentRosterSnapshot()
     {
@@ -509,7 +522,12 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                     }
                     else if (!string.IsNullOrWhiteSpace(hubCertPath))
                     {
-                        HubCertError = $"已配置 LANDOC_HUB_CERT_PATH 但文件不存在：{hubCertPath}，登记中心回退为 HTTP。";
+                        // 复审第四轮 #1：配了 HTTPS 却静默回退 HTTP，等于让激活码继续明文过网。
+                        // 宁可让中心不启动，也不悄悄降级。
+                        HubCertError = $"登记中心证书加载失败（路径：{hubCertPath}），为避免降级为明文 HTTP，本次未启动中心。";
+                        ActiveHubPort = null;
+                        RuntimeStatusChanged?.Invoke();
+                        return;
                     }
                 }
                 var hub = RegistryHubServerHost.BuildHubApp(HubStore, () => Config, port, HubCertificate);

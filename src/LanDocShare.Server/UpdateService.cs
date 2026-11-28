@@ -261,8 +261,10 @@ public sealed class UpdateService
 
             var scriptPath = Path.Combine(updatesDir, "apply_update.ps1");
             var stagingDir = Path.Combine(updatesDir, $"staging-{safeVer}");
+            // 升级前把当前目录整体快照到这个备份目录，失败可直接回滚
+            var backupDir = Path.Combine(updatesDir, $"backup-{AppConstants.Version}-{DateTime.Now:yyyyMMddHHmmss}");
             var logPath = Path.Combine(updatesDir, "update.log");
-            var script = BuildUpdaterScript(Environment.ProcessId, zipPath, stagingDir, appDir, exePath, logPath);
+            var script = BuildUpdaterScript(Environment.ProcessId, zipPath, stagingDir, appDir, exePath, logPath, backupDir);
             await File.WriteAllTextAsync(scriptPath, script, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true), ct);
 
             var psi = new System.Diagnostics.ProcessStartInfo
@@ -337,7 +339,7 @@ public sealed class UpdateService
         return list;
     }
 
-    private static string BuildUpdaterScript(int pid, string zipPath, string stagingDir, string appDir, string exePath, string logPath)
+    private static string BuildUpdaterScript(int pid, string zipPath, string stagingDir, string appDir, string exePath, string logPath, string backupDir)
     {
         static string Esc(string s) => s.Replace("'", "''");
         return $$"""
@@ -367,7 +369,26 @@ public sealed class UpdateService
 
             if (Test-Path $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
             Expand-Archive -LiteralPath $zipPath -DestinationPath $staging -Force
-            Write-Log "Extracted update to staging. Copying to $appDir..."
+            if (-not (Test-Path (Join-Path $staging 'LanDocShare.exe'))) {
+                Write-Log "Staging missing LanDocShare.exe, abort."
+                Start-Process -FilePath $exePath -WorkingDirectory $appDir
+                exit 1
+            }
+
+            # 先整体快照当前版本，失败可回滚（复审报告发布项 1）
+            $backup = '{{Esc(backupDir)}}'
+            if (Test-Path $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $backup | Out-Null
+            try {
+                Copy-Item -Path (Join-Path $appDir '*') -Destination $backup -Recurse -Force
+                Write-Log "Snapshot current version to $backup"
+            } catch {
+                Write-Log "Snapshot failed: $($_.Exception.Message). Aborting update."
+                Start-Process -FilePath $exePath -WorkingDirectory $appDir
+                exit 1
+            }
+
+            Write-Log "Copying staged files to $appDir..."
 
             $copyFailed = $false
             for ($retry = 0; $retry -lt 5; $retry++) {
@@ -381,12 +402,45 @@ public sealed class UpdateService
                 }
             }
             if ($copyFailed) {
-                Write-Log "Failed to copy updated files."
-            } else {
-                Write-Log "Files updated successfully. Launching $exePath"
+                Write-Log "Copy failed, rolling back from snapshot."
+                try {
+                    Copy-Item -Path (Join-Path $backup '*') -Destination $appDir -Recurse -Force
+                    Write-Log "Rollback done."
+                } catch {
+                    Write-Log "Rollback failed: $($_.Exception.Message)"
+                }
+                Start-Process -FilePath $exePath -WorkingDirectory $appDir
+                exit 1
             }
 
-            Start-Process -FilePath $exePath -WorkingDirectory $appDir
+            Write-Log "Files copied. Starting new version for health check..."
+            $proc = Start-Process -FilePath $exePath -WorkingDirectory $appDir -PassThru
+            $healthy = $false
+            for ($i = 0; $i -lt 30; $i++) {
+                Start-Sleep -Seconds 1
+                if ($proc.HasExited) { break }
+                try {
+                    $resp = Invoke-WebRequest -Uri 'http://127.0.0.1:8766/api/health' -UseBasicParsing -TimeoutSec 2
+                    if ($resp.StatusCode -eq 200) { $healthy = $true; break }
+                } catch { }
+            }
+
+            if (-not $healthy) {
+                Write-Log "Health check failed, rolling back to previous version."
+                try { if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } } catch {}
+                Start-Sleep -Seconds 2
+                try {
+                    Copy-Item -Path (Join-Path $backup '*') -Destination $appDir -Recurse -Force
+                    Write-Log "Rollback done, relaunching previous version."
+                } catch {
+                    Write-Log "Rollback failed: $($_.Exception.Message)"
+                }
+                Start-Process -FilePath $exePath -WorkingDirectory $appDir
+                try { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+                exit 1
+            }
+
+            Write-Log "Update verified healthy. Snapshot kept at $backup"
             try { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue } catch {}
             """;
     }

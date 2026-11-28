@@ -135,6 +135,9 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         return (docs, name, building);
     }
 
+    /// <summary>最近一次单库扫描失败的原因（单库隔离，不影响其他库继续建库）。界面可提示。</summary>
+    public string LastScanError { get; private set; } = "";
+
     public void TriggerImmediateScanAll()
     {
         _abortCurrentRun = false;
@@ -349,63 +352,82 @@ public sealed class LibraryIndexingCoordinator : IDisposable
 
         while (!ct.IsCancellationRequested)
         {
-            var cfg = _getConfig();
-            bool forced = _forceImmediateRun;
-            _forceImmediateRun = false;
-            _abortCurrentRun = false;
-
-            if (!cfg.Paused)
+            // 兜底：任何未预期异常都不能让后台扫描线程永久退出（否则此后所有库都不再更新）
+            try
             {
-                // 1) 挂载已有知识库（MountedIndex）无需启动 Office/OCR，不受“空闲转换”限制，启动后立即在后台增量同步
-                foreach (var (_, idx) in _indices)
-                {
-                    if (_abortCurrentRun || ct.IsCancellationRequested) break;
-                    if (idx.Profile.Mode != LibraryMode.MountedIndex) continue;
-                    idx.RefreshMountedLibrary((done, total, curRel) =>
-                    {
-                        _progress[idx.Profile.Id] = new LibraryRuntimeProgress(
-                            idx.Profile.Id,
-                            "converting",
-                            total,
-                            done,
-                            done,
-                            Math.Max(0, total - done),
-                            0,
-                            0,
-                            0,
-                            0,
-                            DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
-                            curRel,
-                            $"正在无损同步已有知识库索引（{done}/{total}，原 index.db 0 改动）…");
-                        StateChanged?.Invoke();
-                    }, force: forced);
-                    RefreshSnapshotForLibrary(idx);
-                    StateChanged?.Invoke();
-                }
+                var cfg = _getConfig();
+                bool forced = _forceImmediateRun;
+                _forceImmediateRun = false;
+                _abortCurrentRun = false;
 
-                // 2) 自建库（SourceFolders）按空闲或强制策略执行重型转换
-                bool canRunHeavy = forced || !cfg.IdleOnlyHeavyConversion || SystemIdleDetector.IsUserIdleOrLocked(cfg.IdleMinutes);
-                if (canRunHeavy)
+                if (!cfg.Paused)
                 {
-                    int totalConverted = 0;
+                    // 1) 挂载已有知识库（MountedIndex）无需启动 Office/OCR，不受“空闲转换”限制，启动后立即在后台增量同步
                     foreach (var (_, idx) in _indices)
                     {
                         if (_abortCurrentRun || ct.IsCancellationRequested) break;
-                        if (idx.Profile.Mode == LibraryMode.MountedIndex) continue;
-                        totalConverted += RunSourceLibraryPass(idx, cfg, forced, ct);
+                        if (idx.Profile.Mode != LibraryMode.MountedIndex) continue;
+                        idx.RefreshMountedLibrary((done, total, curRel) =>
+                        {
+                            _progress[idx.Profile.Id] = new LibraryRuntimeProgress(
+                                idx.Profile.Id,
+                                "converting",
+                                total,
+                                done,
+                                done,
+                                Math.Max(0, total - done),
+                                0,
+                                0,
+                                0,
+                                0,
+                                DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                                curRel,
+                                $"正在无损同步已有知识库索引（{done}/{total}，原 index.db 0 改动）…");
+                            StateChanged?.Invoke();
+                        }, force: forced);
+                        RefreshSnapshotForLibrary(idx);
+                        StateChanged?.Invoke();
                     }
 
-                    if (forced)
+                    // 2) 自建库（SourceFolders）按空闲或强制策略执行重型转换
+                    bool canRunHeavy = forced || !cfg.IdleOnlyHeavyConversion || SystemIdleDetector.IsUserIdleOrLocked(cfg.IdleMinutes);
+                    if (canRunHeavy)
                     {
-                        NotificationRequested?.Invoke(totalConverted > 0
-                            ? $"已完成索引更新：新增/更新 {totalConverted} 篇文档"
-                            : (_abortCurrentRun ? "已停止建库，已收录文档照常可查" : "知识库已是最新，没有待转换的新文档"));
+                        int totalConverted = 0;
+                        foreach (var (_, idx) in _indices)
+                        {
+                            if (_abortCurrentRun || ct.IsCancellationRequested) break;
+                            if (idx.Profile.Mode == LibraryMode.MountedIndex) continue;
+                            // 单库故障必须隔离：一个库扫描抛异常不能让其余库和后台线程一起死掉
+                            try
+                            {
+                                totalConverted += RunSourceLibraryPass(idx, cfg, forced, ct);
+                            }
+                            catch (OperationCanceledException) { break; }
+                            catch (Exception ex)
+                            {
+                                LastScanError = $"{idx.Profile.Name}：{ex.GetType().Name} {ex.Message}";
+                            }
+                        }
+
+                        if (forced)
+                        {
+                            NotificationRequested?.Invoke(totalConverted > 0
+                                ? $"已完成索引更新：新增/更新 {totalConverted} 篇文档"
+                                : (_abortCurrentRun ? "已停止建库，已收录文档照常可查" : "知识库已是最新，没有待转换的新文档"));
+                        }
+                        StateChanged?.Invoke();
                     }
-                    StateChanged?.Invoke();
                 }
             }
+            catch (OperationCanceledException) { break; }
+            catch (Exception ex)
+            {
+                LastScanError = $"后台扫描异常：{ex.GetType().Name} {ex.Message}";
+            }
 
-            _wakeWorker.Wait(TimeSpan.FromSeconds(30), ct);
+            try { _wakeWorker.Wait(TimeSpan.FromSeconds(30), ct); }
+            catch (OperationCanceledException) { break; }
             _wakeWorker.Reset();
         }
     }
@@ -423,22 +445,31 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         {
             var relMd = relRaw + ".md";
             currentRelSet.Add(relMd);
-            FileInfo fi;
-            try { fi = new FileInfo(fullPath); }
-            catch { continue; }
-            double mtime = new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeSeconds();
+            // 文件在枚举与读取之间被改名/删除/独占是很常见的，任何一次异常都不能越过整轮扫描
+            long fileSize;
+            double mtime;
+            try
+            {
+                var fi = new FileInfo(fullPath);
+                fileSize = fi.Length;
+                mtime = new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeSeconds();
+            }
+            catch (FileNotFoundException) { continue; }
+            catch (DirectoryNotFoundException) { continue; }
+            catch (IOException) { continue; }
+            catch (UnauthorizedAccessException) { continue; }
 
-            if (known.TryGetValue(relMd, out var k) && k.Size == fi.Length && Math.Abs(k.Mtime - mtime) < 1.0 && !k.Withdrawn)
+            if (known.TryGetValue(relMd, out var k) && k.Size == fileSize && Math.Abs(k.Mtime - mtime) < 1.0 && !k.Withdrawn)
                 continue;
 
             if (!forced && failures.TryGetValue(relMd, out var f))
             {
                 if (f.Ignored) continue;
-                bool sameVer = f.Size == fi.Length && Math.Abs(f.Mtime - mtime) < 1.0;
+                bool sameVer = f.Size == fileSize && Math.Abs(f.Mtime - mtime) < 1.0;
                 if (sameVer || f.Attempts >= 3) continue;
             }
 
-            pending.Add((fullPath, relMd, Path.GetExtension(fullPath).ToLowerInvariant(), fi.Length, mtime));
+            pending.Add((fullPath, relMd, Path.GetExtension(fullPath).ToLowerInvariant(), fileSize, mtime));
         }
 
         idx.UpdateMissingAndWithdrawnFlags(currentRelSet, profile);
@@ -470,7 +501,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                 UpdateProgress(idx, "converting", converted, remaining, (int)(remaining * avgSec), Path.GetFileName(item.FullPath), "");
 
                 try
-                {
+            {
                     var md = ConvertSingleDocument(item.FullPath, item.Ext, cfg, ref writerCom, ref pptCom, ref pdfCom);
                     if (string.IsNullOrWhiteSpace(md))
                     {
@@ -618,7 +649,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             {
                 var dir = stack.Pop();
                 try
-                {
+            {
                     foreach (var sub in Directory.EnumerateDirectories(dir))
                     {
                         var dName = Path.GetFileName(sub);

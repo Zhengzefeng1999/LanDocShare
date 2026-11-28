@@ -8,7 +8,6 @@
     <ApplicationIcon>..\..\packaging\landoc.ico</ApplicationIcon>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <AssemblyName>LanDocShare</AssemblyName>
-    <Version>1.0.0</Version>
     <NoWarn>$(NoWarn);MSB3277</NoWarn>
   </PropertyGroup>
   <ItemGroup>

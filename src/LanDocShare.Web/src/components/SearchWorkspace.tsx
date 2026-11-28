@@ -826,11 +826,33 @@ export const SearchWorkspace: React.FC<Props> = ({
 
           {fedMeta && fedHits.length === 0 && !fedLoading && (
             <div className="space-y-3 py-12 text-center text-sm text-slate-500">
-              <p>
-                {fedMeta.strictUsed
-                  ? '没有文档同时包含你输入的全部关键词。'
-                  : '所有已授权在线库均未命中该词。建议调整关键词后再试。'}
-              </p>
+              {/* 区分「确实没命中」与「库没响应」：后者不能说成「没有匹配文档」 */}
+              {fedMeta.answered === 0 ? (
+                <>
+                  <p className="font-medium text-amber-600">
+                    已尝试检索 {fedMeta.queried} 个在线库，但全部未响应。
+                  </p>
+                  <p className="text-xs text-slate-400">
+                    这不代表没有匹配文档——可能是对方已关机、休眠或网络不通。请稍后重试。
+                  </p>
+                  {fedMeta.unreachable.length > 0 && (
+                    <p className="text-xs text-slate-400">未响应：{fedMeta.unreachable.join('、')}</p>
+                  )}
+                </>
+              ) : (
+                <>
+                  <p>
+                    {fedMeta.strictUsed
+                      ? '没有文档同时包含你输入的全部关键词。'
+                      : `已检索 ${fedMeta.answered} / ${fedMeta.queried} 个在线库，均未命中该词。建议调整关键词后再试。`}
+                  </p>
+                  {fedMeta.unreachable.length > 0 && (
+                    <p className="text-xs text-slate-400">
+                      另有 {fedMeta.unreachable.length} 个库未响应：{fedMeta.unreachable.join('、')}
+                    </p>
+                  )}
+                </>
+              )}
               {fedMeta.strictUsed && (
                 <button
                   type="button"

@@ -67,7 +67,11 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     });
   };
 
-  const inspectDbPath = async (dbPath: string) => {
+  // 记录「上一次自动探测填进来的 Markdown 路径」。
+  // 换库时只有它还能被自动清掉；用户手工选的路径不动，避免误删。
+  const autoFilledMdDirRef = React.useRef<string>('');
+
+  const inspectDbPath = async (dbPath: string, requestedFor?: string) => {
     if (!dbPath.trim()) {
       setDbInspect(null);
       return;
@@ -83,9 +87,25 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
         method: 'POST',
         body: JSON.stringify({ dbPath }),
       });
+      // 探测是异步的，期间用户可能又换了库：丢弃过期响应，避免把旧库的 markdown 目录写进新库
+      if (requestedFor !== undefined) {
+        let stale = false;
+        setEditing((prev) => {
+          stale = !prev || prev.mountedIndexDbPath !== requestedFor;
+          return prev;
+        });
+        if (stale) return;
+      }
       setDbInspect({ count: res.docCount, hint: res.hint, error: res.error });
-      if (res.ok && res.detectedMarkdownDir && editing && !editing.mountedMarkdownDir) {
-        setEditing((prev) => (prev ? { ...prev, mountedMarkdownDir: res.detectedMarkdownDir } : null));
+      if (res.ok && res.detectedMarkdownDir) {
+        setEditing((prev) => {
+          if (!prev) return null;
+          // 用户手工填过就尊重用户的选择，只有空值或上一次自动填的才覆盖
+          const cur = prev.mountedMarkdownDir;
+          if (cur && cur !== autoFilledMdDirRef.current) return prev;
+          autoFilledMdDirRef.current = res.detectedMarkdownDir;
+          return { ...prev, mountedMarkdownDir: res.detectedMarkdownDir };
+        });
       }
     } catch (err: any) {
       setDbInspect({ count: 0, hint: '', error: err.message });
@@ -104,14 +124,27 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
   const handleBrowseIndexDb = async () => {
     const picked = await pickNativePath('db', '选择已有的个人知识库 index.db / library.db 文件');
     if (picked && editing) {
-      setEditing({ ...editing, mountedIndexDbPath: picked });
-      inspectDbPath(picked);
+      // 换库时清掉上一次自动探测填入的 Markdown 路径（手工选的保留），
+      // 否则两个库有同名相对路径时会读到旧目录的正文/表格（复审报告第 7 项）
+      const prevAuto = autoFilledMdDirRef.current;
+      autoFilledMdDirRef.current = '';
+      setEditing((prev) =>
+        prev
+          ? {
+              ...prev,
+              mountedIndexDbPath: picked,
+              mountedMarkdownDir: prev.mountedMarkdownDir && prev.mountedMarkdownDir !== prevAuto ? prev.mountedMarkdownDir : '',
+            }
+          : null
+      );
+      inspectDbPath(picked, picked);
     }
   };
 
   const handleBrowseMarkdownDir = async () => {
     const picked = await pickNativePath('folder', '选择对应的 markdown 文件夹');
     if (picked && editing) {
+      autoFilledMdDirRef.current = ''; // 用户手工指定，后续换库不再自动覆盖
       setEditing({ ...editing, mountedMarkdownDir: picked });
     }
   };

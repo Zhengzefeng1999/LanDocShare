@@ -48,21 +48,39 @@ export const AuditPanel: React.FC<{
     zeroHitTerms: [],
   });
 
-  const load = (targetPage = page) => {
+  // 「已应用的筛选条件」：表单只改这里，load 只读这里。
+  // 之前 load 直接读表单状态，而 useEffect 依赖 [range, hitFilter, statusFilter]，
+  // 于是只改访问人/IP/关键词时不会重新请求；点重置清空表单但 range 本来就是 7d，
+  // 也不会触发刷新，结果和计数停在旧筛选上（复审报告体验项 2）。
+  const [applied, setApplied] = useState({
+    range: '7d',
+    hitFilter: 'all',
+    statusFilter: 'all',
+    fromDate: '',
+    toDate: '',
+    visitor: '',
+    ip: '',
+    q: '',
+  });
+
+  const load = (
+    targetPage = page,
+    cond: typeof applied = applied
+  ) => {
     const params = new URLSearchParams({
-      range,
+      range: cond.range,
       page: String(targetPage),
       pageSize: String(pageSize),
-      hit: hitFilter,
+      hit: cond.hitFilter,
     });
-    if (range === 'custom') {
-      if (fromDate) params.set('from', fromDate);
-      if (toDate) params.set('to', toDate);
+    if (cond.range === 'custom') {
+      if (cond.fromDate) params.set('from', cond.fromDate);
+      if (cond.toDate) params.set('to', cond.toDate);
     }
-    if (visitorFilter.trim()) params.set('visitor', visitorFilter.trim());
-    if (isAdmin && ipFilter.trim()) params.set('ip', ipFilter.trim());
-    if (queryFilter.trim()) params.set('q', queryFilter.trim());
-    if (isAdmin && statusFilter !== 'all') params.set('status', statusFilter);
+    if (cond.visitor.trim()) params.set('visitor', cond.visitor.trim());
+    if (isAdmin && cond.ip.trim()) params.set('ip', cond.ip.trim());
+    if (cond.q.trim()) params.set('q', cond.q.trim());
+    if (isAdmin && cond.statusFilter !== 'all') params.set('status', cond.statusFilter);
 
     apiFetch(`/api/v2/admin/audit?${params.toString()}`)
       .then((res) => setData(res))
@@ -70,8 +88,24 @@ export const AuditPanel: React.FC<{
   };
 
   useEffect(() => {
-    load(page);
-  }, [range, hitFilter, statusFilter, page, isAdmin]);
+    load(page, applied);
+  }, [applied, page, isAdmin]);
+
+  const applyFilters = (targetPage = 1) => {
+    const next = {
+      range,
+      hitFilter,
+      statusFilter,
+      fromDate,
+      toDate,
+      visitor: visitorFilter,
+      ip: ipFilter,
+      q: queryFilter,
+    };
+    setPage(targetPage);
+    setApplied(next);
+    load(targetPage, next);
+  };
 
   const resetFilters = () => {
     setRange('7d');
@@ -83,6 +117,10 @@ export const AuditPanel: React.FC<{
     setHitFilter('all');
     setStatusFilter('all');
     setPage(1);
+    // 关键：一并重置「已应用条件」，否则表单清了但请求仍用旧条件
+    const cleared = { range: '7d', hitFilter: 'all', statusFilter: 'all', fromDate: '', toDate: '', visitor: '', ip: '', q: '' };
+    setApplied(cleared);
+    load(1, cleared);
   };
 
   const quickAuthorizeIp = async (ip: string, suggestedName: string) => {
@@ -203,8 +241,7 @@ export const AuditPanel: React.FC<{
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            setPage(1);
-            load(1);
+            applyFilters(1);
           }}
           className="mb-4 grid grid-cols-1 gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 text-xs sm:grid-cols-2 lg:grid-cols-6 dark:border-zinc-800 dark:bg-zinc-800/40"
         >
@@ -421,27 +458,61 @@ export const SettingsAndFencePanel: React.FC<{
     setSaveError(null);
     setSaveWarnings([]);
     try {
+      // 只提交与本页初始值不同的字段。
+      // 整份提交会覆盖掉「系统托盘里刚改的开机自启」等外部改动（复审报告体验项 2）。
+      const patch: Record<string, unknown> = {};
+      const base = {
+        ownerName: cfg.ownerName || '',
+        department: cfg.department || '',
+        registryUrl: cfg.registryUrl || '',
+        backupRegistryUrlsText: (cfg.backupRegistryUrls || []).join(', '),
+        ocrScannedPdfs: cfg.ocrScannedPdfs,
+        idleOnlyHeavyConversion: cfg.idleOnlyHeavyConversion,
+        autostart: dashboard.autostartEnabled,
+        enableHubServer: cfg.enableHubServer,
+        hubPort: String(cfg.hubPort),
+        hubRosterPublic: cfg.hubRosterPublic,
+        allowIntranetHttpPairing: !!cfg.allowIntranetHttpPairing,
+        enforceIntranetOnly: cfg.fence.enforceIntranetOnly,
+        requireAnchorProbe: cfg.fence.requireAnchorProbe,
+        allowedCidrsText: cfg.fence.allowedIntranetCidrs.join(', '),
+        deniedCidrsText: cfg.fence.deniedCidrs.join(', '),
+      };
+      const cur = {
+        ownerName, department, registryUrl,
+        backupRegistryUrlsText: backupRegistryUrls,
+        ocrScannedPdfs: ocrScanned,
+        idleOnlyHeavyConversion: idleOnly,
+        autostart,
+        enableHubServer: enableHub,
+        hubPort: String(hubPort),
+        hubRosterPublic,
+        allowIntranetHttpPairing: allowHttpPairing,
+        enforceIntranetOnly: enforceIntranet,
+        requireAnchorProbe: requireAnchor,
+        allowedCidrsText: allowedCidrs,
+        deniedCidrsText: deniedCidrs,
+      };
+      for (const key of Object.keys(cur) as (keyof typeof cur)[]) {
+        if (cur[key] !== base[key]) patch[key] = cur[key];
+      }
+      const fencePatch: Record<string, unknown> = {};
+      for (const key of ['enforceIntranetOnly', 'requireAnchorProbe', 'allowedCidrsText', 'deniedCidrsText'] as const) {
+        if (key in patch) {
+          fencePatch[key] = patch[key];
+          delete patch[key];
+        }
+      }
+      if (Object.keys(fencePatch).length > 0) patch.fence = fencePatch;
+      if (patch.hubPort !== undefined) patch.hubPort = Number(patch.hubPort);
+      if (Object.keys(patch).length === 0) {
+        onNotify('没有需要保存的改动');
+        setSaving(false);
+        return;
+      }
       const result = await apiFetch<{ warnings?: string[] }>('/api/v2/admin/settings', {
         method: 'POST',
-        body: JSON.stringify({
-          ownerName,
-          department,
-          registryUrl,
-          backupRegistryUrlsText: backupRegistryUrls,
-          ocrScannedPdfs: ocrScanned,
-          idleOnlyHeavyConversion: idleOnly,
-          autostart,
-          enableHubServer: enableHub,
-          hubPort: Number(hubPort),
-          hubRosterPublic,
-          allowIntranetHttpPairing: allowHttpPairing,
-          fence: {
-            enforceIntranetOnly: enforceIntranet,
-            requireAnchorProbe: requireAnchor,
-            allowedCidrsText: allowedCidrs,
-            deniedCidrsText: deniedCidrs,
-          },
-        }),
+        body: JSON.stringify(patch),
       });
       setSaveWarnings(result.warnings ?? []);
       if (!result.warnings?.length) onNotify('设置已保存');

@@ -11,7 +11,11 @@ $wwwrootAssets = "$root\src\LanDocShare.Server\wwwroot\assets"
 if (Test-Path $wwwrootAssets) { Remove-Item $wwwrootAssets -Recurse -Force }
 Push-Location "$root\src\LanDocShare.Web"
 npm run build
+$npmExit = $LASTEXITCODE
 Pop-Location
+if ($npmExit -ne 0) { throw "前端构建失败（npm run build 退出码 $npmExit），已中止打包！" }
+$wwwrootIndex = "$root\src\LanDocShare.Server\wwwroot\index.html"
+if (-not (Test-Path $wwwrootIndex)) { throw "前端产物缺失：$wwwrootIndex 不存在，已中止打包！" }
 
 if (-not $SkipTests) {
     Write-Host "=== [2/4] 运行自动化测试套件 ===" -ForegroundColor Cyan
@@ -60,6 +64,12 @@ $manifest = @{
     size = $size
     released_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
     notes = @(
+        "修复：批量挂载中断后篇数正常但正文搜不到；现在 FTS 重建成功后才写同步标记，启动时自动检测并修复",
+        "修复：只改 Markdown 正文、源 index.db 未变时增量同步会漏更新",
+        "修复：单个库扫描异常会拖死整个后台扫描线程；现在按库隔离并继续处理其余库",
+        "一键更新支持回滚：升级前整体快照当前版本，拷贝失败或新版本健康检查不通过即自动还原",
+        "版本号统一：exe 文件属性与发布清单一致（此前为 1.0.0.0 / 1.1.2 不一致）",
+        "升级 SQLitePCLRaw 到 2.1.14，修复 GHSA-2m69-gcr7-jv3q 高危公告",
         "角色体系精简为「管理员 / 普通用户」两级（兼容历史超管账号），统一管理权限与界面口径",
         "移除冗余「工作区共享范围」总闸，统一按单库「部门共享 / 仅本机自用」+ 左上角暂停开关生效，消除歧义",
         "全员共享范围精简为「部门共享（中心名单全员互通）」与「仅本机自用」，彻底移除「仅指定同事」与「单位内网全员」",

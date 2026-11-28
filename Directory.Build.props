@@ -1,0 +1,12 @@
+<Project>
+  <!--
+    统一版本号：所有项目从这里继承，避免 exe 文件属性与 AppConstants.Version 不一致。
+    改版本时同步修改下面两处 + src/LanDocShare.Core/Models/AppModels.cs 的 AppConstants.Version
+    （VersionConsistencyTests 会在两者不一致时让测试失败）。
+  -->
+  <PropertyGroup>
+    <VersionPrefix>1.1.2</VersionPrefix>
+    <FileVersion>1.1.2.0</FileVersion>
+    <ProductVersion>1.1.2</ProductVersion>
+  </PropertyGroup>
+</Project>

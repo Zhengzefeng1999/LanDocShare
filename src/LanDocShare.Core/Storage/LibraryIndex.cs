@@ -284,6 +284,35 @@ public sealed class LibraryIndex : IDisposable
         }
     }
 
+    /// <summary>
+    /// Markdown 目录的轻量聚合签名：文件数 + 总字节 + 最新写入时间。
+    /// 源 index.db 未变、但职工改了 markdown 正文时，必须靠这段才能触发重新同步
+    /// （否则只比较 db 元数据会永远跳过，正文改动永远搜不到）。
+    /// </summary>
+    private static string ComputeMarkdownDirSignature(string mdDir)
+    {
+        if (string.IsNullOrWhiteSpace(mdDir) || !Directory.Exists(mdDir)) return "";
+        try
+        {
+            int count = 0;
+            long totalBytes = 0;
+            long newestTicks = 0;
+            foreach (var f in Directory.EnumerateFiles(mdDir, "*.md", SearchOption.AllDirectories))
+            {
+                var fi = new FileInfo(f);
+                count++;
+                totalBytes += fi.Length;
+                var t = fi.LastWriteTimeUtc.Ticks;
+                if (t > newestTicks) newestTicks = t;
+            }
+            return $"{count}|{totalBytes}|{newestTicks}";
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
     private static string ComputeExternalDbSignature(string extDbPath, string mdDir)
     {
         var fullDb = Path.GetFullPath(extDbPath);
@@ -315,7 +344,28 @@ public sealed class LibraryIndex : IDisposable
         }
 
         var fullMd = string.IsNullOrWhiteSpace(mdDir) ? "" : Path.GetFullPath(mdDir);
-        return $"{fullDb}|{dbInfo.Length}|{dbInfo.LastWriteTimeUtc.Ticks}|{changeCounter}|{versionValidFor}|{walLen}|{walTicks}|{walHeadHex}|{fullMd}";
+        return $"{fullDb}|{dbInfo.Length}|{dbInfo.LastWriteTimeUtc.Ticks}|{changeCounter}|{versionValidFor}|{walLen}|{walTicks}|{walHeadHex}|{fullMd}|{ComputeMarkdownDirSignature(fullMd)}";
+    }
+
+    /// <summary>
+    /// 校验 FTS 与 documents 行数是否一致；不一致（典型：扫库中断留下空 FTS）就地重建。
+    /// 只做一次 COUNT 比对，开销可忽略。
+    /// </summary>
+    private static void EnsureFtsHealthy(SqliteConnection dst, int docCount)
+    {
+        try
+        {
+            // 注意：documents_fts 是 content='documents' 的外部内容表，
+            // 直接 COUNT(*) 读的是 documents，永远相等，检测不出「FTS 为空」。
+            // 因此用 meta 里记录的「上次 FTS 就绪时的文档数」来判定。
+            var readyCount = Convert.ToInt32(ExecuteScalar(dst, "SELECT value FROM meta WHERE key = 'fts_doc_count'") ?? -1);
+            if (readyCount == docCount) return;
+            ExecuteNonQuery(dst, "INSERT INTO documents_fts(documents_fts) VALUES('rebuild');");
+            ExecuteNonQuery(dst,
+                "INSERT INTO meta (key, value) VALUES ('fts_doc_count', $v) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                ("$v", docCount.ToString()));
+        }
+        catch { }
     }
 
     private int SyncFromExternalDbAndMarkdown(string extDbPath, string mdDir, Action<int, int, string>? onProgress = null, bool force = false)
@@ -323,7 +373,15 @@ public sealed class LibraryIndex : IDisposable
         lock (_writeLock)
         {
             var currentSig = ComputeExternalDbSignature(extDbPath, mdDir);
+            var currentMdSig = ComputeMarkdownDirSignature(string.IsNullOrWhiteSpace(mdDir) ? "" : Path.GetFullPath(mdDir));
             using var dst = OpenPrimaryConnection(readOnly: false);
+
+            // 源 index.db 未变、但 markdown 正文被改过时，逐行的元数据 Diff（只比 db 里的 4 个字段）
+            // 会认为「没变」而 skip，导致新正文永远搜不到（复审报告第 6 项）。
+            // 这里单独记一份 md 目录签名，变化时强制重读正文，其余情况保持零磁盘读取的极速路径。
+            var savedMdSig = Convert.ToString(ExecuteScalar(dst, "SELECT value FROM meta WHERE key = 'mounted_md_sig'")) ?? "";
+            bool mdDirChanged = !string.IsNullOrEmpty(currentMdSig) &&
+                                !string.Equals(savedMdSig, currentMdSig, StringComparison.Ordinal);
 
             // 热启动极速通道：校验 SQLite 官方 change_counter + 文件长度/mtime + -wal 盐值，源库未发生任何改动时毫秒级就绪
             if (!force && !string.IsNullOrEmpty(currentSig))
@@ -333,7 +391,13 @@ public sealed class LibraryIndex : IDisposable
                 {
                     int cachedCount = Convert.ToInt32(ExecuteScalar(dst, "SELECT COUNT(*) FROM documents") ?? 0);
                     if (cachedCount > 0)
+                    {
+                        // 自愈：历史版本可能在「提交事务后、重建 FTS 前」被中断，
+                        // 留下 documents 有内容但 documents_fts 为空的病态库。
+                        // 这里用极廉价的计数比对发现并就地重建，避免「篇数正常、正文搜不到」。
+                        EnsureFtsHealthy(dst, cachedCount);
                         return cachedCount;
+                    }
                 }
             }
 
@@ -460,7 +524,7 @@ public sealed class LibraryIndex : IDisposable
                     // 增量元数据 Diff：若已有旁路记录且元数据未变，零磁盘读取、零正文重写；仅撤回状态变化时极速原地更新 withdrawn
                     if (!bulkRebuildMode && existing.TryGetValue(rel, out var cur))
                     {
-                        bool metaSame = cur.SourceMissing == 0
+                        bool metaSame = !mdDirChanged && cur.SourceMissing == 0
                             && string.Equals(cur.Title, title, StringComparison.Ordinal)
                             && string.Equals(cur.Ext, ext, StringComparison.Ordinal)
                             && string.Equals(cur.SourcePath, srcPath, StringComparison.Ordinal)
@@ -529,14 +593,12 @@ public sealed class LibraryIndex : IDisposable
                         onProgress?.Invoke(scanned, srcTotal, rel);
                 }
                 DeleteObsoleteMountedDocuments(dst, tx, obsolete);
-                if (!string.IsNullOrEmpty(currentSig))
-                {
-                    ExecuteNonQuery(dst, tx,
-                        "INSERT INTO meta (key, value) VALUES ('mounted_src_db_sig', $v) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                        ("$v", currentSig));
-                }
                 tx.Commit();
 
+                // 注意：mounted_src_db_sig 必须等 FTS 重建成功后才写！
+                // 若写在事务里，一旦在「事务已提交、FTS 尚未 rebuild」之间被中断，
+                // 重启时热启动快路径会因签名匹配 + 文档表非空而直接跳过同步，
+                // 结果篇数显示正常、正文却一律搜不到（复审报告第 5 项）。
                 if (bulkRebuildMode)
                 {
                     onProgress?.Invoke(srcTotal, srcTotal, "正在构建全文 trigram 倒排索引…");
@@ -548,6 +610,24 @@ public sealed class LibraryIndex : IDisposable
                         PRAGMA synchronous=NORMAL;
                         """);
                 }
+                // FTS 已就绪（或本次非批量模式，触发器已在事务中同步维护），此时才落签名
+                if (!string.IsNullOrEmpty(currentSig))
+                {
+                    ExecuteNonQuery(dst,
+                        "INSERT INTO meta (key, value) VALUES ('mounted_src_db_sig', $v) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        ("$v", currentSig));
+                }
+                if (!string.IsNullOrEmpty(currentMdSig))
+                {
+                    ExecuteNonQuery(dst,
+                        "INSERT INTO meta (key, value) VALUES ('mounted_md_sig', $v) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        ("$v", currentMdSig));
+                }
+                // 记录本次 FTS 已就绪的文档数，供下次热启动自愈比对
+                var finalCount = Convert.ToInt32(ExecuteScalar(dst, "SELECT COUNT(*) FROM documents") ?? 0);
+                ExecuteNonQuery(dst,
+                    "INSERT INTO meta (key, value) VALUES ('fts_doc_count', $v) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    ("$v", finalCount.ToString()));
             }
             finally
             {

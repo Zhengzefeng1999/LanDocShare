@@ -101,4 +101,38 @@ public sealed class MountRepairTests : IDisposable
         Assert.NotEmpty(second.Search("ZZZQQQ").Results);
         Assert.Empty(second.Search("旧正文").Results);
     }
+
+    [Fact]
+    public void FirstRunAfterUpgrade_DoesNotForceFullMarkdownRescan()
+    {
+        var src = CreateLegacyDb(3);
+        var md = Directory.CreateDirectory(Path.Combine(_root, "markdown")).FullName;
+        for (int i = 0; i < 3; i++)
+            File.WriteAllText(Path.Combine(md, $"doc{i}.md"), $"正文 {i}");
+
+        var profile = new LibraryProfile
+        {
+            Mode = LibraryMode.MountedIndex,
+            MountedIndexDbPath = src,
+            MountedMarkdownDir = md,
+            DataDir = Path.Combine(_root, "overlay")
+        };
+
+        using (var first = new LibraryIndex(profile))
+            Assert.Equal(3, first.Stats());
+
+        // 模拟「老版本升级上来」：抹掉 mounted_md_sig，只留 db 签名
+        var overlay = Path.Combine(_root, "overlay", "mounted_overlay.db");
+        SqliteConnection.ClearAllPools();
+        Exec(overlay, "DELETE FROM meta WHERE key = 'mounted_md_sig';");
+        SqliteConnection.ClearAllPools();
+
+        using var upgraded = new LibraryIndex(profile, deferInitialMountSync: true);
+        int progress = 0;
+        upgraded.RefreshMountedLibrary((_, _, _) => progress++, force: false);
+
+        // 首次升级不应触发全量重读（进度回调一次都不该有内容遍历）
+        Assert.Equal(0, progress);
+        Assert.Equal(3, upgraded.Stats());
+    }
 }

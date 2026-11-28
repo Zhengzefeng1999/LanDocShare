@@ -380,7 +380,10 @@ public sealed class LibraryIndex : IDisposable
             // 会认为「没变」而 skip，导致新正文永远搜不到（复审报告第 6 项）。
             // 这里单独记一份 md 目录签名，变化时强制重读正文，其余情况保持零磁盘读取的极速路径。
             var savedMdSig = Convert.ToString(ExecuteScalar(dst, "SELECT value FROM meta WHERE key = 'mounted_md_sig'")) ?? "";
-            bool mdDirChanged = !string.IsNullOrEmpty(currentMdSig) &&
+            // 首次升级到带 md 签名的版本时 savedMdSig 为空：此时只登记当前签名，不强制全量重读，
+            // 否则每个老用户升级后都要把上万篇文档重读一遍（实测 14k 篇要跑十几分钟）。
+            bool mdSigInitialized = !string.IsNullOrEmpty(savedMdSig);
+            bool mdDirChanged = mdSigInitialized && !string.IsNullOrEmpty(currentMdSig) &&
                                 !string.Equals(savedMdSig, currentMdSig, StringComparison.Ordinal);
 
             // 热启动极速通道：校验 SQLite 官方 change_counter + 文件长度/mtime + -wal 盐值，源库未发生任何改动时毫秒级就绪

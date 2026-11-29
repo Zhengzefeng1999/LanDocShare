@@ -54,8 +54,12 @@ public sealed class Round6Tests : IDisposable
         legacy.MountedMarkdownDirAutoFilled = true;
         Assert.Equal("Auto", legacy.MountedMarkdownDirSource);
 
+        // 复审第七轮 #5：兼容字段写 false 不再被判成 "Manual"（老配置无法区分「手选」与「没这个字段」），
+        // 只有显式赋 "Manual" 才算手工。
         legacy.MountedMarkdownDirAutoFilled = false;
-        Assert.Equal("Manual", legacy.MountedMarkdownDirSource);
+        Assert.Equal("Auto", legacy.MountedMarkdownDirSource);
+        legacy.MountedMarkdownDirSource = "Manual";
+        Assert.False(legacy.MountedMarkdownDirAutoFilled);
     }
 
     [Fact]

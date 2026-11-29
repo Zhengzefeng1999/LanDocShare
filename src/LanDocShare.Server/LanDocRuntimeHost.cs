@@ -522,6 +522,8 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             var json = System.Text.Json.JsonSerializer.Serialize(new
             {
                 version = AppConstants.Version,
+                // 更新脚本据此确认「就绪提示确实来自本次启动的进程」（复审第七轮 #1）
+                pid = Environment.ProcessId,
                 url,
                 hubUrl = ActiveHubPort is { } hp ? $"{(HubUsesHttps ? "https" : "http")}://127.0.0.1:{hp}" : "",
                 at = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
@@ -557,6 +559,35 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             if (_hubApp is not null && ActiveHubPort == port && HubHttpsMatchesConfig())
                 return;
 
+            // 复审第七轮 #4：先验证新证书能否加载，再决定是否停掉旧监听。
+            // 原实现先 Stop 再加载，填错路径/口令会直接把中心停掉，活动端口被清空。
+            if (!HubHttpsMatchesConfig())
+            {
+                try
+                {
+                    var probe = WorkspaceConfig.TryLoadHubCertificate(Config);
+                    if (probe is not null)
+                    {
+                        HubCertificate?.Dispose();
+                        HubCertificate = probe;
+                        HubCertError = "";
+                    }
+                    else if (HubCertificate is not null && string.IsNullOrWhiteSpace(Config.HubCertPath))
+                    {
+                        HubCertificate.Dispose();
+                        HubCertificate = null;
+                        HubCertError = "";
+                    }
+                }
+                catch (Exception ex)
+                {
+                    // 新证书不可用：保持现有监听不动，只记录原因
+                    HubCertError = $"登记中心证书加载失败（{ex.Message}），已保持原有监听不变。";
+                    RuntimeStatusChanged?.Invoke();
+                    return;
+                }
+            }
+
             _hubSyncCts?.Cancel();
             _hubSyncCts?.Dispose();
             _hubSyncCts = null;
@@ -569,10 +600,6 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
 
             try
             {
-                // 配置里换了证书路径/口令 → 丢弃旧证书重新加载
-                if (HubCertificate is not null && !HubHttpsMatchesConfig())
-                    HubCertificate = null;
-
                 if (HubCertificate is null)
                 {
                     // 只读配置：开机自启由 Explorer 拉起时进程环境可能还没带上环境变量，

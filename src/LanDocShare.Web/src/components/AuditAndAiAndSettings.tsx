@@ -38,6 +38,8 @@ export const AuditPanel: React.FC<{
     distinctVisitors: string[];
     deniedEvents: any[];
     zeroHitTerms: { query: string; missCount: number; lastAskedAt: string }[];
+    recordedTotal?: number;
+    pageableLimitReached?: boolean;
   }>({
     recentEvents: [],
     totalCount: 0,
@@ -397,7 +399,11 @@ export const AuditPanel: React.FC<{
         {/* 分页 */}
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500 dark:border-zinc-800">
           <span>
-            第 {page} / {totalPages} 页（每页 {pageSize} 条，共 {data.totalCount} 条）
+            第 {page} / {totalPages} 页（每页 {pageSize} 条，当前范围 {data.totalCount} 条
+            {data.recordedTotal && data.recordedTotal > data.totalCount
+              ? `，另有 ${data.recordedTotal - data.totalCount} 条较早记录未参与分页`
+              : ''}
+            ）
           </span>
           <div className="flex items-center gap-1.5">
             <button

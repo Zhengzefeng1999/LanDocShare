@@ -6,7 +6,7 @@ namespace LanDocShare.Core.Models;
 
 public static class AppConstants
 {
-    public const string Version = "1.2.11";
+    public const string Version = "1.2.12";
     public const int DefaultLibraryPort = 8766;
     public const int DefaultRegistryPort = 8767;
     public const int DefaultUdpDiscoveryPort = 48766;
@@ -304,11 +304,17 @@ public sealed class LibraryProfile
     /// </summary>
     public string MountedMarkdownDirSource { get; set; } = "";
 
-    /// <summary>兼容旧字段：等价于 MountedMarkdownDirSource == "Auto"。</summary>
+    /// <summary>
+    /// 兼容旧字段。注意（复审第七轮 #5）：false 不能一律当成 "Manual" ——
+    /// 老配置里 false 既可能是「用户手选」也可能是「根本没这个字段」，
+    /// 硬判成 Manual 会让换库时沿用旧目录。这里只在 true 时写 "Auto"，
+    /// 由服务端/前端在明确的用户动作后再写 "Manual"。
+    /// </summary>
+    [JsonIgnore]
     public bool MountedMarkdownDirAutoFilled
     {
         get => string.Equals(MountedMarkdownDirSource, "Auto", StringComparison.OrdinalIgnoreCase);
-        set => MountedMarkdownDirSource = value ? "Auto" : "Manual";
+        set { if (value) MountedMarkdownDirSource = "Auto"; }
     }
 
     public bool Enabled { get; set; } = true;

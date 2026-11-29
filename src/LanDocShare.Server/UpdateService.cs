@@ -370,6 +370,16 @@ public sealed class UpdateService
         var portsLiteral = "@(" + string.Join(",", probePorts.Distinct()) + ")";
         return $$"""
             $ErrorActionPreference = 'Stop'
+            # 兜底：脚本自身任何未捕获异常都尝试恢复并重启旧版，避免「文件已覆盖却没人启动」。
+            # （恢复函数在后面定义，这里用 Get-Command 判断可用性。）
+            trap {
+                try {
+                    $m = "UNCAUGHT: " + $_.Exception.Message
+                    if (Get-Command Write-Log -ErrorAction SilentlyContinue) { Write-Log $m }
+                    if (Get-Command Restore-Previous -ErrorAction SilentlyContinue) { Restore-Previous $m }
+                } catch { }
+                exit 1
+            }
             $targetPid = {{pid}}
             $zipPath = '{{Esc(zipPath)}}'
             $staging = '{{Esc(stagingDir)}}'
@@ -379,8 +389,13 @@ public sealed class UpdateService
             $targetVersion = '{{Esc(targetVersion)}}'
             $probePorts = {{portsLiteral}}
 
+            # 日志是尽力记录：写不进去绝不能打断升级/回滚（复审第七轮 #1）。
+            # 原实现受全局 ErrorActionPreference='Stop' 约束，日志目录不可写就会让脚本当场终止，
+            # 出现「文件已覆盖但新旧程序都没起来、也没回滚」的最坏情况。
             function Write-Log($msg) {
-                Add-Content -Path $logPath -Value ("[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] " + $msg) -Encoding UTF8
+                try {
+                    Add-Content -Path $logPath -Value ("[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] " + $msg) -Encoding UTF8 -ErrorAction SilentlyContinue
+                } catch { }
             }
 
             Write-Log "Waiting for PID $targetPid to exit..."
@@ -482,6 +497,7 @@ public sealed class UpdateService
             $readyFile = Join-Path $appDir '.landoc-ready'
             try { if (Test-Path $readyFile) { Remove-Item -LiteralPath $readyFile -Force } } catch { }
             $launchAt = Get-Date
+            $script:startedPid = 0
             # Start-Process 本身也会失败（exe 不是有效可执行文件 / 被占用），
             # 在 $ErrorActionPreference='Stop' 下会直接终止脚本、跳过回滚。
             # 真实端到端测试就踩到这条：坏包更新后程序起不来且没有自动恢复。
@@ -508,6 +524,10 @@ public sealed class UpdateService
                         # 只认本次启动之后写的标记，避免读到上一次的残留
                         if ((Get-Item -LiteralPath $readyFile).LastWriteTime -lt $launchAt.AddSeconds(-2)) { throw 'stale ready file' }
                         $info = Get-Content -LiteralPath $readyFile -Raw | ConvertFrom-Json
+                        # 必须来自本次启动的进程（PID 相符），避免读到上一次的残留
+                        if ($script:startedPid -gt 0 -and $info.pid -and "$($info.pid)" -ne "$($script:startedPid)") {
+                            throw ("ready file belongs to pid $($info.pid), not $($script:startedPid)")
+                        }
                         if ($info.version -eq $expectedVersion -and $info.url) {
                             try {
                                 $rj = Invoke-WebRequest -Uri ($info.url.TrimEnd('/') + '/api/health') -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop

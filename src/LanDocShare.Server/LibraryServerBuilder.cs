@@ -984,7 +984,10 @@ public static class LibraryServerBuilder
                     var (detMd, _, _, err) = LibraryIndex.InspectExistingIndexDb(dbPath);
                     if (err is not null)
                         return Results.Json(new { error = err }, statusCode: 400);
-                    if (string.IsNullOrEmpty(mdDir) && !string.IsNullOrEmpty(detMd))
+                    // 目录为空，或来源未知（旧配置）时重新探测：
+                    // 复审第七轮 #5 —— 老配置的目录无法判断是自动还是手选，换库时若沿用会指错目录
+                    var sourceKnown = !string.IsNullOrWhiteSpace(incoming.MountedMarkdownDirSource);
+                    if ((string.IsNullOrEmpty(mdDir) || !sourceKnown) && !string.IsNullOrEmpty(detMd))
                     {
                         incoming.MountedMarkdownDir = detMd!;
                         incoming.MountedMarkdownDirSource = "Auto";   // 服务端探测填入
@@ -1143,9 +1146,12 @@ public static class LibraryServerBuilder
                 try
                 {
                     host.ApplySettings(cfg);
-                    // 证书路径/口令变了：立刻按新配置重建中心监听（复审第五轮 #6）
-                    if (host.Config.EnableHubServer && host.ActiveHubPort is { } hubPortNow)
-                        _ = host.EnsureHubStateAsync(true, hubPortNow, ctx.RequestAborted);
+                    // 证书路径/口令变了：立刻按新配置重建中心监听（复审第五轮 #6）。
+                    // 复审第七轮 #4：不再要求「已有活动端口」——中心可能刚因证书错误停掉，
+                    // 此时用户只更正证书，也必须能从这次保存里恢复。
+                    if (host.Config.EnableHubServer)
+                        _ = host.EnsureHubStateAsync(true,
+                            host.ActiveHubPort ?? host.Config.HubPort, ctx.RequestAborted);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
@@ -1394,6 +1400,8 @@ public static class LibraryServerBuilder
                 recentEvents = pagedEvents,
                 totalCount = pageableTotal,
                 recordedTotal = totalSum,   // 各库真实总量（可能与可分页总数不同，界面可提示「仅显示最近 N 条」）
+                // 单库最多取 200 条，跨库合并后能翻到的范围受此限制（复审第七轮 #2）
+                pageableLimitReached = pageableTotal >= 200,
                 page,
                 pageSize,
                 distinctVisitors = visitorSet.OrderBy(v => v, StringComparer.OrdinalIgnoreCase).ToList(),

@@ -152,10 +152,15 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
           ? {
               ...prev,
               mountedIndexDbPath: picked,
-              mountedMarkdownDir: prev.mountedMarkdownDir && prev.mountedMarkdownDir !== prevAuto ? prev.mountedMarkdownDir : '',
-              mountedMarkdownDirAutoFilled: prev.mountedMarkdownDir && prev.mountedMarkdownDir !== prevAuto
-                ? !!prev.mountedMarkdownDirAutoFilled
-                : false,
+              // 只有「明确是手动选的」才保留；Auto 与历史未知都清空，由服务端重新探测
+              mountedMarkdownDir:
+                prev.mountedMarkdownDir &&
+                prev.mountedMarkdownDir !== prevAuto &&
+                (prev.mountedMarkdownDirSource || '') === 'Manual'
+                  ? prev.mountedMarkdownDir
+                  : '',
+              mountedMarkdownDirSource:
+                prev.mountedMarkdownDir && (prev.mountedMarkdownDirSource || '') === 'Manual' ? 'Manual' : '',
             }
           : null
       );

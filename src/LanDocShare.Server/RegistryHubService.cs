@@ -1855,7 +1855,9 @@ public static class RegistryHubServerHost
         {
             if (!GuardCidr(ctx, out _)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
             var host = ctx.Request.Host.Value;
-            var regUrl = string.IsNullOrWhiteSpace(host) ? $"http://127.0.0.1:{port}" : $"http://{host}";
+            // 跟随实际监听协议（复审第七轮 #4：原来写死 http://，中心上 HTTPS 后导出的 skill 连不上）
+            var scheme = certificate is not null ? "https" : "http";
+            var regUrl = string.IsNullOrWhiteSpace(host) ? $"{scheme}://127.0.0.1:{port}" : $"{scheme}://{host}";
             var zipBytes = BuildClientSkillZip(regUrl);
             return Results.File(zipBytes, "application/zip", "lan-lib-search.zip");
         });

@@ -58,12 +58,19 @@ Compress-Archive -Path "$pubDir\*" -DestinationPath $zipPath -Force
 $sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
 $size = (Get-Item $zipPath).Length
 $manifest = @{
-    version = "1.2.11"
+    version = "1.2.12"
     file = "LanDocShare.zip"
     sha256 = $sha
     size = $size
     released_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
     notes = @(
+        "修复：更新脚本的日志改为尽力记录，日志目录不可写不再打断升级与回滚；并加未捕获异常兜底恢复",
+        "修复：就绪确认校验进程 PID，避免读到上一次残留的 .landoc-ready",
+        "修复：审计多库分页按实际可取行数判断「下一页」，并显示该范围内还有多少条未参与分页",
+        "修复：挂载刷新在入口与提交前都检查取消，纯 Markdown 小批次也能停；纯 Markdown 也会上报进度",
+        "修复：中心换证书改为「先验证新证书再停旧监听」，填错不会把中心停掉；更正证书后可直接恢复",
+        "修复：中心 /skill.zip 导出地址跟随实际监听协议",
+        "修复：Markdown 目录来源为「历史未知」时换库会重新探测，不再沿用旧目录",
         "修复：更新脚本先清理就绪标记再启动，避免新版本写得快反被删掉导致健康版本被回滚；且只认本次启动后写的标记",
         "修复：备份目录创建失败也走统一回滚（此前原进程已退出，异常会让旧版再也不被拉起）",
         "修复：回滚只停本次启动的进程，不再按进程名误杀同机的独立登记中心",

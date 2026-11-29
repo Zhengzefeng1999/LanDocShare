@@ -262,8 +262,13 @@ public sealed class LibraryIndex : IDisposable
             var sourceVersion = Interlocked.Read(ref _mountedSourceVersion);
             try
             {
+                // 入口先看一次：小批次（<200 篇纯 Markdown）此前要等进入循环才检查，
+                // 已取消的令牌也会照常把整轮跑完（复审第七轮 #3）。
+                // 必须放在 try 内，才能走到下面的 OperationCanceledException 分支
+                // 把快照重新标为有效（否则界面会把已建好的索引显示成 0 篇）。
+                ct.ThrowIfCancellationRequested();
                 var count = string.IsNullOrEmpty(extDb)
-                    ? SyncMarkdownDirectoryOnly(MarkdownRootDir, force, ct)
+                    ? SyncMarkdownDirectoryOnly(MarkdownRootDir, force, ct, onProgress)
                     : SyncFromExternalDbAndMarkdown(extDb, MarkdownRootDir, onProgress, force, ct);
                 Interlocked.Exchange(ref _validatedMountVersion, sourceVersion);
                 _lastMountedSyncTick = Environment.TickCount64;
@@ -636,6 +641,9 @@ public sealed class LibraryIndex : IDisposable
                         onProgress?.Invoke(scanned, srcTotal, rel);
                     }
                 }
+                // 提交前最后一次检查：若取消发生在最后一批回调里（检查点在回调之前），
+                // 这里会把本轮整体丢弃，不会提交半截索引（复审第七轮 #3）
+                ct.ThrowIfCancellationRequested();
                 DeleteObsoleteMountedDocuments(dst, tx, obsolete);
                 // 关键（复审第四轮 #5）：事务提交前先把「FTS 未就绪」写进同一事务。
                 // 这样即使进程在「提交后、重建前」被杀，重启也一定走重建分支，
@@ -701,7 +709,8 @@ public sealed class LibraryIndex : IDisposable
         }
     }
 
-    private int SyncMarkdownDirectoryOnly(string mdDir, bool force = false, CancellationToken ct = default)
+    private int SyncMarkdownDirectoryOnly(string mdDir, bool force = false, CancellationToken ct = default,
+        Action<int, int, string>? onProgress = null)
     {
         if (string.IsNullOrWhiteSpace(mdDir) || !Directory.Exists(mdDir))
             throw new DirectoryNotFoundException("Markdown 目录不可访问。");
@@ -711,12 +720,14 @@ public sealed class LibraryIndex : IDisposable
             // 手动「立即刷新」(force=true) 必须真正重读正文：
             // 纯 Markdown 模式只比 大小 + 秒级 mtime，等长替换+保留时间戳会永久漏掉
             // （复审第五轮 #2）。增量按 _mountedSnapshotReady && !force 才算数。
-            SyncMarkdownFiles(dst, mdDir, _mountedSnapshotReady && !force, ct);
+            // 传入进度回调：纯 Markdown 挂载同样要能让工作台显示「停止扫描」
+            SyncMarkdownFiles(dst, mdDir, _mountedSnapshotReady && !force, ct, onProgress);
             return Convert.ToInt32(ExecuteScalar(dst, "SELECT COUNT(*) FROM documents") ?? 0);
         }
     }
 
-    private static void SyncMarkdownFiles(SqliteConnection dst, string mdDir, bool incremental, CancellationToken ct = default)
+    private static void SyncMarkdownFiles(SqliteConnection dst, string mdDir, bool incremental,
+        CancellationToken ct = default, Action<int, int, string>? onProgress = null)
     {
         var fullRoot = Path.GetFullPath(mdDir);
         var known = new Dictionary<string, (long Size, double Mtime)>(StringComparer.OrdinalIgnoreCase);
@@ -731,9 +742,10 @@ public sealed class LibraryIndex : IDisposable
         int seen = 0;
         foreach (var file in Directory.EnumerateFiles(fullRoot, "*.md", SearchOption.AllDirectories))
         {
-            // 纯 Markdown 分支也要能「停止扫描」（复审第六轮 #2）
-            if (++seen % 200 == 0) ct.ThrowIfCancellationRequested();
+            // 纯 Markdown 分支也要能「停止扫描」（复审第六轮 #2 / 第七轮 #3）
+            ct.ThrowIfCancellationRequested();
             var rel = NormalizeRelPath(Path.GetRelativePath(fullRoot, file));
+            if (++seen % 100 == 0) onProgress?.Invoke(seen, 0, rel);
             var stem = Path.GetFileNameWithoutExtension(rel);
             var innerExt = Path.GetExtension(stem).TrimStart('.');
             if (AppConstants.SkippedTableExtensions.Contains("." + innerExt)) continue;
@@ -753,6 +765,7 @@ public sealed class LibraryIndex : IDisposable
             if (!string.IsNullOrEmpty(innerExt)) stem = Path.GetFileNameWithoutExtension(stem);
             UpsertInternal(dst, rel, stem, string.IsNullOrEmpty(innerExt) ? "md" : innerExt, "", info.Length, mtime, body, CountTablesFast(body), null, tx);
         }
+        ct.ThrowIfCancellationRequested();   // 提交前再确认一次
         DeleteObsoleteMountedDocuments(dst, tx, known.Keys);
         tx.Commit();
     }

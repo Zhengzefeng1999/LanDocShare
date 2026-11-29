@@ -1,3 +1,4 @@
+using System.Net.Http;
 using System.Reflection;
 using System.Text.Json;
 using LanDocShare.Core.Discovery;
@@ -101,5 +102,33 @@ public sealed class FederationMergeTests : IDisposable
         var lib = Assert.Single(merged.Values);
         Assert.False(lib.Online);
         Assert.Equal("1.1.1", lib.Version);
+    }
+
+    [Fact]
+    public void PeerHttp_Can_Be_Obtained_Repeatedly_After_Use()
+    {
+        var cfg = new WorkspaceConfig
+        {
+            OwnerName = "郑泽锋",
+            EnableLanDiscovery = false,
+            RegistryUrl = "http://127.0.0.1:9",
+            Fence = new IntranetFenceConfig { EnforceIntranetOnly = false, AllowedIntranetCidrs = ["10.91.0.0/16"] }
+        };
+        using var fence = new IntranetFenceService(() => cfg);
+        var identity = NodeIdentityStore.LoadOrCreate(
+            Path.Combine(Path.GetTempPath(), $"landoc_peer_{Guid.NewGuid():N}"));
+        using var svc = new DiscoveryAndFederationService(
+            () => cfg, fence, identity, () => (8766, 0, "测试库"));
+
+        var m = typeof(DiscoveryAndFederationService)
+            .GetMethod("GetPeerHttp", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+        var first = (HttpClient)m.Invoke(svc, null)!;
+        // 模拟「已经用它发过一次请求」
+        try { _ = first.GetAsync("http://127.0.0.1:1/x").GetAwaiter().GetResult(); } catch { }
+
+        // 第二次获取不能再设置属性（否则 InvalidOperationException）
+        var second = Record.Exception(() => (HttpClient)m.Invoke(svc, null)!);
+        Assert.Null(second);
     }
 }

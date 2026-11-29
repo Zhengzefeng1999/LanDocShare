@@ -178,9 +178,11 @@ public sealed class DiscoveryAndFederationService : IDisposable
         {
             if (string.Equals(_httpPinnedFor, pinned, StringComparison.Ordinal)) return _http;
             var old = _http;
-            _http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(5), maxConnectionsPerServer: 32,
+            var fresh = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(5), maxConnectionsPerServer: 32,
                 allowAutoRedirect: false, pinnedCertSha256: pinned);
-            _http.MaxResponseContentBufferSize = 2_000_000;
+            // 只能在新建、尚未发请求时设置（发过请求后再改会抛 InvalidOperationException）
+            fresh.MaxResponseContentBufferSize = 2_000_000;
+            _http = fresh;
             _httpPinnedFor = pinned;
             // 旧 handler 不立刻 Dispose：可能还有在途请求，交给 GC 更稳妥
             _ = old;
@@ -197,9 +199,16 @@ public sealed class DiscoveryAndFederationService : IDisposable
     {
         lock (_peerHttpLock)
         {
-            _peerHttp ??= NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(5),
-                maxConnectionsPerServer: 32, allowAutoRedirect: false);
-            _peerHttp.MaxResponseContentBufferSize = 2_000_000;
+            if (_peerHttp is null)
+            {
+                _peerHttp = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(5),
+                    maxConnectionsPerServer: 32, allowAutoRedirect: false);
+                // 只能在「尚未发起任何请求」时设置：HttpClient 一旦发过请求，
+                // 再改 MaxResponseContentBufferSize 会抛 InvalidOperationException。
+                // 原实现每次调用都设一次，导致联合检索第 2 个库起全部报
+                // 「未响应 (InvalidOperationException)」（2026-11-29 现场截图）。
+                _peerHttp.MaxResponseContentBufferSize = 2_000_000;
+            }
             return _peerHttp;
         }
     }

@@ -58,12 +58,13 @@ Compress-Archive -Path "$pubDir\*" -DestinationPath $zipPath -Force
 $sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
 $size = (Get-Item $zipPath).Length
 $manifest = @{
-    version = "1.2.14"
+    version = "1.2.15"
     file = "LanDocShare.zip"
     sha256 = $sha
     size = $size
     released_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
     notes = @(
+        "修复：联合检索第 2 个库起全部报「未响应 (InvalidOperationException)」——HttpClient 发过请求后再设属性会抛异常",
         "修复：访客页不再提示已停用的「6 位配对码」，改为引导「走本人 LanDocShare 登录页用 Wi-Fi 激活码」或「让库主登记 IP」",
         "修复：/api/v2/auth/pair 端点下线（410），避免把「Wi-Fi 设备激活码」误填进配对框",
         "修复：更换挂载源库后会整体重建旁路索引（此前等长文档会留在旧正文，新词搜不到）",

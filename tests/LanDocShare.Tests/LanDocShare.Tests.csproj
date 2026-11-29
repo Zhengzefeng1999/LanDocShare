@@ -12,6 +12,10 @@
     <ProjectReference Include="..\..\src\LanDocShare.Core\LanDocShare.Core.csproj" />
     <ProjectReference Include="..\..\src\LanDocShare.Converters\LanDocShare.Converters.csproj" />
     <ProjectReference Include="..\..\src\LanDocShare.Server\LanDocShare.Server.csproj" />
+    <!-- 第十轮：Round10DesktopTests 直接引用桌面程序集里的纯函数类 WorkbenchNavigationPolicy。
+         以前靠反射从 Desktop 的 bin 构建产物里加载，但 dotnet test 只构建测试项目依赖到的项目，
+         Desktop 不在依赖链上 → 干净 clone 或 Release 配置下要么找不到 dll、要么加载到旧版本。 -->
+    <ProjectReference Include="..\..\src\LanDocShare.Desktop\LanDocShare.Desktop.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />

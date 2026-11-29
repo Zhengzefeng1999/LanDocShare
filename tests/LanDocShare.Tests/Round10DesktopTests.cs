@@ -5,35 +5,13 @@ namespace LanDocShare.Tests;
 
 /// <summary>
 /// 第十轮 web 分支：桌面工作台 WebView2 导航 / 外开策略（WorkbenchNavigationPolicy）的纯逻辑单测。
-/// tests 项目不引用 LanDocShare.Desktop（WinExe + WinForms + WebView2），也不改 csproj，
-/// 因此这里从解决方案构建产物里反射加载 LanDocShare.dll，只调用不依赖 UI 类型的静态纯函数。
-/// 跑法：先 dotnet build LanDocShare.sln（见分支说明），再 dotnet test --no-build。
+/// tests 项目通过 ProjectReference 引用 LanDocShare.Desktop，直接调用其中不依赖 UI 类型的静态纯函数
+/// （第十轮集成时改：原来靠反射从 Desktop 的 bin 构建产物里加载，但 dotnet test 只构建测试项目依赖链上的项目，
+/// Desktop 不在依赖链上 → Release 配置 / 干净 clone 下会加载到旧版本的 dll 或找不到文件，正式发包因此中止过一次）。
 /// </summary>
 public class Round10DesktopTests
 {
-    private const string PolicyTypeName = "LanDocShare.Desktop.WorkbenchNavigationPolicy";
-
-    private static Type LoadPolicyType()
-    {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "LanDocShare.sln")))
-            dir = dir.Parent;
-        Assert.True(dir is not null, "找不到解决方案根目录（LanDocShare.sln）");
-
-#if DEBUG
-        const string config = "Debug";
-#else
-        const string config = "Release";
-#endif
-        var dll = Path.Combine(dir!.FullName, "src", "LanDocShare.Desktop", "bin", config,
-            "net8.0-windows10.0.19041.0", "LanDocShare.dll");
-        Assert.True(File.Exists(dll), $"未找到桌面程序集 {dll}，请先 dotnet build LanDocShare.sln -c {config}");
-
-        var asm = Assembly.LoadFrom(dll);
-        var type = asm.GetType(PolicyTypeName, throwOnError: true);
-        Assert.NotNull(type);
-        return type!;
-    }
+    private static Type LoadPolicyType() => typeof(LanDocShare.Desktop.WorkbenchNavigationPolicy);
 
     private static bool IsAllowedWorkbenchUri(string url, int port)
     {

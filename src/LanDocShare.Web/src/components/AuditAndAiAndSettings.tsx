@@ -175,23 +175,6 @@ export const AuditPanel: React.FC<{
         </div>
         )}
 
-        {/* 普通用户：隐私说明 + 可见范围 */}
-        {!isAdmin && (
-          <div className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-              🔒 检索隐私说明
-            </h3>
-            <p className="mt-0.5 text-xs text-slate-500">
-              为了保护同事的检索隐私，这里只显示「别人明确指定只搜我这个库」的访问记录；
-              泛搜（同时搜了多个库）的记录只保留时间和命中数，访问人和查询词会隐藏。
-            </p>
-            <ul className="mt-2 space-y-1 text-xs text-slate-500">
-              <li>· 管理员可见访问人、来源 IP、查询词与被拦截记录</li>
-              <li>· 零命中热词榜涉及他人检索内容，仅管理员可见</li>
-            </ul>
-          </div>
-        )}
-
         {/* 被拦截的访问尝试（仅管理员/超级管理员可见） */}
         {isAdmin && (
           <div className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
@@ -228,14 +211,11 @@ export const AuditPanel: React.FC<{
       <div className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">实时检索访问流水</h3>
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+              {isAdmin ? '实时检索访问流水' : '我的库被访问情况'}
+            </h3>
             <p className="text-[11px] text-slate-400">
               系统自动仅保留最近 30 天访问记录 · 当前共 {data.totalCount} 条匹配记录
-              {!isAdmin && (data.maskedCount ?? 0) > 0 && (
-                <span className="ml-1 text-amber-600 dark:text-amber-500">
-                  （其中 {data.maskedCount} 条已按隐私规则隐藏访问人与查询词）
-                </span>
-              )}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -273,7 +253,9 @@ export const AuditPanel: React.FC<{
             e.preventDefault();
             applyFilters(1);
           }}
-          className="mb-4 grid grid-cols-1 gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 text-xs sm:grid-cols-2 lg:grid-cols-6 dark:border-zinc-800 dark:bg-zinc-800/40"
+          className={`mb-4 grid grid-cols-1 gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 text-xs sm:grid-cols-2 ${
+            isAdmin ? 'lg:grid-cols-6' : 'lg:grid-cols-3'
+          } dark:border-zinc-800 dark:bg-zinc-800/40`}
         >
           {range === 'custom' && (
             <div className="flex items-center gap-1.5 sm:col-span-2">
@@ -295,20 +277,22 @@ export const AuditPanel: React.FC<{
             </div>
           )}
 
-          <div>
-            <input
-              list="audit-visitors-list"
-              value={visitorFilter}
-              onChange={(e) => setVisitorFilter(e.target.value)}
-              placeholder="按访问人筛选…"
-              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-zinc-700 dark:bg-zinc-900"
-            />
-            <datalist id="audit-visitors-list">
-              {data.distinctVisitors.map((v) => (
-                <option key={v} value={v} />
-              ))}
-            </datalist>
-          </div>
+          {isAdmin && (
+            <div>
+              <input
+                list="audit-visitors-list"
+                value={visitorFilter}
+                onChange={(e) => setVisitorFilter(e.target.value)}
+                placeholder="按访问人筛选…"
+                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-zinc-700 dark:bg-zinc-900"
+              />
+              <datalist id="audit-visitors-list">
+                {data.distinctVisitors.map((v) => (
+                  <option key={v} value={v} />
+                ))}
+              </datalist>
+            </div>
+          )}
 
           {isAdmin && (
             <input
@@ -320,13 +304,15 @@ export const AuditPanel: React.FC<{
             />
           )}
 
-          <input
-            type="search"
-            value={queryFilter}
-            onChange={(e) => setQueryFilter(e.target.value)}
-            placeholder="按查询词 / 接口筛选…"
-            className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-zinc-700 dark:bg-zinc-900"
-          />
+          {isAdmin && (
+            <input
+              type="search"
+              value={queryFilter}
+              onChange={(e) => setQueryFilter(e.target.value)}
+              placeholder="按查询词 / 接口筛选…"
+              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-zinc-700 dark:bg-zinc-900"
+            />
+          )}
 
           <select
             aria-label="按命中数筛选"
@@ -382,9 +368,9 @@ export const AuditPanel: React.FC<{
             <thead>
               <tr className="border-b border-slate-200 text-slate-500 dark:border-zinc-800">
                 <th className="py-2 pr-3">时间</th>
-                <th className="px-3 py-2">访问人</th>
+                {isAdmin && <th className="px-3 py-2">访问人</th>}
                 {isAdmin && <th className="px-3 py-2">来源 IP</th>}
-                <th className="px-3 py-2">接口 / 查询词</th>
+                {isAdmin && <th className="px-3 py-2">接口 / 查询词</th>}
                 <th className="px-3 py-2">命中数</th>
                 <th className="py-2 pl-3">状态</th>
               </tr>
@@ -392,7 +378,7 @@ export const AuditPanel: React.FC<{
             <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
               {data.recentEvents.length === 0 && (
                 <tr>
-                  <td colSpan={isAdmin ? 6 : 5} className="py-8 text-center text-slate-400">
+                  <td colSpan={isAdmin ? 6 : 3} className="py-8 text-center text-slate-400">
                     当前筛选条件下暂无访问记录
                   </td>
                 </tr>
@@ -400,21 +386,22 @@ export const AuditPanel: React.FC<{
               {data.recentEvents.map((ev) => (
                 <tr key={ev.id}>
                   <td className="py-2 pr-3 font-mono whitespace-nowrap text-slate-400">{ev.ts}</td>
-                  <td className="px-3 py-2 font-medium text-slate-800 dark:text-zinc-200">{ev.name}</td>
+                  {isAdmin && (
+                    <td className="px-3 py-2 font-medium text-slate-800 dark:text-zinc-200">{ev.name}</td>
+                  )}
                   {isAdmin && <td className="px-3 py-2 font-mono text-slate-500">{ev.ip}</td>}
-                  <td className="px-3 py-2">
-                    {ev.query ? (
-                      <span>
-                        搜 <strong className="text-blue-600 dark:text-blue-400">“{ev.query}”</strong>
-                        {ev.dir ? ` (目录: ${ev.dir})` : ''}
-                      </span>
-                    ) : (
-                      <span className="font-mono text-slate-500">{ev.api}</span>
-                    )}
-                    {!isAdmin && !ev.query && ev.api === '/api/search' && (
-                      <span className="ml-1 text-[11px] text-slate-400">（查询词已隐藏）</span>
-                    )}
-                  </td>
+                  {isAdmin && (
+                    <td className="px-3 py-2">
+                      {ev.query ? (
+                        <span>
+                          搜 <strong className="text-blue-600 dark:text-blue-400">“{ev.query}”</strong>
+                          {ev.dir ? ` (目录: ${ev.dir})` : ''}
+                        </span>
+                      ) : (
+                        <span className="font-mono text-slate-500">{ev.api}</span>
+                      )}
+                    </td>
+                  )}
                   <td className="px-3 py-2 font-mono">{ev.count}</td>
                   <td className="py-2 pl-3">
                     <span className={ev.status < 400 ? 'text-emerald-600' : 'font-semibold text-rose-600'}>

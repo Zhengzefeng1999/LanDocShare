@@ -476,12 +476,33 @@ public sealed class UpdateService
                    VerifyReleaseSignature(releaseKeys, version, sha256, size, releaseSignature!, flavor);
         }
 
-        // 兼容模式：老安装不认识发版密钥，继续用中心身份公钥
-        return !string.IsNullOrWhiteSpace(identitySignature) &&
-               VerifyReleaseSignature(ResolveTrustedReleaseKeys(cfg), version, sha256, size, identitySignature!, flavor);
+        // 走到这里只可能是二进制里的内置发版公钥读不出来（构建出错）。
+        // 「用中心身份签名兜底」的兼容路径只存在于 1.2.25 及更早的老二进制里；这里必须拒绝而不是降级。
+        return false;
     }
 
     /// <summary>只含发版公钥的信任集（不含中心身份公钥），用于「发版签名优先」判定。</summary>
+    /// <summary>
+    /// 编进二进制的发版公钥（packaging/release_public_key.pem）。复审第十轮 C-2：以前「严格还是兼容」取决于
+    /// 机器上有没有发版公钥数据（workspace.json / exe 旁的 site_defaults.json），干净 clone 打出的包、
+    /// 或该文件被清理的安装会静默退回「中心公钥验签」。1.2.26 起每个二进制都自带这把钥匙，永远是严格模式；
+    /// 丢文件的结果是「验不过」，不是「降级」。轮换钥匙 = 新版本同时内置新旧两把。
+    /// </summary>
+    private static readonly Lazy<string?> EmbeddedReleasePublicKeyPem = new(() =>
+    {
+        try
+        {
+            using var stream = typeof(UpdateService).Assembly.GetManifestResourceStream("release_public_key.pem");
+            if (stream is null) return null;
+            using var reader = new StreamReader(stream, System.Text.Encoding.UTF8);
+            return reader.ReadToEnd().Trim();
+        }
+        catch
+        {
+            return null;
+        }
+    });
+
     private List<string> ResolveReleaseOnlyKeys(WorkspaceConfig cfg)
     {
         var keys = new List<string>();
@@ -491,6 +512,7 @@ public sealed class UpdateService
             if (v.Length == 0) return;
             if (!keys.Contains(v, StringComparer.Ordinal)) keys.Add(v);
         }
+        Add(EmbeddedReleasePublicKeyPem.Value);
         Add(cfg.Fence.PinnedReleasePublicKeyPem);
         Add(WorkspaceConfig.TryReadShippedReleasePublicKeyPem());
         return keys;

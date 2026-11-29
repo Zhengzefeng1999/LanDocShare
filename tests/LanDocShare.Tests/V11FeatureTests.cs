@@ -289,11 +289,19 @@ public sealed class V11FeatureTests : IDisposable
         }
         // 动态取一个必然高于当前版本的版本号，避免每次发版都要手改这个测试
         var newerVersion = (int.Parse(AppConstants.Version.Split('.')[0]) + 1) + ".0.0";
+        // 第十轮：1.2.26 起客户端只认发版签名（二进制内置发版公钥），清单必须带 release_signature；测试用自己的发版密钥对
+        var releaseKey = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "upd_release_id"));
+        var zipBytes = File.ReadAllBytes(zipPath);
+        var zipSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(zipBytes)).ToLowerInvariant();
         File.WriteAllText(Path.Combine(_root, "latest.json"), JsonSerializer.Serialize(new
         {
             version = newerVersion,
+            sha256 = zipSha,
+            size = zipBytes.Length,
+            flavor = "fx-dependent",
             released_at = "2026-11-28 12:00:00",
-            notes = new[] { "测试发版说明" }
+            notes = new[] { "测试发版说明" },
+            release_signature = releaseKey.SignReleaseManifest(newerVersion, zipSha, zipBytes.Length, "fx-dependent")
         }));
 
         var hubCfg = new WorkspaceConfig
@@ -308,11 +316,11 @@ public sealed class V11FeatureTests : IDisposable
         var clientCfg = new WorkspaceConfig
         {
             RegistryUrl = $"http://127.0.0.1:{hubPort}",
-            Fence = new IntranetFenceConfig { PinnedHubPublicKeyPem = hubId.PublicKeyPem }
+            Fence = new IntranetFenceConfig { PinnedHubPublicKeyPem = hubId.PublicKeyPem, PinnedReleasePublicKeyPem = releaseKey.PublicKeyPem }
         };
         var updater = new UpdateService(() => clientCfg);
         var status = await updater.CheckNowAsync();
-        Assert.True(status.HasUpdate);
+        Assert.True(status.HasUpdate, status.Error);
         Assert.Equal(newerVersion, status.LatestVersion);
         Assert.Single(status.Notes);
 

@@ -1,39 +1,92 @@
 ﻿param(
-    [switch]$SkipTests
+    [switch]$Local,               # 本地/开发构建：不签名、不做版本号防呆，产物放 distribution\local\，不动正式发布文件
+    [switch]$SkipTests,           # 跳过自动化测试（只允许与 -Local 一起用）
+    [string]$KeyDir = "D:\LanDocShare-release-key",   # 发版私钥目录（DPAPI 副本）
+    [string]$KeyFile = "",        # 离线签名：显式指定明文私钥 PEM（例如 U 盘上的文件），优先于 KeyDir
+    [switch]$AllowPlain,          # 允许回退使用私钥目录里的明文备份（不建议）
+    [string]$PublishStaged = "",  # 不重新构建：把指定暂存目录里【已签名】的包验签后发布
+    [string]$NotesFile = ""       # 可选：更新说明文本文件（每行一条，面向普通用户）
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-# ---- 防呆检查：版本号必须递增 ----
+$signTool = Join-Path $PSScriptRoot "release_key_tool.py"
+$pubKeyPath = Join-Path $PSScriptRoot "release_public_key.pem"
+$distDir = Join-Path $root "distribution"
+$stagingRoot = Join-Path $distDir "staging"
+$localDefaultsPath = Join-Path $PSScriptRoot "site_defaults.local.json"
+
+# ---- 版本号：三处必须一致（脚本字面量 / Directory.Build.props / AppConstants.Version）----
 # 踩过的坑（2026-11-29）：改完代码忘了升版本号，中心发布的版本号与已装机器相同，
 # 结果「已装机器永远看不到更新」，只能手工换包。这里硬拦：同一版本号不允许重新打包。
-$newVersion = "1.2.25"
-$distDir = Join-Path $root "distribution"
-$prevManifestPath = Join-Path $distDir "latest.json"
-$prevVersion = ""
-if (Test-Path $prevManifestPath) {
-    try {
-        $prevJson = Get-Content -LiteralPath $prevManifestPath -Raw
-        $prevVersion = ([string]($prevJson | ConvertFrom-Json).version).Trim()
-    } catch {
-        Write-Host "（未能读取上一次的 latest.json，跳过版本号检查）" -ForegroundColor DarkGray
-        $prevVersion = ""
-    }
-}
-if ($prevVersion -and $prevVersion -eq $newVersion) {
-    Write-Host ""
-    Write-Host "!! 版本号未递增：distribution\latest.json 里已经是 v$prevVersion" -ForegroundColor Red
-    Write-Host "   改了代码就必须升版本号，否则已装好的机器永远看不到「有新版本」。" -ForegroundColor Yellow
-    Write-Host "   请同步修改这三处后重跑：" -ForegroundColor Yellow
-    Write-Host "     - Directory.Build.props (VersionPrefix / FileVersion / ProductVersion)" -ForegroundColor Yellow
-    Write-Host "     - src/LanDocShare.Core/Models/AppModels.cs (AppConstants.Version)" -ForegroundColor Yellow
-    Write-Host "     - packaging/build-release.ps1 里的 `$newVersion" -ForegroundColor Yellow
-    throw "版本号 $newVersion 与上一次发布相同，已中止打包。"
+$newVersion = "1.2.26"
+$manifestVersion = "1.2.26"
+if ($manifestVersion -ne $newVersion) { throw "脚本内部版本号不一致：`$newVersion=$newVersion，清单 version=$manifestVersion" }
+$propsText = Get-Content -LiteralPath (Join-Path $root "Directory.Build.props") -Raw
+$mProps = [regex]::Match($propsText, '<VersionPrefix>\s*([0-9]+\.[0-9]+\.[0-9]+)\s*</VersionPrefix>')
+if (-not $mProps.Success) { throw "Directory.Build.props 里找不到 <VersionPrefix>" }
+$appModelsText = Get-Content -LiteralPath (Join-Path $root "src\LanDocShare.Core\Models\AppModels.cs") -Raw
+$mConst = [regex]::Match($appModelsText, 'AppConstants[\s\S]{0,400}?Version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"')
+if (-not $mConst.Success) { throw "src/LanDocShare.Core/Models/AppModels.cs 里找不到 AppConstants.Version" }
+if ($mProps.Groups[1].Value -ne $newVersion -or $mConst.Groups[1].Value -ne $newVersion) {
+    throw ("版本号三处不一致：build-release.ps1=$newVersion，Directory.Build.props={0}，AppConstants.Version={1}" -f $mProps.Groups[1].Value, $mConst.Groups[1].Value)
 }
 
-Write-Host "=== [1/4] 清理旧前端产物并构建 React + Tailwind 一体化工作台前端 ===" -ForegroundColor Cyan
+if ($SkipTests -and -not $Local) { throw "-SkipTests 只允许与 -Local 一起用：正式发布必须先跑完自动化测试。" }
+
+function Publish-Package([string]$zipSrc, [string]$manifestSrc) {
+    New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+    $zipDst = Join-Path $distDir "LanDocShare.zip"
+    $manifestDst = Join-Path $distDir "latest.json"
+    # 保留上一版，便于回退
+    if (Test-Path $manifestDst) { Copy-Item -LiteralPath $manifestDst -Destination (Join-Path $distDir "latest.prev.json") -Force }
+    if (Test-Path $zipDst) { Copy-Item -LiteralPath $zipDst -Destination (Join-Path $distDir "LanDocShare.prev.zip") -Force }
+    # 先落临时名再改名：任何一步失败都不会在正式目录里留下半截文件
+    Copy-Item -LiteralPath $zipSrc -Destination "$zipDst.new" -Force
+    Copy-Item -LiteralPath $manifestSrc -Destination "$manifestDst.new" -Force
+    Move-Item -LiteralPath "$zipDst.new" -Destination $zipDst -Force
+    Move-Item -LiteralPath "$manifestDst.new" -Destination $manifestDst -Force
+    Write-Host "已发布到 $distDir（上一版保留为 *.prev.*）" -ForegroundColor Green
+}
+
+# ---- 只发布：把离线签好名的暂存包校验后切换 ----
+if ($PublishStaged) {
+    if (-not (Test-Path -LiteralPath $PublishStaged)) { throw "暂存目录不存在：$PublishStaged" }
+    $staged = (Resolve-Path -LiteralPath $PublishStaged).Path
+    $sZip = Join-Path $staged "LanDocShare.zip"
+    $sManifest = Join-Path $staged "latest.json"
+    if (-not (Test-Path $sZip) -or -not (Test-Path $sManifest)) { throw "暂存目录里缺 LanDocShare.zip 或 latest.json：$staged" }
+    if (-not (Test-Path $pubKeyPath)) { throw "找不到发版公钥：$pubKeyPath" }
+    & python $signTool verify $sManifest --zip $sZip
+    if ($LASTEXITCODE -ne 0) { throw "暂存包验签失败（exit $LASTEXITCODE）：清单未签名 / 签名不对 / 与安装包不一致，拒绝发布。正式发布目录未被改动。" }
+    $sv = ([string]((Get-Content -LiteralPath $sManifest -Raw) | ConvertFrom-Json).version).Trim()
+    Publish-Package $sZip $sManifest
+    Write-Host "发布完成: v$sv" -ForegroundColor Green
+    return
+}
+
+# ---- 防呆：同一版本号不允许重新打包（-Local 不受限）----
+if (-not $Local) {
+    $prevManifestPath = Join-Path $distDir "latest.json"
+    if (Test-Path $prevManifestPath) {
+        $prevVersion = ""
+        try { $prevVersion = ([string]((Get-Content -LiteralPath $prevManifestPath -Raw) | ConvertFrom-Json).version).Trim() } catch { $prevVersion = "" }
+        if ($prevVersion -eq $newVersion) {
+            Write-Host ""
+            Write-Host "!! 版本号未递增：distribution\latest.json 里已经是 v$prevVersion" -ForegroundColor Red
+            Write-Host "   改了代码就必须升版本号，否则已装好的机器永远看不到「有新版本」。" -ForegroundColor Yellow
+            Write-Host "   请同步修改这三处后重跑：" -ForegroundColor Yellow
+            Write-Host "     - Directory.Build.props (VersionPrefix / FileVersion / ProductVersion)" -ForegroundColor Yellow
+            Write-Host "     - src/LanDocShare.Core/Models/AppModels.cs (AppConstants.Version)" -ForegroundColor Yellow
+            Write-Host "     - packaging/build-release.ps1 里的 `$newVersion 与清单 version" -ForegroundColor Yellow
+            throw "版本号 $newVersion 与上一次发布相同，已中止打包。"
+        }
+    }
+}
+
+Write-Host "=== [1/5] 清理旧前端产物并构建 React + Tailwind 一体化工作台前端 ===" -ForegroundColor Cyan
 $wwwrootAssets = "$root\src\LanDocShare.Server\wwwroot\assets"
 if (Test-Path $wwwrootAssets) { Remove-Item $wwwrootAssets -Recurse -Force }
 Push-Location "$root\src\LanDocShare.Web"
@@ -45,12 +98,14 @@ $wwwrootIndex = "$root\src\LanDocShare.Server\wwwroot\index.html"
 if (-not (Test-Path $wwwrootIndex)) { throw "前端产物缺失：$wwwrootIndex 不存在，已中止打包！" }
 
 if (-not $SkipTests) {
-    Write-Host "=== [2/4] 运行自动化测试套件 ===" -ForegroundColor Cyan
+    Write-Host "=== [2/5] 运行自动化测试套件 ===" -ForegroundColor Cyan
     dotnet test "$root\LanDocShare.sln" -c Release --nologo
-    if ($LASTEXITCODE -ne 0) { throw "自动化测试未通过，已中止打包！" }
+    if ($LASTEXITCODE -ne 0) { throw "自动化测试未通过，已中止打包！正式发布目录未被改动。" }
+} else {
+    Write-Host "=== [2/5] -Local -SkipTests：跳过自动化测试（不得用于正式发布）===" -ForegroundColor Yellow
 }
 
-Write-Host "=== [3/4] 发布 Windows x64 客户端包 ===" -ForegroundColor Cyan
+Write-Host "=== [3/5] 发布 Windows x64 客户端包（依赖系统 .NET 8 运行时，flavor = fx-dependent）===" -ForegroundColor Cyan
 $pubDir = "$root\publish\LanDocShare"
 if (Test-Path $pubDir) { Remove-Item $pubDir -Recurse -Force }
 dotnet publish "$root\src\LanDocShare.Desktop\LanDocShare.Desktop.csproj" `
@@ -60,100 +115,110 @@ dotnet publish "$root\src\LanDocShare.Desktop\LanDocShare.Desktop.csproj" `
     -p:PublishSingleFile=false `
     -o $pubDir `
     --nologo
-if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败！" }
+if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败！正式发布目录未被改动。" }
 
-Write-Host "=== [4/4] 清理发布目录里的 skill 并生成压缩包与 latest.json ===" -ForegroundColor Cyan
+Write-Host "=== [4/5] 预置中心信任配置 + 发版公钥 ===" -ForegroundColor Cyan
 # skill 已作为嵌入资源编进程序集，发布目录不再需要 skill 文件夹（普通用户用不到，徒增困惑）
 $pubSkill = Join-Path $pubDir "skill"
 if (Test-Path $pubSkill) { Remove-Item $pubSkill -Recurse -Force }
-$localDefaultsPath = Join-Path $PSScriptRoot "site_defaults.local.json"
+$siteDefaultsAbs = Join-Path $pubDir "site_defaults.json"
 if (Test-Path $localDefaultsPath) {
-    Copy-Item -LiteralPath $localDefaultsPath -Destination "$pubDir\site_defaults.json" -Force
+    Copy-Item -LiteralPath $localDefaultsPath -Destination $siteDefaultsAbs -Force
     Write-Host "已注入本地预置中心信任配置: $localDefaultsPath" -ForegroundColor DarkGray
-
-    # 发版公钥：优先读同目录 release_public_key.pem，其次读本地预置里的 release_public_key_pem。
-    # 拿不到就【不写】这个字段 —— 客户端因此回退用中心公钥验签（阶段1的兼容行为），
-    # 绝不能用中心公钥顶替，否则阶段3切签名时全部门会一起卡住。
-    $releasePubPath = Join-Path $PSScriptRoot "release_public_key.pem"
-    $releasePub = ""
-    if (Test-Path $releasePubPath) {
-        $releasePub = (Get-Content -LiteralPath $releasePubPath -Raw).Trim()
-    }
-    if ([string]::IsNullOrWhiteSpace($releasePub)) {
-        try {
-            $localCfg = Get-Content -LiteralPath $localDefaultsPath -Raw | ConvertFrom-Json
-            if ($localCfg.PSObject.Properties.Name -contains 'release_public_key_pem') {
-                $releasePub = ([string]$localCfg.release_public_key_pem).Trim()
-            }
-        } catch { }
-    }
-    $siteDefaultsAbs = Join-Path $pubDir "site_defaults.json"
-    $siteCfg = Get-Content -LiteralPath $siteDefaultsAbs -Raw | ConvertFrom-Json
-    if (-not [string]::IsNullOrWhiteSpace($releasePub)) {
-        $siteCfg | Add-Member -NotePropertyName release_public_key_pem -NotePropertyValue $releasePub -Force
-        Write-Host "已写入更新包发版公钥（阶段2/3 生效）" -ForegroundColor DarkGray
-    } else {
-        Write-Host "未提供发版公钥：本版客户端将回退用中心公钥验签（阶段1 预期行为）" -ForegroundColor Yellow
-    }
-    # 5.1 的 Set-Content 不认 utf8BOM（那是 7 的名字），统一用 .NET 写 UTF-8+BOM，两版都稳
-    $siteJson = $siteCfg | ConvertTo-Json -Depth 6
-    [System.IO.File]::WriteAllText($siteDefaultsAbs, $siteJson, (New-Object System.Text.UTF8Encoding($true)))
 } else {
-    $siteDefaults = @{
-        registry_url = ""
-        backup_registry_urls = @()
-        allow_intranet_http_pairing = $false
-    } | ConvertTo-Json -Depth 3
-    Set-Content -Path "$pubDir\site_defaults.json" -Value $siteDefaults -Encoding UTF8
+    # 5.1 的 Set-Content 不认 utf8BOM（那是 7 的名字），统一用 .NET 写 UTF-8+BOM，两版都稳
+    $siteDefaults = @{ registry_url = ""; backup_registry_urls = @(); allow_intranet_http_pairing = $false } | ConvertTo-Json -Depth 3
+    [System.IO.File]::WriteAllText($siteDefaultsAbs, $siteDefaults, (New-Object System.Text.UTF8Encoding($true)))
 }
+# 发版公钥：有没有 site_defaults.local.json 都必须写（复审第十轮 C-2）。
+# 以前它只在「有 site_defaults.local.json」的分支里注入，干净 clone 打出的包就没有发版公钥，
+# 客户端因此静默退回「中心公钥验签」——中心被入侵就能推恶意包。
+$releasePub = ""
+if (Test-Path $pubKeyPath) { $releasePub = (Get-Content -LiteralPath $pubKeyPath -Raw).Trim() }
+if ([string]::IsNullOrWhiteSpace($releasePub) -and (Test-Path $localDefaultsPath)) {
+    try {
+        $localCfg = Get-Content -LiteralPath $localDefaultsPath -Raw | ConvertFrom-Json
+        if ($localCfg.PSObject.Properties.Name -contains 'release_public_key_pem') { $releasePub = ([string]$localCfg.release_public_key_pem).Trim() }
+    } catch { }
+}
+if ([string]::IsNullOrWhiteSpace($releasePub)) {
+    $msg = "找不到发版公钥（packaging\release_public_key.pem）。v1.2.26 起客户端只认发版签名，没有公钥的包不能对外发布。"
+    if ($Local) { Write-Host "$msg（-Local 继续，仅供本机联调）" -ForegroundColor Yellow } else { throw $msg }
+}
+$siteCfg = Get-Content -LiteralPath $siteDefaultsAbs -Raw | ConvertFrom-Json
+if (-not [string]::IsNullOrWhiteSpace($releasePub)) {
+    $siteCfg | Add-Member -NotePropertyName release_public_key_pem -NotePropertyValue $releasePub -Force
+    Write-Host "已写入更新包发版公钥" -ForegroundColor DarkGray
+}
+$siteJson = $siteCfg | ConvertTo-Json -Depth 6
+[System.IO.File]::WriteAllText($siteDefaultsAbs, $siteJson, (New-Object System.Text.UTF8Encoding($true)))
 
-New-Item -ItemType Directory -Force -Path $distDir | Out-Null
-$zipPath = "$distDir\LanDocShare.zip"
+Write-Host "=== [5/5] 暂存目录里出包 + 签名 + 自检，最后才切换正式发布文件 ===" -ForegroundColor Cyan
+# 复审第十轮 R9-3：以前是「先覆盖正式 zip、再写清单、再签名」，签名失败就留下未签名的新清单，
+# 重跑又撞同版本号保护。现在整条流水线都在暂存目录里完成，验签通过后才动 distribution\。
+$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+$outDir = if ($Local) { Join-Path $distDir "local" } else { Join-Path $stagingRoot ("v$newVersion-$stamp") }
+New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+$zipPath = Join-Path $outDir "LanDocShare.zip"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 Compress-Archive -Path "$pubDir\*" -DestinationPath $zipPath -Force
 
-$newVersion = "1.2.22"
-
 $sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
 $size = (Get-Item $zipPath).Length
+$notes = @()
+if ($NotesFile -and (Test-Path $NotesFile)) {
+    $notes = @(Get-Content -LiteralPath $NotesFile -Encoding UTF8 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
+} else {
+    # 面向普通用户的更新说明：只写「这次修了什么、要不要动」，历史流水在 CHANGELOG.md
+    $notes = @(
+        "安全加固：建索引时不再运行文档里的宏、不自动取回外部链接；带宏的旧版文档会被跳过并在失败清单里说明",
+        "安全加固：只有本机工作台能管理本机知识库，其它程序不能冒充；扫描件识别换了新的 PDF 引擎",
+        "登记中心：用固定 IP 登录的账号是只读身份，需要管理功能请向管理员要激活码绑定设备",
+        "审计页能看到 AI 助手和联合检索的查询记录；修复多库审计第一页不能翻页、只改库名可能换掉正文目录等问题"
+    )
+}
 $manifest = @{
-    version = "1.2.25"
+    version = "1.2.26"
     file = "LanDocShare.zip"
     sha256 = $sha
     size = $size
+    # 发布形态（第十轮 T9）：进签名串。依赖系统 .NET 的标准包是 fx-dependent；便携版不进更新通道
+    flavor = "fx-dependent"
     released_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
-    # 面向普通用户的更新说明：只写「这次修了什么、要不要动」，历史流水在 CHANGELOG.md
-    notes = @(
-        "更新包改用独立的发版签名校验，中心机器被入侵也推不动恶意更新",
-        "审计页面按账号角色显示对应内容",
-        "AI 助手查询结果里自己的库优先显示"
-    )
+    notes = $notes
     platform = "windows-x64"
 } | ConvertTo-Json -Depth 4
-Set-Content -Path "$distDir\latest.json" -Value $manifest -Encoding UTF8
+$manifestPath = Join-Path $outDir "latest.json"
+[System.IO.File]::WriteAllText($manifestPath, $manifest, (New-Object System.Text.UTF8Encoding($true)))
 
-# ---- 阶段2/3：用发版私钥给清单签名 ----
-# 私钥不在本机时（例如在另一台保管密钥的机器上），跳过并提示，
-# 此时中心会退回「用自己身份私钥签」（阶段1 行为），不会让已装机器升不了。
-$signTool = Join-Path $PSScriptRoot "release_key_tool.py"
-$keyDir = "D:\LanDocShare-release-key"
-if ((Test-Path $signTool) -and (Test-Path (Join-Path $keyDir "release_private_key.dpapi"))) {
-    Write-Host "用发版私钥签署发布清单…" -ForegroundColor Cyan
-    & python $signTool --keydir $keyDir sign (Join-Path $distDir "latest.json")
-    if ($LASTEXITCODE -ne 0) { throw "清单签名失败（exit $LASTEXITCODE），已中止打包！" }
-} else {
-    Write-Host "本机没有发版私钥：清单不带发版签名，中心将用自身身份私钥签（阶段1 行为）" -ForegroundColor Yellow
+if ($Local) {
+    Write-Host ""
+    Write-Host "本地构建完成（未签名，不得对外发布）: $zipPath" -ForegroundColor Yellow
+    Write-Host "  sha256=$sha  size=$size" -ForegroundColor DarkGray
+    return
 }
 
-# ---- 打包后自检：清单与实际 zip 必须一致 ----
-# 踩过的坑（2026-11-29）：脚本在「压缩完 zip 之后、写清单之前」抛异常，
-# 结果磁盘上留了一个「新 zip + 旧清单」，中心照旧对外发版，
-# 客户端下载后校验必然失败。这里做最后一道校验。
-$checkManifest = Get-Content -LiteralPath (Join-Path $distDir "latest.json") -Raw | ConvertFrom-Json
-$checkSha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
-if ($checkManifest.sha256 -ne $checkSha -or [long]$checkManifest.size -ne (Get-Item $zipPath).Length) {
-    throw "打包后自检失败：latest.json 与 LanDocShare.zip 不一致（清单 $($checkManifest.sha256) / 实际 $checkSha）。"
+# ---- 签名：发版私钥不在本机就中止（1.2.26 起客户端只认发版签名，未签名清单会让所有人升不了）----
+$signArgs = @("--keydir", $KeyDir, "sign", $manifestPath)
+if ($KeyFile) { $signArgs += @("--key-file", $KeyFile) }
+if ($AllowPlain) { $signArgs += "--allow-plain" }
+& python $signTool @signArgs
+$signExit = $LASTEXITCODE
+if ($signExit -ne 0) {
+    Write-Host ""
+    Write-Host "!! 清单没有签上名，正式发布目录未被改动。两种做法：" -ForegroundColor Red
+    Write-Host "   ① 在保管发版私钥的那台机器上构建；或插上存有私钥的介质后加 -KeyFile <私钥.pem> 重跑" -ForegroundColor Yellow
+    Write-Host "   ② 两步离线签名：把暂存目录 $outDir 拷到离线机器，执行" -ForegroundColor Yellow
+    Write-Host "        python packaging\release_key_tool.py --key-file <私钥.pem> sign latest.json" -ForegroundColor Yellow
+    Write-Host "      再把签好的目录拷回来，执行  powershell -ExecutionPolicy Bypass -File packaging\build-release.ps1 -PublishStaged <该目录>" -ForegroundColor Yellow
+    throw "清单签名失败（exit $signExit），已中止打包！"
 }
-Write-Host "自检通过：latest.json 与实际安装包一致" -ForegroundColor DarkGray
 
-Write-Host "发布完成: $zipPath ($([Math]::Round($size / 1MB, 2)) MB, sha256=$sha)" -ForegroundColor Green
+# ---- 打包后自检：签名必须能用发版公钥验过，且清单与实际 zip 一致 ----
+& python $signTool verify $manifestPath --zip $zipPath
+if ($LASTEXITCODE -ne 0) { throw "打包后自检失败（exit $LASTEXITCODE）：签名不正确，或 latest.json 与 LanDocShare.zip 不一致。正式发布目录未被改动。" }
+Write-Host "自检通过：清单签名有效，latest.json 与实际安装包一致" -ForegroundColor DarkGray
+
+Publish-Package $zipPath $manifestPath
+Write-Host "发布完成: v$newVersion ($([Math]::Round($size / 1MB, 2)) MB, sha256=$sha)" -ForegroundColor Green
+Write-Host "暂存目录: $outDir" -ForegroundColor DarkGray

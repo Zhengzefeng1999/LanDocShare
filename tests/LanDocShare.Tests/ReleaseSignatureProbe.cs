@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using LanDocShare.Core.Models;
 using LanDocShare.Core.Security;
+using LanDocShare.Server;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -138,20 +139,30 @@ public class ReleaseSignatureProbe
     }
 
     [Fact]
-    public void 阶段1或2的老清单_没有发版签名时仍走中心签名()
+    public void 二进制内置发版公钥_没有发版签名的清单一律不接受_不再降级()
     {
         var hub = NewKeyPair();
         const string ver = "1.2.22";
         const string sha = "020c9dc83d782da28085c1bbf03be9b4b478a1904d8878d33e002aed51a0ece7";
         const long size = 15045192;
 
-        // 客户端还没有发版公钥（阶段1/2 装的老版本）
+        // 第十轮 C-2：机器上没有任何发版公钥数据（workspace.json 没钉、exe 旁没有 site_defaults.json）——
+        // 以前会静默退回「中心公钥验签」；现在 1.2.26 起每个二进制都自带发版公钥，必须是严格模式
         var (svc, cfg) = BuildService(hub.Pub, null);
         var hubSig = Sign(hub.Priv, ver, sha, size);
 
-        Assert.True(VerifyAny(svc, cfg, ver, sha, size, hubSig, null));
+        Assert.False(VerifyAny(svc, cfg, ver, sha, size, hubSig, null));
+        Assert.False(VerifyAny(svc, cfg, ver, sha, size, hubSig, ""));
         Assert.False(VerifyAny(svc, cfg, ver, sha, size, null, null));
-        _out.WriteLine("阶段1/2 老清单（无发版签名）仍可用中心签名验过 → 老机器不会被卡死 ✅");
+        _out.WriteLine("没有发版签名的清单 → 拒绝（文件丢失不会降级成中心验签）✅");
+
+        // 内置的就是仓库里那把发版公钥（指纹以 fa2583cc 开头，与 CHANGELOG / 保管说明一致）
+        var embedded = ((System.Lazy<string?>)typeof(UpdateService)
+            .GetField("EmbeddedReleasePublicKeyPem", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+            .GetValue(null)!).Value;
+        Assert.False(string.IsNullOrWhiteSpace(embedded));
+        Assert.StartsWith("fa2583cc13c885f5", NodeIdentityStore.PublicKeyFingerprint(embedded));
+        _out.WriteLine($"内置发版公钥指纹 {NodeIdentityStore.PublicKeyFingerprint(embedded)[..16]}…");
     }
 
     [Fact]

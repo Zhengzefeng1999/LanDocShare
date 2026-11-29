@@ -43,12 +43,15 @@ Get-ChildItem -Path $pubDir -Directory |
 $pubSkill2 = Join-Path $pubDir "skill"
 if (Test-Path $pubSkill2) { Remove-Item $pubSkill2 -Recurse -Force }
 
-# 发版公钥（供客户端校验更新包）。打包机上有就注入，没有就不写这个字段
-# （客户端回退用中心公钥验签，不会让老机器卡死）。
+# 发版公钥（供客户端校验更新包）。复审第十轮 C-2：v1.2.26 起客户端只认发版签名，
+# 便携包里没有这把公钥的机器做不了更新——找不到就直接中止，不再静默略过。
 $releasePubPath = Join-Path $PSScriptRoot "release_public_key.pem"
-$releasePubPem = ""
-if (Test-Path $releasePubPath) {
-    $releasePubPem = (Get-Content -LiteralPath $releasePubPath -Raw).Trim()
+if (-not (Test-Path $releasePubPath)) {
+    throw "找不到发版公钥：$releasePubPath（v1.2.26 起客户端只认发版签名，便携包必须带公钥）"
+}
+$releasePubPem = (Get-Content -LiteralPath $releasePubPath -Raw).Trim()
+if ([string]::IsNullOrWhiteSpace($releasePubPem)) {
+    throw "发版公钥文件是空的：$releasePubPath"
 }
 
 $localDefaults = Join-Path $PSScriptRoot "site_defaults.local.json"
@@ -61,8 +64,6 @@ if (Test-Path $localDefaults) {
     if (-not [string]::IsNullOrWhiteSpace($releasePubPem)) {
         $siteCfg | Add-Member -NotePropertyName release_public_key_pem -NotePropertyValue $releasePubPem -Force
         Write-Host "已写入更新包发版公钥" -ForegroundColor DarkGray
-    } else {
-        Write-Host "未提供发版公钥：本包将回退用中心公钥验签" -ForegroundColor Yellow
     }
     $siteJson = $siteCfg | ConvertTo-Json -Depth 6
     [System.IO.File]::WriteAllText($siteAbs, $siteJson, (New-Object System.Text.UTF8Encoding($true)))

@@ -16,6 +16,11 @@
     <ProjectReference Include="..\LanDocShare.Converters\LanDocShare.Converters.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <!-- 第十轮 C-2：发版公钥编进二进制——不再因为机器上缺 site_defaults.json / 配置而退回「中心公钥验签」。
+         轮换钥匙 = 新版本同时内置新旧两把（把旧公钥另存一份放在 packaging/ 下并在此追加）。 -->
+    <EmbeddedResource Include="..\..\packaging\release_public_key.pem" LogicalName="release_public_key.pem" />
+  </ItemGroup>
+  <ItemGroup>
     <!-- 第十轮：让回归测试直接测 internal 的纯函数（Host/Origin 判定、路径校验、清单形态判定），不必走反射 -->
     <InternalsVisibleTo Include="LanDocShare.Tests" />
   </ItemGroup>

@@ -15,4 +15,8 @@
     <ProjectReference Include="..\LanDocShare.Core\LanDocShare.Core.csproj" />
     <ProjectReference Include="..\LanDocShare.Converters\LanDocShare.Converters.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- 第十轮：让回归测试直接测 internal 的纯函数（Host/Origin 判定、路径校验、清单形态判定），不必走反射 -->
+    <InternalsVisibleTo Include="LanDocShare.Tests" />
+  </ItemGroup>
 </Project>

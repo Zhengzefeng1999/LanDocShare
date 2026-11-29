@@ -10,6 +10,10 @@ namespace LanDocShare.Server;
 public sealed class UpdateService
 {
     private const long MaxPackageBytes = 200 * 1024 * 1024;
+    // 复审第十轮 T7（C-10）：ZIP 预检上限，防 zip bomb
+    internal const int MaxZipEntries = 2000;
+    internal const long MaxZipTotalUncompressed = 400L * 1024 * 1024;
+    internal const long MaxZipEntryUncompressed = 150L * 1024 * 1024;
     private readonly Func<WorkspaceConfig> _getConfig;
     private readonly Func<NodeIdentityStore?> _getLocalHubIdentity;
     private readonly Action? _requestShutdown;
@@ -74,12 +78,14 @@ public sealed class UpdateService
         long size,
         IReadOnlyList<string>? notes,
         string? signature,
-        string? releaseSignature = null)
+        string? releaseSignature = null,
+        string? flavor = null)
     {
         if (string.IsNullOrWhiteSpace(version)) return;
         var cfg = _getConfig();
+        var fl = (flavor ?? "").Trim().ToLowerInvariant();
         bool validManifest = !string.IsNullOrWhiteSpace(sha256) && size > 0 &&
-                             VerifyAnySignature(cfg, version, sha256!, size, signature, releaseSignature);
+                             VerifyAnySignature(cfg, version, sha256!, size, signature, releaseSignature, fl);
         if (!validManifest) return;
 
         bool hasUpdate = SemVerHelper.Compare(version, AppConstants.Version) > 0;
@@ -115,7 +121,8 @@ public sealed class UpdateService
         {
             try
             {
-                var manifest = await FetchManifestAsync(regUrl, ct);
+                var fetched = await FetchManifestAsync(regUrl, ct);
+                var manifest = fetched.Manifest;
                 if (manifest is null || !manifest.Available)
                 {
                     lastErr = "中心尚未发布可更新安装包";
@@ -128,13 +135,14 @@ public sealed class UpdateService
                     continue;
                 }
 
-                if (!VerifyAnySignature(cfg, manifest.Version, manifest.Sha256, manifest.Size, manifest.Signature, manifest.ReleaseSignature))
+                if (!VerifyAnySignature(cfg, manifest.Version, manifest.Sha256, manifest.Size, manifest.Signature, manifest.ReleaseSignature, fetched.Flavor))
                 {
                     lastErr = "登记中心更新清单签名校验失败";
                     continue;
                 }
 
                 bool hasUpdate = SemVerHelper.Compare(manifest.Version, AppConstants.Version) > 0;
+                var flavorCheck = CheckFlavorCompat(fetched.Flavor, IsSelfContained(AppContext.BaseDirectory));
                 lock (_stateLock)
                 {
                     _status.LatestVersion = manifest.Version;
@@ -144,7 +152,9 @@ public sealed class UpdateService
                     _status.Sha256 = manifest.Sha256;
                     _status.ReleasedAt = manifest.ReleasedAt;
                     _status.CheckedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-                    _status.Error = "";
+                    // 形态不匹配时不下发「有更新」，错误栏给出手动更新提示（复审第十轮 T8）
+                    _status.HasUpdate = hasUpdate && flavorCheck.Ok;
+                    _status.Error = hasUpdate && !flavorCheck.Ok ? flavorCheck.Message : "";
                 }
                 return CurrentStatus;
             }
@@ -189,17 +199,19 @@ public sealed class UpdateService
 
             string? chosenHub = null;
             ReleaseManifestDto? manifest = null;
+            string manifestFlavor = "";
             string fetchErr = "";
             foreach (var regUrl in candidates)
             {
                 try
                 {
-                    var m = await FetchManifestAsync(regUrl, ct);
+                    var (m, fl) = await FetchManifestAsync(regUrl, ct);
                     if (m is not null && m.Available &&
-                        VerifyAnySignature(cfg, m.Version, m.Sha256, m.Size, m.Signature, m.ReleaseSignature))
+                        VerifyAnySignature(cfg, m.Version, m.Sha256, m.Size, m.Signature, m.ReleaseSignature, fl))
                     {
                         chosenHub = regUrl;
                         manifest = m;
+                        manifestFlavor = fl;
                         break;
                     }
                 }
@@ -217,6 +229,16 @@ public sealed class UpdateService
 
             if (manifest.Size <= 0 || manifest.Size > MaxPackageBytes)
                 return FailApply("更新包大小超出安全限制。");
+
+            // 复审第十轮 T8（C-6）：发布形态（fx-dependent / self-contained）必须与本机安装形态一致，否则在下载前就拒绝
+            var flavorCheck = CheckFlavorCompat(manifestFlavor, IsSelfContained(AppContext.BaseDirectory));
+            if (!flavorCheck.Ok)
+                return FailApply(flavorCheck.Message);
+
+            var appDir = AppContext.BaseDirectory.TrimEnd('\\', '/');
+            var exePath = Path.Combine(appDir, "LanDocShare.exe");
+            if (!File.Exists(exePath))
+                return FailApply("当前运行环境为开发/非标准安装目录，请直接下载新安装包手动解压覆盖。");
 
             var updatesDir = Path.Combine(WorkspaceConfig.DefaultAppDataDir(), "updates");
             Directory.CreateDirectory(updatesDir);
@@ -256,10 +278,13 @@ public sealed class UpdateService
                 return FailApply("更新包 SHA-256 校验未通过，文件可能损坏或被篡改。");
             }
 
-            // 校验 ZIP 结构：拒绝路径穿越并确认包含主程序 LanDocShare.exe
+            // 校验 ZIP 结构：拒绝路径穿越并确认包含主程序 LanDocShare.exe；条目数/解压总量/单条上限（复审第十轮 C-10，防 zip bomb）
             bool hasExe = false;
             using (var za = ZipFile.OpenRead(zipPath))
             {
+                if (za.Entries.Count > MaxZipEntries)
+                    return FailApply($"更新包条目数超过 {MaxZipEntries} 个上限，已拒绝安装。");
+                long totalUncompressed = 0;
                 foreach (var entry in za.Entries)
                 {
                     var norm = entry.FullName.Replace('\\', '/');
@@ -267,15 +292,15 @@ public sealed class UpdateService
                         return FailApply("更新包存在非法相对路径，已拒绝安装。");
                     if (norm.Equals("LanDocShare.exe", StringComparison.OrdinalIgnoreCase))
                         hasExe = true;
+                    if (entry.Length > MaxZipEntryUncompressed)
+                        return FailApply($"更新包内 {norm} 解压后超过 150 MB 上限，已拒绝安装。");
+                    totalUncompressed += entry.Length;
+                    if (totalUncompressed > MaxZipTotalUncompressed)
+                        return FailApply("更新包解压后总大小超过 400 MB 上限，已拒绝安装。");
                 }
             }
             if (!hasExe)
                 return FailApply("更新包中未包含 LanDocShare.exe 主程序。");
-
-            var appDir = AppContext.BaseDirectory.TrimEnd('\\', '/');
-            var exePath = Path.Combine(appDir, "LanDocShare.exe");
-            if (!File.Exists(exePath))
-                return FailApply("当前运行环境为开发/非标准安装目录，请直接下载新安装包手动解压覆盖。");
 
             var scriptPath = Path.Combine(updatesDir, "apply_update.ps1");
             var stagingDir = Path.Combine(updatesDir, $"staging-{safeVer}");
@@ -290,7 +315,7 @@ public sealed class UpdateService
             if (probeCfg.HubPort > 0) probePorts.Add(probeCfg.HubPort);
             foreach (var extra in new[] { 8766, 8767 }) if (!probePorts.Contains(extra)) probePorts.Add(extra);
             var script = BuildUpdaterScript(Environment.ProcessId, zipPath, stagingDir, appDir, exePath, logPath, backupDir,
-                targetVersion, probePorts);
+                targetVersion, probePorts, actualSha);
             await File.WriteAllTextAsync(scriptPath, script, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true), ct);
 
             var psi = new System.Diagnostics.ProcessStartInfo
@@ -333,13 +358,50 @@ public sealed class UpdateService
         return (false, msg);
     }
 
-    private async Task<ReleaseManifestDto?> FetchManifestAsync(string regUrl, CancellationToken ct)
+    private async Task<(ReleaseManifestDto? Manifest, string Flavor)> FetchManifestAsync(string regUrl, CancellationToken ct)
     {
         using var req = new HttpRequestMessage(HttpMethod.Get, $"{regUrl}/api/update");
         using var resp = await GetHttp().SendAsync(req, ct);
-        if (!resp.IsSuccessStatusCode) return null;
+        if (!resp.IsSuccessStatusCode) return (null, "");
         var json = await resp.Content.ReadAsStringAsync(ct);
-        return JsonSerializer.Deserialize<ReleaseManifestDto>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+        var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+        var manifest = JsonSerializer.Deserialize<ReleaseManifestDto>(json, options);
+        if (manifest is null) return (null, "");
+        // flavor 由 pack/hub 分支写入清单（ReleaseManifestDto 不在本分支名下，这里单独读取；缺省 = 老中心 = 空串）
+        string flavor = "";
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("flavor", out var fEl) && fEl.ValueKind == JsonValueKind.String)
+                flavor = fEl.GetString() ?? "";
+        }
+        catch (JsonException) { }
+        return (manifest, flavor.Trim());
+    }
+
+    /// <summary>自身安装形态：目录里带 coreclr.dll / hostpolicy.dll 即 self-contained（便携版），否则依赖框架。</summary>
+    internal static bool IsSelfContained(string baseDirectory)
+        => File.Exists(Path.Combine(baseDirectory, "coreclr.dll")) || File.Exists(Path.Combine(baseDirectory, "hostpolicy.dll"));
+
+    /// <summary>
+    /// 复审第十轮 T8（C-6）：清单 flavor 与自身形态必须一致；
+    /// flavor 为空（老中心）时仅当自身不是 self-contained 才继续（便携版不能被 framework-dependent 包覆盖）。
+    /// </summary>
+    internal static (bool Ok, string Message) CheckFlavorCompat(string? flavor, bool selfContained)
+    {
+        var fl = (flavor ?? "").Trim().ToLowerInvariant();
+        if (fl.Length == 0)
+        {
+            // 老中心不写 flavor：依赖框架的安装照旧；便携版不能冒险被 framework-dependent 包覆盖
+            return selfContained
+                ? (false, "当前为便携版（self-contained），登记中心未提供发布形态信息，无法安全自动更新；请到 Releases 下载便携版手动覆盖。")
+                : (true, "");
+        }
+        if (!NodeIdentityStore.IsValidReleaseFlavor(fl) || (fl != "fx-dependent" && fl != "self-contained"))
+            return (false, $"更新清单的发布形态（flavor）无效：{fl}，已拒绝自动更新。");
+        if ((fl == "self-contained") != selfContained)
+            return (false, $"此更新包（{fl}）与当前安装形态不匹配，请到 Releases 下载对应版本手动覆盖。");
+        return (true, "");
     }
 
     /// <summary>
@@ -369,18 +431,21 @@ public sealed class UpdateService
         return keys;
     }
 
-    private static bool VerifyReleaseSignature(List<string> keys, string version, string sha256, long size, string signature)
+    private static bool VerifyReleaseSignature(List<string> keys, string version, string sha256, long size, string signature, string flavor)
     {
         foreach (var key in keys)
         {
-            if (NodeIdentityStore.VerifyReleaseManifest(key, version, sha256, size, signature))
+            if (NodeIdentityStore.VerifyReleaseManifest(key, version, sha256, size, signature, flavor))
+                return true;
+            // 兼容：老中心/老发版工具不把 flavor 签进规范串（flavor 只是形态提示，包内容由 sha256 锁定）
+            if (!string.IsNullOrWhiteSpace(flavor) && NodeIdentityStore.VerifyReleaseManifest(key, version, sha256, size, signature, ""))
                 return true;
         }
         return false;
     }
 
-    private bool VerifyReleaseSignature(WorkspaceConfig cfg, string version, string sha256, long size, string signature)
-        => VerifyReleaseSignature(ResolveTrustedReleaseKeys(cfg), version, sha256, size, signature);
+    private bool VerifyReleaseSignature(WorkspaceConfig cfg, string version, string sha256, long size, string signature, string flavor)
+        => VerifyReleaseSignature(ResolveTrustedReleaseKeys(cfg), version, sha256, size, signature, flavor);
 
     /// <summary>
     /// 校验一份清单。
@@ -400,19 +465,20 @@ public sealed class UpdateService
         string sha256,
         long size,
         string? identitySignature,
-        string? releaseSignature)
+        string? releaseSignature,
+        string flavor = "")
     {
         var releaseKeys = ResolveReleaseOnlyKeys(cfg);
         if (releaseKeys.Count > 0)
         {
             // 严格模式：只认发版签名
             return !string.IsNullOrWhiteSpace(releaseSignature) &&
-                   VerifyReleaseSignature(releaseKeys, version, sha256, size, releaseSignature!);
+                   VerifyReleaseSignature(releaseKeys, version, sha256, size, releaseSignature!, flavor);
         }
 
         // 兼容模式：老安装不认识发版密钥，继续用中心身份公钥
         return !string.IsNullOrWhiteSpace(identitySignature) &&
-               VerifyReleaseSignature(ResolveTrustedReleaseKeys(cfg), version, sha256, size, identitySignature!);
+               VerifyReleaseSignature(ResolveTrustedReleaseKeys(cfg), version, sha256, size, identitySignature!, flavor);
     }
 
     /// <summary>只含发版公钥的信任集（不含中心身份公钥），用于「发版签名优先」判定。</summary>
@@ -445,10 +511,12 @@ public sealed class UpdateService
     }
 
     private static string BuildUpdaterScript(int pid, string zipPath, string stagingDir, string appDir, string exePath,
-        string logPath, string backupDir, string targetVersion, IReadOnlyList<int> probePorts)
+        string logPath, string backupDir, string targetVersion, IReadOnlyList<int> probePorts, string zipSha256 = "")
     {
         static string Esc(string s) => s.Replace("'", "''");
         var portsLiteral = "@(" + string.Join(",", probePorts.Distinct()) + ")";
+        var expectedSha = (zipSha256 ?? "").Trim().ToLowerInvariant();
+        var expectedShaLiteral = expectedSha.Length == 0 ? "" : Esc(expectedSha);
         return $$"""
             $ErrorActionPreference = 'Stop'
             # 兜底：脚本自身任何未捕获异常都尝试恢复并重启旧版，避免「文件已覆盖却没人启动」。
@@ -469,6 +537,8 @@ public sealed class UpdateService
             $logPath = '{{Esc(logPath)}}'
             $targetVersion = '{{Esc(targetVersion)}}'
             $probePorts = {{portsLiteral}}
+            # 复审第十轮 C-9：解压前重算 zip 的 sha256（C# 校验到脚本解压之间有 TOCTOU 窗口）
+            $expectedSha = '{{expectedShaLiteral}}'
 
             # 日志是尽力记录：写不进去绝不能打断升级/回滚（复审第七轮 #1）。
             # 原实现受全局 ErrorActionPreference='Stop' 约束，日志目录不可写就会让脚本当场终止，
@@ -487,13 +557,39 @@ public sealed class UpdateService
             }
             $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
             if ($proc) {
-                try { Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue } catch {}
-                Start-Sleep -Seconds 1
+                # 复审第十轮 C-13：强杀前确认该 PID 仍是目标 exe（防 30s 内 PID 被复用误杀无关进程）
+                $isTarget = $false
+                try {
+                    $procPath = $null
+                    try { $procPath = (Get-Process -Id $targetPid -ErrorAction Stop).Path } catch { }
+                    if ($procPath -and [string]::Equals($procPath, $exePath, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $isTarget = $true
+                    } elseif (-not $procPath -and $proc.ProcessName -ieq [System.IO.Path]::GetFileNameWithoutExtension($exePath)) {
+                        $isTarget = $true   # 读不到 Path（权限）时退回进程名比对
+                    }
+                } catch { }
+                if ($isTarget) {
+                    try { Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue } catch {}
+                    Start-Sleep -Seconds 1
+                } else {
+                    Write-Log "PID $targetPid is no longer the target process; skip force-kill."
+                }
             }
 
             # 统一恢复出口：无论解包/复制/启动在哪一步失败，都回到旧版本
             $backup = '{{Esc(backupDir)}}'
+            $appDirFull = [System.IO.Path]::GetFullPath($appDir).TrimEnd([char]92, [char]47)
+            $backupFull = [System.IO.Path]::GetFullPath($backup).TrimEnd([char]92, [char]47)
             $script:startedPid = 0
+            # 相对路径：先做不区分大小写的前缀比对再 Substring，绝不因异常跳过整个拷回（复审第十轮 C-5）
+            function Get-RelPath([string]$rootFull, [string]$fullName) {
+                if ([string]::IsNullOrEmpty($fullName)) { return $null }
+                if ($fullName.Length -gt $rootFull.Length -and
+                    [string]::Equals($fullName.Substring(0, $rootFull.Length), $rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    return $fullName.Substring($rootFull.Length).TrimStart([char]92, [char]47)
+                }
+                return $null
+            }
             function Restore-Previous([string]$reason) {
                 Write-Log ("ROLLBACK: " + $reason)
                 # 只停「本次启动的那个进程」，不能按进程名全杀 ——
@@ -503,22 +599,46 @@ public sealed class UpdateService
                 }
                 Start-Sleep -Seconds 2
                 if (Test-Path $backup) {
+                    # 复审第十轮 C-5：先逐文件把 backup\\* 拷回 appDir（计失败数），再删「备份中没有的文件」；
+                    # 顺序反过来会在拷回中途失败时留下「部分旧 + 部分新 - 新增」的混装目录。
+                    $copyFailures = 0
+                    $backupNames = @{}
                     try {
-                        # 先删掉「备份里没有、但升级新增」的文件，避免新旧混装
-                        $backupNames = @{}
-                        Get-ChildItem -LiteralPath $backup -Recurse -File -ErrorAction SilentlyContinue |
-                            ForEach-Object { $backupNames[$_.FullName.Substring($backup.Length).TrimStart([char]92)] = $true }
-                        Get-ChildItem -LiteralPath $appDir -Recurse -File -ErrorAction SilentlyContinue |
-                            ForEach-Object {
-                                $rel = $_.FullName.Substring($appDir.Length).TrimStart([char]92)
-                                if (-not $backupNames.ContainsKey($rel)) {
-                                    try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue } catch { }
-                                }
+                        Get-ChildItem -LiteralPath $backupFull -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+                            $rel = Get-RelPath $backupFull $_.FullName
+                            if ($null -eq $rel) {
+                                $copyFailures = $copyFailures + 1
+                                Write-Log ("Rollback: cannot map backup file " + $_.FullName)
+                                return
                             }
-                        Copy-Item -Path (Join-Path $backup '*') -Destination $appDir -Recurse -Force
-                        Write-Log "Rollback done."
+                            $backupNames[$rel] = $true
+                            $dest = Join-Path $appDirFull $rel
+                            try {
+                                $destDir = Split-Path -Parent $dest
+                                if (-not (Test-Path -LiteralPath $destDir)) {
+                                    New-Item -ItemType Directory -Force -Path $destDir -ErrorAction Stop | Out-Null
+                                }
+                                Copy-Item -LiteralPath $_.FullName -Destination $dest -Force -ErrorAction Stop
+                            } catch {
+                                $copyFailures = $copyFailures + 1
+                                Write-Log ("Rollback: copy failed for " + $rel + ": " + $_.Exception.Message)
+                            }
+                        }
+                        Get-ChildItem -LiteralPath $appDirFull -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+                            $rel = Get-RelPath $appDirFull $_.FullName
+                            if ($null -ne $rel -and -not $backupNames.ContainsKey($rel)) {
+                                try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue } catch { }
+                            }
+                        }
+                        if ($copyFailures -gt 0) {
+                            $q = [string][char]34
+                            Write-Log ("ROLLBACK INCOMPLETE: " + $copyFailures + " file(s) could not be restored from " + $backupFull + ". Manual recovery: robocopy " + $q + $backupFull + $q + " " + $q + $appDirFull + $q + " /MIR  (then start " + $exePath + ")")
+                        } else {
+                            Write-Log "Rollback done."
+                        }
                     } catch {
-                        Write-Log ("Rollback failed: " + $_.Exception.Message)
+                        $q = [string][char]34
+                        Write-Log ("Rollback failed: " + $_.Exception.Message + ". Manual recovery: robocopy " + $q + $backupFull + $q + " " + $q + $appDirFull + $q + " /MIR")
                     }
                 } else {
                     Write-Log "No backup available, cannot rollback."
@@ -531,6 +651,12 @@ public sealed class UpdateService
 
             try {
                 if (Test-Path $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
+                if ($expectedSha) {
+                    $actualSha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                    if ($actualSha -ne $expectedSha) {
+                        Restore-Previous ("更新包哈希不匹配（解压前复核）：expected " + $expectedSha + " actual " + $actualSha)
+                    }
+                }
                 Expand-Archive -LiteralPath $zipPath -DestinationPath $staging -Force
             } catch {
                 Restore-Previous ("解包失败: " + $_.Exception.Message)
@@ -631,9 +757,10 @@ public sealed class UpdateService
                             if ($resp.StatusCode -ne 200) { continue }
                             $j = $resp.Content | ConvertFrom-Json
                             # 必须确认「响应确实来自本次启动的进程」：
-                            # 只比 service+version 会被同版本的其它实例冒充（复审第八轮 #4）。
+                            # 只比 service+version 会被同版本的其它实例冒充（复审第八轮 #4）；
+                            # 缺 pid 的响应（老版本库）一律不认，否则同版本老实例会替坏包「作证」（复审第十轮 C-3）。
                             if ($j.service -ne 'landoc' -or $j.version -ne $expectedVersion) { continue }
-                            if ($j.pid -and "$($j.pid)" -ne "$($script:startedPid)") { continue }
+                            if (-not $j.pid -or "$($j.pid)" -ne "$($script:startedPid)") { continue }
                             $healthy = $true; break
                         } catch { }
                     }
@@ -648,6 +775,21 @@ public sealed class UpdateService
 
             Write-Log "Update verified healthy. Snapshot kept at $backup"
             try { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+            # 复审第十轮 C-12：成功后只保留最近 1 个 backup 目录，更早的 backup-* 与已安装的 zip 一并清理
+            try {
+                $updatesRoot = Split-Path -Parent $backupFull
+                $keptBackup = $backupFull.TrimEnd([char]92, [char]47)
+                Get-ChildItem -LiteralPath $updatesRoot -Directory -Filter 'backup-*' -ErrorAction SilentlyContinue | ForEach-Object {
+                    $dirFull = [System.IO.Path]::GetFullPath($_.FullName).TrimEnd([char]92, [char]47)
+                    if (-not [string]::Equals($dirFull, $keptBackup, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        Write-Log ("Removing old backup " + $dirFull)
+                        try { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+                    }
+                }
+                if ($expectedSha) {
+                    try { Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue } catch { }
+                }
+            } catch { }
             """;
     }
 }

@@ -76,7 +76,8 @@ public class ReleaseSignatureProbe
         string? identitySig, string? releaseSig)
     {
         var m = ResolveMethod("VerifyAnySignature");
-        return (bool)m.Invoke(svc, [cfg, version, sha, size, identitySig, releaseSig])!;
+        // 第十轮 T8：方法新增了末尾可选参数 flavor（发布形态），反射调用要显式传
+        return (bool)m.Invoke(svc, [cfg, version, sha, size, identitySig, releaseSig, ""])!;
     }
 
     [Fact]

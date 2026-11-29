@@ -26,5 +26,19 @@ if (args.Contains("--registry", StringComparer.OrdinalIgnoreCase))
 await using var host = new LanDocRuntimeHost();
 await host.StartAsync();
 Console.WriteLine($"[LanDocShare] 检索服务已启动: {host.GetShareUrl()}");
-Console.WriteLine($"[LanDocShare] 本机管理工作台: {host.GetWorkbenchUrl()}");
+// 复审第十轮 T11（E-5）：工作台 URL 查询串里带本机管理令牌，不得原样进 stdout / 日志
+Console.WriteLine($"[LanDocShare] 本机管理工作台: {WorkbenchUrlRedactor.StripAdminToken(host.GetWorkbenchUrl())}");
 await Task.Delay(Timeout.Infinite);
+
+/// <summary>打印/记录前裁掉 admin_token= 及其之后的内容。</summary>
+internal static class WorkbenchUrlRedactor
+{
+    public static string StripAdminToken(string? url)
+    {
+        if (string.IsNullOrEmpty(url)) return "";
+        var idx = url.IndexOf("admin_token=", StringComparison.OrdinalIgnoreCase);
+        if (idx < 0) return url;
+        var head = url[..idx].TrimEnd('?', '&');
+        return head;
+    }
+}

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -30,7 +31,9 @@ public sealed record DiscoveredLibraryDto(
     bool DirectOnly = false,
     [property: JsonIgnore] bool IsPublicAnnouncement = false,
     string Department = "",
-    string Scope = "");
+    string Scope = "",
+    bool Verified = false,
+    string LibNames = "");
 
 /// <summary>折叠后保留的单个来源，带自己的库标识与路径，便于逐个打开表格。</summary>
 public sealed record FederatedHitSource(string LibOwner, string LibName, string LibKey, string? LibId, string Path, string? RawPath, int TableCount);
@@ -132,9 +135,33 @@ public sealed class DiscoveryAndFederationService : IDisposable
     private readonly object _peerHttpLock = new();
     private readonly LatencyBook _latency = new();
     private readonly ConcurrentDictionary<string, DiscoveredLibraryDto> _udpPeers = new();
+    private static readonly TimeSpan UdpPeerExpiry = TimeSpan.FromMinutes(5);
     private readonly ConcurrentDictionary<string, (string LibName, int DocCount, string Version, bool Online, DateTime FetchedAt)> _remoteHealthCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly CancellationTokenSource _cts = new();
     private UdpClient? _udpListener;
+    private int _beaconsSincePrune;
+
+    /// <summary>联合检索/拉表时对端失败的具体原因（内部排查用；对外文案统一「未响应」）。</summary>
+    private readonly ConcurrentQueue<string> _recentRemoteErrors = new();
+    public IReadOnlyList<string> RecentRemoteErrors => _recentRemoteErrors.ToArray();
+
+    private void NoteRemoteError(string detail)
+    {
+        try { Trace.TraceWarning("[landoc-federation] " + detail); } catch { }
+        _recentRemoteErrors.Enqueue($"{DateTime.Now:HH:mm:ss} {detail}");
+        while (_recentRemoteErrors.Count > 100 && _recentRemoteErrors.TryDequeue(out _)) { }
+    }
+
+    /// <summary>第一个支持 v2 请求签名（绑定目标主机）的版本。对端版本 ≥ 此值时出站请求用 v2 签名。</summary>
+    public static readonly Version V2SignatureMinVersion = new(1, 2, 26);
+
+    /// <summary>对端是否认识 v2 签名（按它自己上报的版本判断；版本未知按老客户端处理，用旧格式签名）。</summary>
+    public static bool PeerSupportsV2Signature(string? version)
+    {
+        if (string.IsNullOrWhiteSpace(version)) return false;
+        var digits = new string(version.Trim().SkipWhile(c => !char.IsDigit(c)).TakeWhile(c => char.IsDigit(c) || c == '.').ToArray()).TrimEnd('.');
+        return Version.TryParse(digits, out var v) && v >= V2SignatureMinVersion;
+    }
 
     public string LastRegistryStatus { get; private set; } = "未配置";
     public string LatestPublishedVersion { get; private set; } = "";
@@ -250,7 +277,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
         {
             var isAdmin = _isAdmin();
             var effectiveScope = PeerAuthService.GetEffectiveScope(cfg, null, forceLocalOnly: _isSessionMissing());
-            var (port, publicDocs, publicName) = GetPublicAnnouncement(cfg, isAdmin);
+            var (port, publicDocs, publicName, libNames) = GetPublicAnnouncement(cfg, isAdmin);
             var allowPeopleDict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var sourcePeers = effectiveScope == ShareScope.Department ? _getDeptPeers() : Array.Empty<AuthorizedPeer>();
             foreach (var p in sourcePeers)
@@ -287,6 +314,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 department = cfg.Department ?? "",
                 scope = effectiveScope.ToString(),
                 lib_name = publicName,
+                // 第九轮 #8c：老字段 lib_name 只带第一个共享库，Skill 把它当单库参数会漏掉同一库主的其它共享库
+                lib_names = libNames,
                 port,
                 https = _isShareHttps(),
                 doc_count = publicDocs,
@@ -373,24 +402,41 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 var effectiveScope = PeerAuthService.GetEffectiveScope(cfg, null, forceLocalOnly: _isSessionMissing());
                 if (cfg.EnableLanDiscovery && !cfg.Paused && _fence.Current.IsAllowedToShare && effectiveScope == ShareScope.Department)
                 {
-                    var (port, publicDocs, publicName) = GetPublicAnnouncement(cfg, isAdmin);
-                    if (port > 0)
+                    var (port, publicDocs, publicName, libNames) = GetPublicAnnouncement(cfg, isAdmin);
+                    var activeIp = (_fence.Current.ActiveIp ?? "").Trim();
+                    if (port > 0 && !string.IsNullOrWhiteSpace(activeIp) && IPAddress.TryParse(activeIp, out var bindAddr))
                     {
+                        // 【第十轮 T3 / E-2】beacon 带设备签名：规范串 landoc-beacon|{owner}|{ip}|{port}|{ts}，
+                        // 接收方用「中心花名册里已信任设备」的公钥验签，并且要求签名里的 ip 就是 UDP 包的源地址。
+                        // 所以这里把 socket 绑到围栏判定的那张网卡上，保证源地址 == activeIp。
+                        var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
+                        var canonical = $"landoc-beacon|{cfg.OwnerName}|{activeIp}|{port}|{ts}";
+                        string sig;
+                        using (var ecdsa = ECDsa.Create())
+                        {
+                            ecdsa.ImportFromPem(_identity.PrivateKeyPem);
+                            sig = Convert.ToBase64String(ecdsa.SignData(Encoding.UTF8.GetBytes(canonical), HashAlgorithmName.SHA256));
+                        }
                         var beacon = JsonSerializer.Serialize(new
                         {
                             svc = "landoc-beacon",
                             owner = cfg.OwnerName,
                             dept = cfg.Department ?? "",
                             lib = publicName,
+                            lib_names = libNames,
                             port,
                             https = _isShareHttps(),
                             docs = publicDocs,
                             ver = AppConstants.Version,
                             scope = effectiveScope.ToString(),
-                            peers = Array.Empty<string>()
+                            peers = Array.Empty<string>(),
+                            dev = _identity.DeviceId,
+                            ts,
+                            sig
                         });
                         var bytes = Encoding.UTF8.GetBytes(beacon);
                         using var udp = new UdpClient { EnableBroadcast = true };
+                        try { udp.Client.Bind(new IPEndPoint(bindAddr, 0)); } catch { }
                         await udp.SendAsync(bytes, bytes.Length, new IPEndPoint(IPAddress.Broadcast, AppConstants.DefaultUdpDiscoveryPort));
                     }
                 }
@@ -423,37 +469,120 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 var senderIp = NetworkUtils.NormalizeIp(res.RemoteEndPoint.Address.ToString());
                 if (!_fence.Current.IsAllowedToShare || !IsAllowedRemoteIp(senderIp)) continue;
 
+                // 每 200 个包清一次过期条目（_udpPeers 以 ip:port 为键，原来永不清理）
+                if (Interlocked.Increment(ref _beaconsSincePrune) >= 200)
+                {
+                    Interlocked.Exchange(ref _beaconsSincePrune, 0);
+                    PruneStaleUdpPeers();
+                }
+
                 var json = Encoding.UTF8.GetString(res.Buffer);
-                using var doc = JsonDocument.Parse(json);
-                var root = doc.RootElement;
-                if (!root.TryGetProperty("svc", out var svc) || svc.GetString() != "landoc-beacon") continue;
-
-                var port = root.GetProperty("port").GetInt32();
-                if (port <= 0 || port >= 65536) continue;
-                var scope = root.TryGetProperty("scope", out var sc) ? sc.GetString() ?? "LocalOnly" : "LocalOnly";
-                var dept = root.TryGetProperty("dept", out var dp) ? dp.GetString() ?? "" : "";
-                var myIps = NetworkUtils.GetLocalIps();
-                bool isSelf = myIps.Contains(senderIp) && port == _getSelfState().Port;
-
-                if (!scope.Equals("Department", StringComparison.OrdinalIgnoreCase)) continue;
-
-                var owner = root.TryGetProperty("owner", out var ow) ? ow.GetString() ?? senderIp : senderIp;
-                var lib = root.TryGetProperty("lib", out var lb) ? lb.GetString() ?? $"{owner}的资料库" : $"{owner}的资料库";
-                var docs = root.TryGetProperty("docs", out var dc) ? dc.GetInt32() : 0;
-                var ver = root.TryGetProperty("ver", out var vr) ? vr.GetString() ?? "" : "";
-                var key = $"{senderIp}:{port}";
-
-                var scheme = root.TryGetProperty("https", out var secure) && secure.ValueKind == JsonValueKind.True ? "https" : "http";
-                _udpPeers[key] = new DiscoveredLibraryDto(
-                    key, owner, lib, senderIp, port, docs, ver,
-                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), 0, true,
-                    new UriBuilder(scheme, senderIp, port).Uri.AbsoluteUri, "lan-udp", isSelf,
-                    IsPublicAnnouncement: false, Department: dept, Scope: scope);
+                TryHandleBeacon(json, senderIp);
             }
             catch (OperationCanceledException) { break; }
             catch { }
         }
     }
+
+    /// <summary>
+    /// 解析并记录一条 UDP beacon（原来内联在监听循环里，独立出来便于测试）。
+    /// 带 dev/ts/sig 且能用「本机已信任设备」（中心花名册 BoundDevices 公钥）验签、ts 在 300 秒内、
+    /// owner 等于该设备所属账号名 → Verified=true；否则（含老客户端无签名 beacon）Verified=false，
+    /// 条目仍然保留（纯局域网模式仍靠它互查），但有中心花名册时不再作为检索目标。
+    /// </summary>
+    public bool TryHandleBeacon(string json, string senderIp, DateTimeOffset? now = null)
+    {
+        senderIp = NetworkUtils.NormalizeIp(senderIp);
+        if (!_fence.Current.IsAllowedToShare || !IsAllowedRemoteIp(senderIp)) return false;
+
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("svc", out var svc) || svc.ValueKind != JsonValueKind.String || svc.GetString() != "landoc-beacon")
+            return false;
+
+        if (!TryGetInt(root, "port", out var port) || port is <= 0 or >= 65536) return false;
+        var scope = root.TryGetProperty("scope", out var sc) && sc.ValueKind == JsonValueKind.String ? sc.GetString() ?? "LocalOnly" : "LocalOnly";
+        if (!scope.Equals("Department", StringComparison.OrdinalIgnoreCase)) return false;
+
+        var dept = root.TryGetProperty("dept", out var dp) && dp.ValueKind == JsonValueKind.String ? dp.GetString() ?? "" : "";
+        var myIps = NetworkUtils.GetLocalIps();
+        bool isSelf = (myIps.Contains(senderIp) && port == _getSelfState().Port);
+        if (isSelf) return false;
+
+        var owner = root.TryGetProperty("owner", out var ow) && ow.ValueKind == JsonValueKind.String ? ow.GetString() ?? senderIp : senderIp;
+        var lib = root.TryGetProperty("lib", out var lb) && lb.ValueKind == JsonValueKind.String ? lb.GetString() : null;
+        lib = string.IsNullOrWhiteSpace(lib) ? $"{owner}的资料库" : lib!;
+        var libNames = root.TryGetProperty("lib_names", out var ln) && ln.ValueKind == JsonValueKind.String ? ln.GetString() ?? "" : "";
+        TryGetInt(root, "docs", out var docs);
+        var ver = root.TryGetProperty("ver", out var vr) && vr.ValueKind == JsonValueKind.String ? vr.GetString() ?? "" : "";
+        var scheme = root.TryGetProperty("https", out var secure) && secure.ValueKind == JsonValueKind.True ? "https" : "http";
+
+        bool verified = VerifyBeaconSignature(root, owner, senderIp, port, now ?? DateTimeOffset.UtcNow);
+
+        var key = $"{senderIp}:{port}";
+        _udpPeers[key] = new DiscoveredLibraryDto(
+            key, owner, lib, senderIp, port, docs, ver,
+            DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), 0, true,
+            new UriBuilder(scheme, senderIp, port).Uri.AbsoluteUri, "lan-udp", isSelf,
+            IsPublicAnnouncement: false, Department: dept, Scope: scope, Verified: verified, LibNames: libNames);
+        return true;
+    }
+
+    /// <summary>beacon 签名校验：landoc-beacon|{owner}|{senderIp}|{port}|{ts}，公钥取自中心花名册里 deviceId 匹配的已绑定设备。</summary>
+    public bool VerifyBeaconSignature(JsonElement root, string owner, string senderIp, int port, DateTimeOffset now)
+    {
+        if (!root.TryGetProperty("dev", out var devEl) || devEl.ValueKind != JsonValueKind.String) return false;
+        if (!root.TryGetProperty("ts", out var tsEl) || tsEl.ValueKind != JsonValueKind.String && tsEl.ValueKind != JsonValueKind.Number) return false;
+        if (!root.TryGetProperty("sig", out var sigEl) || sigEl.ValueKind != JsonValueKind.String) return false;
+        var dev = (devEl.GetString() ?? "").Trim();
+        var ts = Convert.ToString(tsEl.GetString() ?? tsEl.GetRawText())?.Trim() ?? "";
+        var sig = sigEl.GetString() ?? "";
+        if (dev.Length == 0 || ts.Length == 0 || sig.Length == 0) return false;
+        if (!long.TryParse(ts, out var tsUnix) || Math.Abs(now.ToUnixTimeSeconds() - tsUnix) > 300) return false;
+
+        var canonical = $"landoc-beacon|{owner}|{senderIp}|{port}|{ts}";
+        foreach (var peer in _getDeptPeers() ?? Array.Empty<AuthorizedPeer>())
+        {
+            if (string.IsNullOrWhiteSpace(peer.Name) || !PeerAuthService.PeerNameMatches(owner, peer.Name)) continue;
+            foreach (var bound in peer.BoundDevices)
+            {
+                if (!bound.DeviceId.Equals(dev, StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(bound.PublicKeyPem)) continue;
+                try
+                {
+                    using var ecdsa = ECDsa.Create();
+                    ecdsa.ImportFromPem(bound.PublicKeyPem.Trim());
+                    if (ecdsa.VerifyData(Encoding.UTF8.GetBytes(canonical), Convert.FromBase64String(sig), HashAlgorithmName.SHA256))
+                        return true;
+                }
+                catch { }
+            }
+        }
+        return false;
+    }
+
+    /// <summary>花名册优先：合并结果里已有同 key（ip:port）的条目时，UDP 条目一律丢弃；只补中心没有的 key。</summary>
+    public static void ApplyUdpEntries(Dictionary<string, DiscoveredLibraryDto> merged, IEnumerable<DiscoveredLibraryDto> udpEntries)
+    {
+        foreach (var entry in udpEntries)
+            merged.TryAdd(entry.Key, entry);
+    }
+
+    /// <summary>清掉 5 分钟没再听到的 UDP 条目（原来以 ip:port 为键永不清理）。</summary>
+    public int PruneStaleUdpPeers()
+    {
+        int removed = 0;
+        foreach (var kv in _udpPeers)
+        {
+            if (!DateTime.TryParse(kv.Value.LastSeen, out var lastSeen) || DateTime.Now - lastSeen > UdpPeerExpiry)
+            {
+                if (_udpPeers.TryRemove(kv.Key, out _)) removed++;
+            }
+        }
+        return removed;
+    }
+
+    /// <summary>测试辅助：当前记录的 UDP 条目数。</summary>
+    public int UdpPeerCount => _udpPeers.Count;
 
     public async Task<List<DiscoveredLibraryDto>> GetAccessibleLibrariesAsync(bool includeSelf = true, CancellationToken ct = default)
     {
@@ -468,12 +597,12 @@ public sealed class DiscoveryAndFederationService : IDisposable
             merged[self.Key] = self;
         }
 
-        // 合并局域网 UDP 发现（5 分钟内活跃）
-        foreach (var kv in _udpPeers)
-        {
-            if (!IsCurrentAnnouncement(kv.Value)) continue;
-            merged[kv.Key] = kv.Value;
-        }
+        // 局域网 UDP 发现（5 分钟内活跃）：先清掉过期条目；条目先暂存，等中心花名册合并完再补进去——
+        // 与花名册同 key（ip:port）的 UDP 条目丢弃，花名册优先（复审 E-2：伪造 beacon 不能盖掉中心数据）。
+        PruneStaleUdpPeers();
+        var udpEntries = _udpPeers.Values
+            .Where(IsCurrentAnnouncement)
+            .ToList();
 
         // 查询所有已配置的院内登记中心（主中心 + 协同/备用中心；全部失败时回退 24h 缓存 + 探活）
         var regCandidates = GetRegistryCandidates(cfg);
@@ -494,10 +623,14 @@ public sealed class DiscoveryAndFederationService : IDisposable
                     using var regResp = await GetHttp().SendAsync(regReq, ct);
                     regResp.EnsureSuccessStatusCode();
                     var json = await regResp.Content.ReadAsStringAsync(ct);
+                    var mergeResult = MergeRegistryPayload(json, "registry", selfIp, selfPort, merged);
+                    // 结构不对（不是 JSON / 没有 libraries 数组）或条目全部类型不符 → 视为本中心失败，走缓存回退；
+                    // 原来 ptP.GetInt32() 抛异常时 anySuccess 已置 true 且缓存已写，结果整轮空列表（复审 E-6(c)）。
+                    if (mergeResult.StructuralFailure || (mergeResult.Total > 0 && mergeResult.Merged == 0))
+                        continue;
                     if (!anySuccess)
                         File.WriteAllText(cacheFile, json, Encoding.UTF8);
                     anySuccess = true;
-                    MergeRegistryPayload(json, "registry", selfIp, selfPort, merged);
                 }
                 catch { }
             }
@@ -580,8 +713,9 @@ public sealed class DiscoveryAndFederationService : IDisposable
                     {
                         using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
                         cts.CancelAfter(TimeSpan.FromMilliseconds(1500));
-                        using var request = CreateRemoteReadRequest(uri, healthPath, cfg.OwnerName);
-                        using var response = await GetHttp().SendAsync(request, cts.Token);
+                        using var request = CreateRemoteReadRequest(uri, healthPath, cfg.OwnerName, PeerSupportsV2Signature(lib.Version));
+                        // 打的是同事个人的库，不是中心 → 用不带中心指纹的客户端（原来用 GetHttp() 会把中心指纹套到同事库上）
+                        using var response = await GetPeerHttp().SendAsync(request, cts.Token);
                         if (!response.IsSuccessStatusCode)
                         {
                             if (lib.Source == "paired" && response.StatusCode is not (HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden))
@@ -621,6 +755,9 @@ public sealed class DiscoveryAndFederationService : IDisposable
             }
         }
 
+        // 花名册优先：中心没有的 key 才用 UDP 条目补
+        ApplyUdpEntries(merged, udpEntries);
+
         return merged.Values
             .OrderByDescending(x => x.IsSelf)
             .ThenByDescending(x => x.Online)
@@ -632,13 +769,27 @@ public sealed class DiscoveryAndFederationService : IDisposable
     {
         var port = _getLocalPort();
         var cfg = _getConfig();
+        var libNames = string.Join(';', GetSharedLibraryNames(cfg));
         return new DiscoveredLibraryDto(isOwner ? $"127.0.0.1:{port}" : "self", cfg.OwnerName, libraryName,
             isOwner ? "127.0.0.1" : "", isOwner ? port : 0, docCount, AppConstants.Version,
             DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), 0, true, isOwner ? $"http://127.0.0.1:{port}/" : "/", "local", IsSelf: true,
-            Department: cfg.Department ?? "");
+            Department: cfg.Department ?? "", LibNames: libNames);
     }
 
-    private (int Port, int DocCount, string Name) GetPublicAnnouncement(WorkspaceConfig cfg, bool isAdmin = true)
+    /// <summary>本机全部 Department 共享库名（对外公告 lib_names，';' 分隔；第九轮 #8c）。</summary>
+    public List<string> GetSharedLibraryNames(WorkspaceConfig cfg)
+    {
+        var sessionMissing = _isSessionMissing();
+        if (cfg.Paused || sessionMissing) return [];
+        return cfg.Libraries
+            .Where(l => l.Enabled)
+            .Where(l => PeerAuthService.GetEffectiveScope(cfg, l, forceLocalOnly: sessionMissing) == ShareScope.Department)
+            .Select(l => string.IsNullOrWhiteSpace(l.Name) ? "我的资料库" : l.Name.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    private (int Port, int DocCount, string Name, string LibNames) GetPublicAnnouncement(WorkspaceConfig cfg, bool isAdmin = true)
     {
         var (port, totalDocs, _) = _getSelfState();
         var enabled = cfg.Libraries.Where(l => l.Enabled).ToList();
@@ -658,7 +809,9 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 ? _getSharedDocs()
                 : (sharedLibraries.Count == enabled.Count ? totalDocs : 0);
         }
-        return (port, Math.Max(0, count), sharedLibraries.FirstOrDefault()?.Name ?? $"{cfg.OwnerName}的资料库");
+        var names = sharedLibraries.Select(l => string.IsNullOrWhiteSpace(l.Name) ? "我的资料库" : l.Name.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        return (port, Math.Max(0, count), names.FirstOrDefault() ?? $"{cfg.OwnerName}的资料库", string.Join(';', names));
     }
 
     public List<DiscoveredLibraryDto> GetDirectVisitorLibraries() =>
@@ -667,15 +820,26 @@ public sealed class DiscoveryAndFederationService : IDisposable
             .OrderBy(l => l.Ip, StringComparer.Ordinal)
             .ToList();
 
+    /// <summary>
+    /// 是否可作为联合检索 / 拉表的目标：有中心花名册时，未验签的 UDP 条目不参与（复审 E-2：伪造 beacon 不能收到库主的查询词）；
+    /// 没有任何中心条目（纯局域网模式）保持旧行为。
+    /// </summary>
+    public bool IsSearchTarget(DiscoveredLibraryDto library)
+    {
+        if (library.Source != "lan-udp" || library.Verified) return true;
+        return (_getDeptPeers()?.Count ?? 0) == 0;
+    }
+
     private bool IsCurrentAnnouncement(DiscoveredLibraryDto library) =>
         _fence.Current.IsAllowedToShare && !library.IsSelf && IsAllowedRemoteIp(library.Ip) &&
-        DateTime.TryParse(library.LastSeen, out var lastSeen) && DateTime.Now - lastSeen <= TimeSpan.FromMinutes(5);
+        DateTime.TryParse(library.LastSeen, out var lastSeen) && DateTime.Now - lastSeen <= UdpPeerExpiry;
 
     private bool IsAllowedRemoteIp(string ip)
     {
         var cfg = _getConfig();
         return _fence.Current.IsAllowedToShare && IPAddress.TryParse(ip, out var address) &&
-               address.AddressFamily == AddressFamily.InterNetwork && !NetworkUtils.IsLoopbackOrLocal(ip) &&
+               address.AddressFamily == AddressFamily.InterNetwork &&
+               !NetworkUtils.IsLoopback(ip) && !address.Equals(IPAddress.Any) && !NetworkUtils.IsLoopbackOrLocal(ip) &&
                !NetworkUtils.IpMatchesCidrs(ip, cfg.Fence.DeniedCidrs) && NetworkUtils.IpMatchesCidrs(ip, cfg.Fence.AllowedIntranetCidrs);
     }
 
@@ -694,67 +858,131 @@ public sealed class DiscoveryAndFederationService : IDisposable
         return false;
     }
 
-    private HttpRequestMessage CreateRemoteReadRequest(Uri origin, string pathAndQuery, string? ownerName)
+    /// <param name="extended">
+    /// true = v2 签名（带 nonce + 目标 host:port，签名不能搬到别的库重放）；false = 旧格式（老服务端只认这个）。
+    /// 对中心（/libraries）始终用旧格式：中心的版本在请求前不可知。
+    /// </param>
+    private HttpRequestMessage CreateRemoteReadRequest(Uri origin, string pathAndQuery, string? ownerName, bool extended = false)
     {
         var request = new HttpRequestMessage(HttpMethod.Get, new Uri(origin, pathAndQuery));
-        foreach (var (name, value) in _identity.SignOutboundHeaders("GET", pathAndQuery, ownerName ?? ""))
+        var target = $"{origin.Host}:{origin.Port}".ToLowerInvariant();
+        foreach (var (name, value) in _identity.SignOutboundHeaders("GET", pathAndQuery, ownerName ?? "", extended ? target : null, null))
             request.Headers.TryAddWithoutValidation(name, value);
         return request;
     }
 
-    private void MergeRegistryPayload(
+    /// <summary>一次中心载荷的合并结果。StructuralFailure = 不是 JSON / 根不是对象 / 没有 libraries 数组。</summary>
+    public readonly record struct RegistryMergeResult(int Merged, int Skipped, int Total, bool StructuralFailure);
+
+    private static bool TryReadBool(JsonElement el, out bool value)
+    {
+        value = false;
+        switch (el.ValueKind)
+        {
+            case JsonValueKind.True:
+            case JsonValueKind.False:
+                value = el.ValueKind == JsonValueKind.True;
+                return true;
+            case JsonValueKind.Number:
+                if (el.TryGetInt32(out var n)) { value = n != 0; return true; }
+                return false;
+            case JsonValueKind.String:
+                return bool.TryParse(el.GetString(), out value);
+            default:
+                return false;
+        }
+    }
+
+    private static bool TryGetInt(JsonElement item, string name, out int value)
+    {
+        value = 0;
+        if (!item.TryGetProperty(name, out var el)) return false;
+        if (el.ValueKind == JsonValueKind.Number) return el.TryGetInt32(out value);
+        if (el.ValueKind == JsonValueKind.String) return int.TryParse(el.GetString(), out value);
+        return false;
+    }
+
+    private RegistryMergeResult MergeRegistryPayload(
         string json,
         string sourceTag,
         string selfIp,
         int selfPort,
         Dictionary<string, DiscoveredLibraryDto> target)
     {
-        using var doc = JsonDocument.Parse(json);
-        if (!doc.RootElement.TryGetProperty("libraries", out var arr) || arr.ValueKind != JsonValueKind.Array)
-            return;
-
-        var localIps = NetworkUtils.GetLocalIps();
-        foreach (var item in arr.EnumerateArray())
+        JsonDocument doc;
+        try { doc = JsonDocument.Parse(json); }
+        catch (JsonException) { return new RegistryMergeResult(0, 0, 0, true); }
+        using (doc)
         {
-            var ip = item.TryGetProperty("ip", out var ipP) ? ipP.GetString() ?? "" : "";
-            var port = item.TryGetProperty("port", out var ptP) ? ptP.GetInt32() : 0;
-            if (port is <= 0 or >= 65536 || !IsAllowedRemoteIp(ip)) continue;
-            bool isSelf = (ip == selfIp || localIps.Contains(ip)) && port == selfPort;
-            if (isSelf) continue; // 本机已由 127.0.0.1 加入，避免自搜重复两遍
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("libraries", out var arr) || arr.ValueKind != JsonValueKind.Array)
+                return new RegistryMergeResult(0, 0, 0, true);
 
-            var key = $"{ip}:{port}";
-            var name = item.TryGetProperty("name", out var nmP) ? nmP.GetString() ?? ip : ip;
-            var libName = item.TryGetProperty("lib_name", out var lbP) ? lbP.GetString() ?? $"{name}的资料库" : $"{name}的资料库";
-            var docs = item.TryGetProperty("doc_count", out var dcP) ? dcP.GetInt32() : 0;
-            var ver = item.TryGetProperty("version", out var vP) ? vP.GetString() ?? "" : "";
-            var dept = item.TryGetProperty("department", out var dpP) ? dpP.GetString() ?? "" : "";
-            var scopeStr = item.TryGetProperty("scope", out var scP) ? scP.GetString() ?? "" : "";
-            var lastSeen = item.TryGetProperty("last_seen", out var lsP) ? lsP.GetString() ?? "" : "";
-            var age = item.TryGetProperty("age_seconds", out var agP) && agP.TryGetDouble(out var dAge) ? dAge : 0;
-            var online = !item.TryGetProperty("online", out var onP) || onP.GetBoolean();
-            var scheme = "http";
-            if (item.TryGetProperty("https", out var secure) && secure.ValueKind == JsonValueKind.True)
-                scheme = "https";
-            else if (item.TryGetProperty("url", out var uP) && TryGetRemoteOrigin(uP.GetString(), out var published) &&
-                     published.Host == ip && published.Port == port)
-                scheme = published.Scheme;
-            var url = new UriBuilder(scheme, ip, port).Uri.AbsoluteUri;
-
-            // 同一个库可能被主中心与备用/协同中心重复返回。
-            // 必须保留「更新鲜」的那条，否则备用中心的陈旧快照会把主中心的新鲜数据整条盖掉，
-            // 表现为：库明明在线却在工作台里显示离线（连带版本号回退、lastSeen 倒退），人员名单里直接看不到人。
-            if (target.TryGetValue(key, out var existing))
+            // 复审 E-6(c)：port/online/doc_count 等字段类型不符（如 "port":"8766"）时只跳过该条并计数，
+            // 不抛异常、不丢整批。所有读取都用 TryGet…。
+            int merged = 0, skipped = 0, total = 0;
+            var localIps = NetworkUtils.GetLocalIps();
+            foreach (var item in arr.EnumerateArray())
             {
-                bool keepExisting =
-                    // 在线状态绝不回退为离线
-                    (existing.Online && !online) ||
-                    // 同在线状态时比较数据新鲜度（age 越小越新），相等则保留已有
-                    (existing.Online == online && existing.AgeSeconds > 0 && existing.AgeSeconds <= age);
-                if (keepExisting) continue;
-            }
+                total++;
+                if (item.ValueKind != JsonValueKind.Object) { skipped++; continue; }
 
-            target[key] = new DiscoveredLibraryDto(key, name, libName, ip, port, docs, ver, lastSeen, age, online, url, sourceTag, false,
-                Department: dept, Scope: scopeStr);
+                var ip = item.TryGetProperty("ip", out var ipP) && ipP.ValueKind == JsonValueKind.String ? ipP.GetString() ?? "" : "";
+                if (!TryGetInt(item, "port", out var port) || port is <= 0 or >= 65536 || !IsAllowedRemoteIp(ip))
+                {
+                    skipped++;
+                    continue;
+                }
+                bool isSelf = (ip == selfIp || localIps.Contains(ip)) && port == selfPort;
+                if (isSelf) continue; // 本机已由 127.0.0.1 加入，避免自搜重复两遍
+
+                bool hasOnline = item.TryGetProperty("online", out var onP);
+                bool hasDocs = item.TryGetProperty("doc_count", out var dcP);
+                if ((hasOnline && !TryReadBool(onP, out _)) || (hasDocs && !TryGetInt(item, "doc_count", out _)))
+                {
+                    skipped++;
+                    continue;
+                }
+                bool online = !hasOnline || (TryReadBool(onP, out var on) && on);
+                TryGetInt(item, "doc_count", out var docs);
+
+                var key = $"{ip}:{port}";
+                var name = item.TryGetProperty("name", out var nmP) && nmP.ValueKind == JsonValueKind.String ? nmP.GetString() ?? ip : ip;
+                var libName = item.TryGetProperty("lib_name", out var lbP) && lbP.ValueKind == JsonValueKind.String ? lbP.GetString() : null;
+                libName = string.IsNullOrWhiteSpace(libName) ? $"{name}的资料库" : libName!;
+                var libNames = item.TryGetProperty("lib_names", out var lnP) && lnP.ValueKind == JsonValueKind.String ? lnP.GetString() ?? "" : "";
+                var ver = item.TryGetProperty("version", out var vP) && vP.ValueKind == JsonValueKind.String ? vP.GetString() ?? "" : "";
+                var dept = item.TryGetProperty("department", out var dpP) && dpP.ValueKind == JsonValueKind.String ? dpP.GetString() ?? "" : "";
+                var scopeStr = item.TryGetProperty("scope", out var scP) && scP.ValueKind == JsonValueKind.String ? scP.GetString() ?? "" : "";
+                var lastSeen = item.TryGetProperty("last_seen", out var lsP) && lsP.ValueKind == JsonValueKind.String ? lsP.GetString() ?? "" : "";
+                var age = item.TryGetProperty("age_seconds", out var agP) && agP.TryGetDouble(out var dAge) ? dAge : 0;
+                var scheme = "http";
+                if (item.TryGetProperty("https", out var secure) && secure.ValueKind == JsonValueKind.True)
+                    scheme = "https";
+                else if (item.TryGetProperty("url", out var uP) && uP.ValueKind == JsonValueKind.String && TryGetRemoteOrigin(uP.GetString(), out var published) &&
+                         published.Host == ip && published.Port == port)
+                    scheme = published.Scheme;
+                var url = new UriBuilder(scheme, ip, port).Uri.AbsoluteUri;
+
+                // 同一个库可能被主中心与备用/协同中心重复返回。
+                // 必须保留「更新鲜」的那条，否则备用中心的陈旧快照会把主中心的新鲜数据整条盖掉，
+                // 表现为：库明明在线却在工作台里显示离线（连带版本号回退、lastSeen 倒退），人员名单里直接看不到人。
+                if (target.TryGetValue(key, out var existing))
+                {
+                    bool keepExisting =
+                        // 在线状态绝不回退为离线
+                        (existing.Online && !online) ||
+                        // 同在线状态时比较数据新鲜度（age 越小越新），相等则保留已有
+                        (existing.Online == online && existing.AgeSeconds > 0 && existing.AgeSeconds <= age);
+                    if (keepExisting) continue;
+                }
+
+                target[key] = new DiscoveredLibraryDto(key, name, libName, ip, port, docs, ver, lastSeen, age, online, url, sourceTag, false,
+                    Department: dept, Scope: scopeStr, LibNames: libNames);
+                merged++;
+            }
+            return new RegistryMergeResult(merged, skipped, total, false);
         }
     }
 
@@ -802,7 +1030,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
             filters.Contains(l.OwnerName) ||
             filters.Contains(BaseOwner(l.OwnerName));
         var remoteLibraries = isOwner ? await GetAccessibleLibrariesAsync(includeSelf: false, ct) : [];
-        var targets = remoteLibraries.Where(l => l.Online && MatchesNode(l)).ToList();
+        // 有中心花名册时，未验签的 UDP 条目不作为检索目标（复审 E-2）
+        var targets = remoteLibraries.Where(l => l.Online && MatchesNode(l) && IsSearchTarget(l)).ToList();
 
         var cfg = _getConfig();
         var bag = new ConcurrentBag<(DiscoveredLibraryDto Lib, bool Ok, bool Fallback, string Error, List<FederatedHitDto> Hits)>();
@@ -829,7 +1058,11 @@ public sealed class DiscoveryAndFederationService : IDisposable
         }
 
         var parsedTerms = LibraryIndex.ParseSearchQuery(query);
-        await Parallel.ForEachAsync(targets, new ParallelOptions { MaxDegreeOfParallelism = 32, CancellationToken = ct }, async (lib, token) =>
+        // 复审 E-6(d)：整体预算封顶。一个「活着但慢」的库能把单库超时拉到 2.2s，Parallel.ForEachAsync 又要等全部目标，
+        // 每次联合检索都被拖慢；超过总预算的目标直接按「未响应」处理，先返回已到结果。
+        using var overallCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        overallCts.CancelAfter(OverallSearchBudget);
+        await Parallel.ForEachAsync(targets, new ParallelOptions { MaxDegreeOfParallelism = 32, CancellationToken = overallCts.Token }, async (lib, token) =>
         {
             var itemSw = Stopwatch.StartNew();
             if (!TryGetRemoteOrigin(lib.Url, out var origin)) return;
@@ -840,7 +1073,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
 
             try
             {
-                using var req = CreateRemoteReadRequest(origin, pathAndQuery, cfg.OwnerName);
+                // 对端版本 ≥ 1.2.26 用 v2 签名（绑定目标主机，搬到别的库验不过）；老对端只认旧格式
+                using var req = CreateRemoteReadRequest(origin, pathAndQuery, cfg.OwnerName, PeerSupportsV2Signature(lib.Version));
 
                 // 打的是同事个人的库，不是中心 → 用不带中心指纹的客户端
                 using var resp = await GetPeerHttp().SendAsync(req, timeoutCts.Token);
@@ -850,7 +1084,9 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 if (!resp.IsSuccessStatusCode)
                 {
                     _latency.Record(lib.Url, itemSw.Elapsed.TotalMilliseconds, ok: true);
-                    bag.Add((lib, false, false, $"HTTP {(int)resp.StatusCode}", []));
+                    // 复审 E-6(a)：对外不回显 HTTP <code>（端口探测 oracle），细节只进内部日志
+                    bag.Add((lib, false, false, UnreachableLabel, []));
+                    NoteRemoteError($"search {lib.OwnerName} {lib.Url} → HTTP {(int)resp.StatusCode}");
                     return;
                 }
 
@@ -920,7 +1156,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
             {
                 itemSw.Stop();
                 _latency.Record(lib.Url, itemSw.Elapsed.TotalMilliseconds, ok: false);
-                bag.Add((lib, false, false, ex is OperationCanceledException ? "timeout" : ex.GetType().Name, []));
+                bag.Add((lib, false, false, UnreachableLabel, []));
+                NoteRemoteError($"search {lib.OwnerName} {lib.Url} → {(ex is OperationCanceledException ? "timeout/cancel" : ex.GetType().Name + ": " + ex.Message)}");
             }
         });
 
@@ -984,20 +1221,28 @@ public sealed class DiscoveryAndFederationService : IDisposable
 
     private static double GetBestScore(IEnumerable<double> scores) => scores.Where(x => x < 0).DefaultIfEmpty(-1).Min();
 
+    /// <summary>联合检索对外统一的失败文案（不泄露 HTTP 状态码/超时/异常类型）。</summary>
+    public const string UnreachableLabel = "未响应";
+
+    /// <summary>一次联合检索的总预算（含全部目标）；超过的目标按「未响应」处理。</summary>
+    public static readonly TimeSpan OverallSearchBudget = TimeSpan.FromSeconds(3);
+
     private static double NormalizeScore(double score, double bestScore) => Math.Round(score < 0 ? Math.Clamp(score / bestScore, 0.05, 1.0) : 0.5, 4);
 
     public async Task<JsonElement?> FetchRemoteTablesAsync(string selector, string docPath, string? libraryId, CancellationToken ct = default)
     {
         var libraries = await GetAccessibleLibrariesAsync(includeSelf: false, ct);
+        // 未验签的 UDP 条目不拉表（复审 E-2：伪造库不能回灌表格内容）
         var library = libraries.FirstOrDefault(l =>
-            string.Equals(l.Key, selector, StringComparison.OrdinalIgnoreCase) ||
+            IsSearchTarget(l) &&
+            (string.Equals(l.Key, selector, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(PeerAuthService.MakePublicLibKey(l.Key), selector, StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(l.Url.TrimEnd('/'), selector.TrimEnd('/'), StringComparison.OrdinalIgnoreCase));
+            string.Equals(l.Url.TrimEnd('/'), selector.TrimEnd('/'), StringComparison.OrdinalIgnoreCase)));
         if (library is null || !TryGetRemoteOrigin(library.Url, out var origin)) return null;
         var cfg = _getConfig();
         var pathAndQuery = $"/api/tables?path={Uri.EscapeDataString(docPath)}&name={Uri.EscapeDataString(cfg.OwnerName ?? "")}";
         if (!string.IsNullOrWhiteSpace(libraryId)) pathAndQuery += $"&lib={Uri.EscapeDataString(libraryId)}";
-        using var req = CreateRemoteReadRequest(origin, pathAndQuery, cfg.OwnerName);
+        using var req = CreateRemoteReadRequest(origin, pathAndQuery, cfg.OwnerName, PeerSupportsV2Signature(library.Version));
 
         try
         {

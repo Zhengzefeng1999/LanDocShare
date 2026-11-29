@@ -66,8 +66,28 @@ public static class NetworkUtils
         return list;
     }
 
+    private static readonly object _LocalIpLock = new();
+    private static HashSet<string>? _localIpCache;
+    private static long _localIpCacheTicks;
+    private static readonly long LocalIpCacheTtlTicks = TimeSpan.FromSeconds(5).Ticks;
+
+    /// <summary>
+    /// 本机全部 IP（回环 + 各网卡 IPv4 + 主机名解析结果）。结果缓存 5 秒：
+    /// 原来每个请求都 NetworkInterface.GetAllNetworkInterfaces() + Dns.GetHostAddresses(GetHostName())，
+    /// 慢 DNS 环境下一次解析就能拖住监听循环（复审 B-6 / E-2）。
+    /// 返回的是副本，调用方可随意持有/修改。
+    /// </summary>
     public static HashSet<string> GetLocalIps()
     {
+        var now = DateTimeOffset.UtcNow.UtcTicks;
+        HashSet<string>? cached;
+        lock (_LocalIpLock)
+        {
+            cached = _localIpCache;
+            if (cached is not null && now - Interlocked.Read(ref _localIpCacheTicks) < LocalIpCacheTtlTicks)
+                return new HashSet<string>(cached, StringComparer.OrdinalIgnoreCase);
+        }
+
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "127.0.0.1", "::1" };
         foreach (var nic in GetActiveIPv4Adapters())
             set.Add(nic.Ip);
@@ -77,7 +97,23 @@ public static class NetworkUtils
                 set.Add(addr.ToString());
         }
         catch { }
-        return set;
+
+        lock (_LocalIpLock)
+        {
+            _localIpCache = set;
+            Interlocked.Exchange(ref _localIpCacheTicks, DateTimeOffset.UtcNow.UtcTicks);
+        }
+        return new HashSet<string>(set, StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>网卡变化/配置变更后主动让缓存失效。</summary>
+    public static void InvalidateLocalIpCache()
+    {
+        lock (_LocalIpLock)
+        {
+            _localIpCache = null;
+            Interlocked.Exchange(ref _localIpCacheTicks, 0);
+        }
     }
 
     public static string GetPreferredLanIp(IEnumerable<string>? preferredCidrs = null)
@@ -322,10 +358,14 @@ public static class NetworkUtils
     /// 传空表示沿用系统默认的证书链校验。
     /// </param>
     /// <param name="pinScopePolicy">
-    /// 可选：决定「哪些请求才应用指纹校验」。
+    /// 可选：决定「哪些请求必须精确命中指纹」。
     /// 第四轮复审 #2 的坑：同一个 HttpClient 既连登记中心、又连同事的库和备用中心。
     /// 若全局套中心指纹，同事库换成另一张（哪怕已被 Windows 信任）证书就会被误杀，
-    /// 跨库联合检索直接失效。默认实现只对「中心地址」做指纹校验，其余走系统默认校验。
+    /// 跨库联合检索直接失效。所以默认只做「指纹或系统信任」，不排他。
+    /// 传入 policy 后，policy 返回 true 的地址（中心）【只认指纹】：系统信任链再好、指纹不对也拒（复审 A-5：
+    /// 企业 TLS 解密网关 / 误装根证书签出的「中心证书」不能再 MITM 中心）；其它主机保持原逻辑。
+    /// 注意：TLS 回调里只能拿到目标主机名（SslStream.TargetHostName），拿不到端口，
+    /// 所以传给 policy 的是 https://{host}/（端口 443），请按 Host 匹配。
     /// </param>
     public static HttpClient CreateIntranetHttpClient(
         TimeSpan timeout,
@@ -345,21 +385,53 @@ public static class NetworkUtils
 
         var expected = NormalizeThumbprint(pinnedCertSha256);
         if (!string.IsNullOrEmpty(expected))
-        {
-            handler.SslOptions.RemoteCertificateValidationCallback = (_, cert, chain, errors) =>
-            {
-                if (cert is null) return false;
-                // 指纹一致：放行（自签名中心）
-                var thumb = NormalizeThumbprint(Convert.ToHexString(
-                    cert.GetCertHash(System.Security.Cryptography.HashAlgorithmName.SHA256)));
-                if (thumb == expected) return true;
-                // 指纹不一致但系统信任链本身没问题（同事库/备用中心用别的证书）：交给系统判断，
-                // 避免「一个中心指纹杀掉全部跨库访问」。
-                return errors == System.Net.Security.SslPolicyErrors.None;
-            };
-        }
+            handler.SslOptions.RemoteCertificateValidationCallback = CreatePinnedCertificateCallback(expected, pinScopePolicy);
 
         return new HttpClient(handler) { Timeout = timeout };
+    }
+
+    /// <summary>构造「指纹固定」校验回调。独立出来便于测试直接调用委托（不必真的做 TLS 握手）。</summary>
+    public static System.Net.Security.RemoteCertificateValidationCallback CreatePinnedCertificateCallback(
+        string? pinnedCertSha256,
+        Func<Uri, bool>? pinScopePolicy)
+    {
+        var expected = NormalizeThumbprint(pinnedCertSha256);
+        return (sender, cert, chain, errors) =>
+        {
+            if (cert is null) return false;
+            // 指纹一致：放行（自签名中心）
+            var thumb = NormalizeThumbprint(Convert.ToHexString(
+                cert.GetCertHash(System.Security.Cryptography.HashAlgorithmName.SHA256)));
+            if (thumb == expected) return true;
+
+            // policy 判定为中心地址：只认指纹，系统信任链不算数
+            if (pinScopePolicy is not null)
+            {
+                var uri = TryGetTlsTargetUri(sender);
+                if (uri is not null && pinScopePolicy.Invoke(uri)) return false;
+            }
+
+            // 其它主机（同事库/备用中心用别的证书）：指纹不一致但系统信任链本身没问题 → 交给系统判断，
+            // 避免「一个中心指纹杀掉全部跨库访问」。
+            return errors == System.Net.Security.SslPolicyErrors.None;
+        };
+    }
+
+    private static Uri? TryGetTlsTargetUri(object? sender)
+    {
+        try
+        {
+            if (sender is Uri u) return u; // 测试直接传 Uri
+            if (sender is System.Net.Security.SslStream s && !string.IsNullOrWhiteSpace(s.TargetHostName))
+            {
+                var host = s.TargetHostName;
+                if (IPAddress.TryParse(host.Trim('[', ']'), out var addr) && addr.AddressFamily == AddressFamily.InterNetworkV6)
+                    host = $"[{addr}]";
+                return new Uri($"https://{host}/");
+            }
+        }
+        catch { }
+        return null;
     }
 
     /// <summary>把证书指纹规整成「小写、无分隔符」，便于比对。</summary>

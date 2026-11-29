@@ -26,7 +26,8 @@ public sealed class LibraryAccessPolicyTests
                 Fence = new IntranetFenceConfig { EnforceIntranetOnly = false, AllowedIntranetCidrs = ["198.51.100.0/24"] }
             };
             using var fence = new IntranetFenceService(() => cfg);
-            var auth = new PeerAuthService(() => cfg, fence, NodeIdentityStore.LoadOrCreate(temp.FullName), getDepartmentPeers: () => deptRoster);
+            var identity = NodeIdentityStore.LoadOrCreate(temp.FullName);
+            var auth = new PeerAuthService(() => cfg, fence, identity, getDepartmentPeers: () => deptRoster);
 
             var deptLib = new LibraryProfile { Scope = ShareScope.Department };
             var localLib = new LibraryProfile { Scope = ShareScope.LocalOnly };
@@ -36,7 +37,7 @@ public sealed class LibraryAccessPolicyTests
             var legacyPeopleLib = new LibraryProfile { Scope = ShareScope.People };
 #pragma warning restore CS0618
 
-            bool CanRead(string ip, LibraryProfile library) => auth.Authorize(ip, "GET", "/api/search", null, null, null, null, library).Allowed;
+            bool CanRead(string ip, LibraryProfile library, string? adminToken = null) => auth.Authorize(ip, "GET", "/api/search", null, adminToken, null, null, library).Allowed;
 
             // 部门共享：中心名单内不同专业所同事均可访问，名单外 IP 拦截
             Assert.True(CanRead("198.51.100.7", deptLib));
@@ -49,12 +50,14 @@ public sealed class LibraryAccessPolicyTests
             Assert.False(CanRead("198.51.100.7", legacyLanLib));
             Assert.False(CanRead("198.51.100.7", legacyPeopleLib));
 
-            // 即使 DefaultScope 为 LocalOnly，单库设为 Department 仍直接生效；开启全局暂停开关后所有外部同事立即拦截，本机 loopback 仍可读
+            // 即使 DefaultScope 为 LocalOnly，单库设为 Department 仍直接生效；开启全局暂停开关后所有外部同事立即拦截，
+            // 本机 loopback 带管理令牌（库主工作台）仍可读；第十轮 T1：回环不再自动等于库主，不带令牌按普通访客拦截
             cfg.DefaultScope = ShareScope.LocalOnly;
             Assert.True(CanRead("198.51.100.7", deptLib));
             cfg.Paused = true;
             Assert.False(CanRead("198.51.100.7", deptLib));
-            Assert.True(CanRead("127.0.0.1", localLib));
+            Assert.False(CanRead("127.0.0.1", localLib));
+            Assert.True(CanRead("127.0.0.1", localLib, identity.LocalAdminToken));
         }
         finally
         {

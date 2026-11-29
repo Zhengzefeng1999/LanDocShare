@@ -43,10 +43,29 @@ Get-ChildItem -Path $pubDir -Directory |
 $pubSkill2 = Join-Path $pubDir "skill"
 if (Test-Path $pubSkill2) { Remove-Item $pubSkill2 -Recurse -Force }
 
+# 发版公钥（供客户端校验更新包）。打包机上有就注入，没有就不写这个字段
+# （客户端回退用中心公钥验签，不会让老机器卡死）。
+$releasePubPath = Join-Path $PSScriptRoot "release_public_key.pem"
+$releasePubPem = ""
+if (Test-Path $releasePubPath) {
+    $releasePubPem = (Get-Content -LiteralPath $releasePubPath -Raw).Trim()
+}
+
 $localDefaults = Join-Path $PSScriptRoot "site_defaults.local.json"
 if (Test-Path $localDefaults) {
     Copy-Item -LiteralPath $localDefaults -Destination "$pubDir\site_defaults.json" -Force
     Write-Host "已注入 site_defaults.json（含中心地址与证书指纹）" -ForegroundColor DarkGray
+
+    $siteAbs = Join-Path $pubDir "site_defaults.json"
+    $siteCfg = Get-Content -LiteralPath $siteAbs -Raw | ConvertFrom-Json
+    if (-not [string]::IsNullOrWhiteSpace($releasePubPem)) {
+        $siteCfg | Add-Member -NotePropertyName release_public_key_pem -NotePropertyValue $releasePubPem -Force
+        Write-Host "已写入更新包发版公钥" -ForegroundColor DarkGray
+    } else {
+        Write-Host "未提供发版公钥：本包将回退用中心公钥验签" -ForegroundColor Yellow
+    }
+    $siteJson = $siteCfg | ConvertTo-Json -Depth 6
+    [System.IO.File]::WriteAllText($siteAbs, $siteJson, (New-Object System.Text.UTF8Encoding($true)))
 }
 
 # 证书公钥：供需要用浏览器直接访问中心的同事导入

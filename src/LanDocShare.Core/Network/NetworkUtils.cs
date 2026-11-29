@@ -96,6 +96,22 @@ public static class NetworkUtils
         return "127.0.0.1";
     }
 
+    /// <summary>
+    /// 严格回环判定（仅 127.0.0.0/8 与 ::1），【只给鉴权用】。
+    /// 区别于 IsLoopbackOrLocal：后者把「本机任一网卡 IP / 主机名解析结果」也算本机，
+    /// 适合判断「这是不是我自己发的广播」，不能用来判定「请求者是库主」。
+    /// </summary>
+    public static bool IsLoopback(string? ip)
+    {
+        if (string.IsNullOrWhiteSpace(ip)) return false;
+        var normalized = NormalizeIp(ip);
+        if (normalized == "::1") return true;
+        if (!IPAddress.TryParse(normalized, out var address)) return false;
+        if (address.AddressFamily == AddressFamily.InterNetworkV6) return IPAddress.IsLoopback(address);
+        var bytes = address.GetAddressBytes();
+        return bytes.Length == 4 && bytes[0] == 127;
+    }
+
     public static bool IsLoopbackOrLocal(string? ip, IReadOnlySet<string>? localIps = null)
     {
         if (string.IsNullOrWhiteSpace(ip)) return false;

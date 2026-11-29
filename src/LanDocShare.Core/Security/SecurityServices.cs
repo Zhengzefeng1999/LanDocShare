@@ -53,14 +53,29 @@ public sealed class NodeIdentityStore
         return created;
     }
 
-    public Dictionary<string, string> SignOutboundHeaders(string method, string pathAndQuery, string ownerName)
+    /// <summary>
+    /// 给出站请求签名。不带 targetHost/bodySha256 时是旧格式 METHOD|path|device|ts（老服务端只认这个）；
+    /// 带了任一参数则用带 nonce 的 v2 格式，把「打给谁」「请求体哈希」也签进去，防止签名被搬到别的库重放。
+    /// </summary>
+    public Dictionary<string, string> SignOutboundHeaders(
+        string method,
+        string pathAndQuery,
+        string ownerName,
+        string? targetHost = null,
+        string? bodySha256 = null)
     {
         var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
-        var canonical = $"{method.ToUpperInvariant()}|{pathAndQuery}|{DeviceId}|{ts}";
+        var extended = !string.IsNullOrWhiteSpace(targetHost) || !string.IsNullOrWhiteSpace(bodySha256);
+        var nonce = extended ? Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant() : "";
+        var target = (targetHost ?? "").Trim().ToLowerInvariant();
+        var bodySha = string.IsNullOrWhiteSpace(bodySha256) ? "" : bodySha256.Trim().ToLowerInvariant();
+        var canonical = extended
+            ? $"landoc-req2|{method.ToUpperInvariant()}|{pathAndQuery}|{DeviceId}|{ts}|{nonce}|{target}|{bodySha}"
+            : $"{method.ToUpperInvariant()}|{pathAndQuery}|{DeviceId}|{ts}";
         using var ecdsa = ECDsa.Create();
         ecdsa.ImportFromPem(PrivateKeyPem);
         var sig = ecdsa.SignData(Encoding.UTF8.GetBytes(canonical), HashAlgorithmName.SHA256);
-        return new Dictionary<string, string>
+        var headers = new Dictionary<string, string>
         {
             ["X-LanDoc-Device"] = DeviceId,
             ["X-LanDoc-PubKey"] = Convert.ToBase64String(Encoding.UTF8.GetBytes(PublicKeyPem)),
@@ -68,6 +83,32 @@ public sealed class NodeIdentityStore
             ["X-LanDoc-Ts"] = ts,
             ["X-LanDoc-Sig"] = Convert.ToBase64String(sig)
         };
+        if (extended)
+        {
+            headers["X-LanDoc-Nonce"] = nonce;
+            headers["X-LanDoc-Target"] = target;
+        }
+        return headers;
+    }
+
+    private static readonly ConcurrentDictionary<string, long> _seenRequests = new();
+
+    /// <summary>
+    /// 重放防护：同一 (设备, 签名) 在窗口内第二次出现返回 false。进程内有界缓存，中心与库端共用。
+    /// 签名本身受时间窗约束，所以缓存条目过期后即使还在也不会误伤合法请求。
+    /// </summary>
+    public static bool TryConsumeSeenRequest(string? deviceId, string? signature, TimeSpan? window = null)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId) || string.IsNullOrWhiteSpace(signature)) return true;
+        var now = DateTimeOffset.UtcNow.UtcTicks;
+        var expireAt = now + (window ?? TimeSpan.FromMinutes(6)).Ticks;
+        if (_seenRequests.Count > 20_000)
+        {
+            foreach (var kv in _seenRequests)
+                if (kv.Value < now) _seenRequests.TryRemove(kv.Key, out _);
+            if (_seenRequests.Count > 200_000) _seenRequests.Clear();
+        }
+        return _seenRequests.TryAdd(Sha256Hex(deviceId + "|" + signature), expireAt);
     }
 
     public string SignAnchorChallenge(string nonce)
@@ -193,7 +234,10 @@ public sealed class NodeIdentityStore
         string deviceId,
         string tsText,
         string signatureBase64,
-        int maxSkewSeconds = 300)
+        int maxSkewSeconds = 300,
+        string? nonce = null,
+        string? targetHost = null,
+        string? bodySha256 = null)
     {
         try
         {
@@ -203,8 +247,11 @@ public sealed class NodeIdentityStore
 
             using var ecdsa = ECDsa.Create();
             ecdsa.ImportFromPem(publicKeyPem);
-            var canonical = $"{method.ToUpperInvariant()}|{pathAndQuery}|{deviceId}|{tsText}";
             var sig = Convert.FromBase64String(signatureBase64);
+            // 带 nonce 的是 v2 格式（绑定目标主机与请求体哈希）；否则是旧格式，兼容老客户端。
+            var canonical = string.IsNullOrWhiteSpace(nonce)
+                ? $"{method.ToUpperInvariant()}|{pathAndQuery}|{deviceId}|{tsText}"
+                : $"landoc-req2|{method.ToUpperInvariant()}|{pathAndQuery}|{deviceId}|{tsText}|{nonce.Trim()}|{(targetHost ?? "").Trim().ToLowerInvariant()}|{(string.IsNullOrWhiteSpace(bodySha256) ? "" : bodySha256.Trim().ToLowerInvariant())}";
             return ecdsa.VerifyData(Encoding.UTF8.GetBytes(canonical), sig, HashAlgorithmName.SHA256);
         }
         catch
@@ -219,11 +266,20 @@ public sealed class NodeIdentityStore
         return Convert.ToHexString(bytes).ToLowerInvariant();
     }
 
-    public string SignReleaseManifest(string version, string sha256, long size)
+    /// <summary>更新清单规范串。flavor（发布形态，如 fx-dependent / self-contained）非空时才追加，旧清单串不变，新旧互认。</summary>
+    private static string ReleaseCanonical(string version, string sha256, long size, string? flavor)
+        => $"landoc-release|{version.Trim()}|{sha256.Trim().ToLowerInvariant()}|{size}"
+           + (string.IsNullOrWhiteSpace(flavor) ? "" : $"|{flavor.Trim().ToLowerInvariant()}");
+
+    /// <summary>flavor 只允许小写字母、数字、连字符，避免分隔符歧义。</summary>
+    public static bool IsValidReleaseFlavor(string? flavor)
+        => string.IsNullOrWhiteSpace(flavor) || System.Text.RegularExpressions.Regex.IsMatch(flavor.Trim(), "^[a-z0-9-]{1,32}$");
+
+    public string SignReleaseManifest(string version, string sha256, long size, string flavor = "")
     {
         using var ecdsa = ECDsa.Create();
         ecdsa.ImportFromPem(PrivateKeyPem);
-        var canonical = $"landoc-release|{version.Trim()}|{sha256.Trim().ToLowerInvariant()}|{size}";
+        var canonical = ReleaseCanonical(version, sha256, size, flavor);
         var bytes = Encoding.UTF8.GetBytes(canonical);
         return Convert.ToBase64String(ecdsa.SignData(bytes, HashAlgorithmName.SHA256));
     }
@@ -244,16 +300,17 @@ public sealed class NodeIdentityStore
         }
     }
 
-    public static bool VerifyReleaseManifest(string? publicKeyPem, string version, string sha256, long size, string signatureBase64)
+    public static bool VerifyReleaseManifest(string? publicKeyPem, string version, string sha256, long size, string signatureBase64, string flavor = "")
     {
         if (string.IsNullOrWhiteSpace(publicKeyPem) || string.IsNullOrWhiteSpace(version) ||
             string.IsNullOrWhiteSpace(sha256) || size <= 0 || string.IsNullOrWhiteSpace(signatureBase64))
             return false;
+        if (!IsValidReleaseFlavor(flavor)) return false;
         try
         {
             using var ecdsa = ECDsa.Create();
             ecdsa.ImportFromPem(publicKeyPem.Trim());
-            var canonical = $"landoc-release|{version.Trim()}|{sha256.Trim().ToLowerInvariant()}|{size}";
+            var canonical = ReleaseCanonical(version, sha256, size, flavor);
             var bytes = Encoding.UTF8.GetBytes(canonical);
             var sig = Convert.FromBase64String(signatureBase64);
             return ecdsa.VerifyData(bytes, sig, HashAlgorithmName.SHA256);

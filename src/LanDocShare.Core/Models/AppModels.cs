@@ -238,6 +238,13 @@ public sealed class BoundDevice
     public string BoundAt { get; set; } = "";
     public string LastIp { get; set; } = "";
     public string LastUsedAt { get; set; } = "";
+
+    /// <summary>
+    /// 这把设备钥匙是怎么绑上的：Activation = 6 位激活码；Admin = 管理员/本机工作台；
+    /// StaticIp = 固定 IP 登录时顺手绑定（只给只读检索，不授予管理角色）；
+    /// Legacy = 旧数据（没有这个字段），来源不明但按可信处理，以兼容存量安装。
+    /// </summary>
+    public string BoundSource { get; set; } = "Legacy";
 }
 
 public sealed class AuthorizedPeer

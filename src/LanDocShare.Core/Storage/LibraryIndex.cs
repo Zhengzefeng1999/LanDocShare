@@ -263,7 +263,7 @@ public sealed class LibraryIndex : IDisposable
             try
             {
                 var count = string.IsNullOrEmpty(extDb)
-                    ? SyncMarkdownDirectoryOnly(MarkdownRootDir, force)
+                    ? SyncMarkdownDirectoryOnly(MarkdownRootDir, force, ct)
                     : SyncFromExternalDbAndMarkdown(extDb, MarkdownRootDir, onProgress, force, ct);
                 Interlocked.Exchange(ref _validatedMountVersion, sourceVersion);
                 _lastMountedSyncTick = Environment.TickCount64;
@@ -701,7 +701,7 @@ public sealed class LibraryIndex : IDisposable
         }
     }
 
-    private int SyncMarkdownDirectoryOnly(string mdDir, bool force = false)
+    private int SyncMarkdownDirectoryOnly(string mdDir, bool force = false, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(mdDir) || !Directory.Exists(mdDir))
             throw new DirectoryNotFoundException("Markdown 目录不可访问。");
@@ -711,12 +711,12 @@ public sealed class LibraryIndex : IDisposable
             // 手动「立即刷新」(force=true) 必须真正重读正文：
             // 纯 Markdown 模式只比 大小 + 秒级 mtime，等长替换+保留时间戳会永久漏掉
             // （复审第五轮 #2）。增量按 _mountedSnapshotReady && !force 才算数。
-            SyncMarkdownFiles(dst, mdDir, _mountedSnapshotReady && !force);
+            SyncMarkdownFiles(dst, mdDir, _mountedSnapshotReady && !force, ct);
             return Convert.ToInt32(ExecuteScalar(dst, "SELECT COUNT(*) FROM documents") ?? 0);
         }
     }
 
-    private static void SyncMarkdownFiles(SqliteConnection dst, string mdDir, bool incremental)
+    private static void SyncMarkdownFiles(SqliteConnection dst, string mdDir, bool incremental, CancellationToken ct = default)
     {
         var fullRoot = Path.GetFullPath(mdDir);
         var known = new Dictionary<string, (long Size, double Mtime)>(StringComparer.OrdinalIgnoreCase);
@@ -728,8 +728,11 @@ public sealed class LibraryIndex : IDisposable
         }
 
         using var tx = dst.BeginTransaction();
+        int seen = 0;
         foreach (var file in Directory.EnumerateFiles(fullRoot, "*.md", SearchOption.AllDirectories))
         {
+            // 纯 Markdown 分支也要能「停止扫描」（复审第六轮 #2）
+            if (++seen % 200 == 0) ct.ThrowIfCancellationRequested();
             var rel = NormalizeRelPath(Path.GetRelativePath(fullRoot, file));
             var stem = Path.GetFileNameWithoutExtension(rel);
             var innerExt = Path.GetExtension(stem).TrimStart('.');

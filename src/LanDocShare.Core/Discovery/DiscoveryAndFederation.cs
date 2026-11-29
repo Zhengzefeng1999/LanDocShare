@@ -934,9 +934,13 @@ public sealed class DiscoveryAndFederationService : IDisposable
         foreach (var hit in allHits)
         {
             var foldedPath = FoldKeyPath(hit.Path);
+            // 折叠键带上「库标识」：两个库各自都有 reports/draft.md 时，
+            // 内容可能完全不同，不能合并成一条（复审第六轮 #3）。
+            // 真正「同一库被重复收录」的情况已经在上游按 key 去重，这里不再跨库合并。
+            var libTag = (hit.LibKey ?? "") + "|" + (hit.LibId ?? "");
             var docKey = foldedPath.Length > 0
-                ? $"{NormText(hit.Ext)}|{foldedPath}"
-                : $"{NormText(hit.Title)}|{NormText(hit.Ext)}|{FoldKeyPath(Path.GetFileName(hit.Path ?? ""))}";
+                ? $"{libTag}|{NormText(hit.Ext)}|{foldedPath}"
+                : $"{libTag}|{NormText(hit.Title)}|{NormText(hit.Ext)}|{FoldKeyPath(Path.GetFileName(hit.Path ?? ""))}";
             var src = new FederatedHitSource(hit.LibOwner, hit.LibName, hit.LibKey, hit.LibId, hit.Path, hit.RawPath, hit.TableCount);
             if (!seen.TryGetValue(docKey, out var entry))
             {

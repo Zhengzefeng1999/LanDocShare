@@ -397,9 +397,14 @@ public sealed class UpdateService
 
             # 统一恢复出口：无论解包/复制/启动在哪一步失败，都回到旧版本
             $backup = '{{Esc(backupDir)}}'
+            $script:startedPid = 0
             function Restore-Previous([string]$reason) {
                 Write-Log ("ROLLBACK: " + $reason)
-                try { Get-Process -Name LanDocShare -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue } catch {}
+                # 只停「本次启动的那个进程」，不能按进程名全杀 ——
+                # 同机可能还跑着独立登记中心实例（复审第六轮 #1）。
+                if ($script:startedPid -gt 0) {
+                    try { Stop-Process -Id $script:startedPid -Force -ErrorAction SilentlyContinue } catch {}
+                }
                 Start-Sleep -Seconds 2
                 if (Test-Path $backup) {
                     try {
@@ -437,9 +442,11 @@ public sealed class UpdateService
             }
 
             # 先整体快照当前版本，失败可回滚
-            if (Test-Path $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
-            New-Item -ItemType Directory -Force -Path $backup | Out-Null
+            # 复审第六轮 #1：目录创建也算在「可能失败且此时原进程已退出」的范围内，
+            # 必须进 try，否则异常会让脚本原地终止、旧版再也不被拉起。
             try {
+                if (Test-Path $backup) { Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction Stop }
+                New-Item -ItemType Directory -Force -Path $backup -ErrorAction Stop | Out-Null
                 Copy-Item -Path (Join-Path $appDir '*') -Destination $backup -Recurse -Force
                 Write-Log "Snapshot current version to $backup"
             } catch {
@@ -467,6 +474,12 @@ public sealed class UpdateService
             }
 
             Write-Log "Files copied. Starting new version for health check..."
+            # 关键顺序（复审第六轮 #1）：必须在 Start-Process 之前清理旧的就绪标记。
+            # 原实现先启动、后清理，若新进程启动很快、已经写好标记（而端口又不在候选列表里），
+            # 就会被这里的 Remove-Item 删掉，健康检查永远读不到 → 健康的新版本被回滚。
+            $readyFile = Join-Path $appDir '.landoc-ready'
+            try { if (Test-Path $readyFile) { Remove-Item -LiteralPath $readyFile -Force } } catch { }
+            $launchAt = Get-Date
             # Start-Process 本身也会失败（exe 不是有效可执行文件 / 被占用），
             # 在 $ErrorActionPreference='Stop' 下会直接终止脚本、跳过回滚。
             # 真实端到端测试就踩到这条：坏包更新后程序起不来且没有自动恢复。
@@ -479,18 +492,19 @@ public sealed class UpdateService
             if ($null -eq $proc) {
                 Restore-Previous "启动新版本未返回进程句柄"
             }
+            $script:startedPid = $proc.Id
             $healthy = $false
             # 健康判定优先读「新进程自己写的就绪文件」（含真实监听地址），
             # 读不到再退回候选端口探测 —— 自定义端口/端口冲突换端口都能覆盖。
             $expectedVersion = $targetVersion
-            $readyFile = Join-Path $appDir '.landoc-ready'
-            try { if (Test-Path $readyFile) { Remove-Item -LiteralPath $readyFile -Force } } catch { }
             for ($i = 0; $i -lt 40; $i++) {
                 Start-Sleep -Seconds 1
                 if ($proc.HasExited) { break }
 
                 if (Test-Path $readyFile) {
                     try {
+                        # 只认本次启动之后写的标记，避免读到上一次的残留
+                        if ((Get-Item -LiteralPath $readyFile).LastWriteTime -lt $launchAt.AddSeconds(-2)) { throw 'stale ready file' }
                         $info = Get-Content -LiteralPath $readyFile -Raw | ConvertFrom-Json
                         if ($info.version -eq $expectedVersion -and $info.url) {
                             try {
@@ -522,7 +536,6 @@ public sealed class UpdateService
             }
 
             if (-not $healthy) {
-                try { if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } } catch {}
                 Restore-Previous "新版本健康检查未通过（目标 $expectedVersion）"
             }
 

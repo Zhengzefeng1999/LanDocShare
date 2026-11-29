@@ -34,11 +34,30 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
     /// </summary>
     public X509Certificate2? HubCertificate { get; private set; }
     public bool HubUsesHttps => HubCertificate is not null;
-    /// <summary>当前中心监听协议是否与配置期望一致（配了证书就应该是 HTTPS）。</summary>
+    /// <summary>
+    /// 当前中心监听是否与配置期望一致：协议要一致，证书文件也要是同一个。
+    /// 复审第六轮 #6：只比协议会让「HTTPS 换成另一张证书」继续沿用旧证书。
+    /// </summary>
     private bool HubHttpsMatchesConfig()
     {
         var wantHttps = !string.IsNullOrWhiteSpace(Config.HubCertPath);
-        return HubUsesHttps == wantHttps;
+        if (HubUsesHttps != wantHttps) return false;
+        if (!wantHttps) return true;
+        // 比对证书指纹，换证必须重建
+        try
+        {
+            using var want = WorkspaceConfig.TryLoadHubCertificate(Config);
+            if (want is null) return false;
+            var wantThumb = Convert.ToHexString(want.GetCertHash(System.Security.Cryptography.HashAlgorithmName.SHA256));
+            var curThumb = HubCertificate is null
+                ? ""
+                : Convert.ToHexString(HubCertificate.GetCertHash(System.Security.Cryptography.HashAlgorithmName.SHA256));
+            return string.Equals(wantThumb, curThumb, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>登记中心证书加载失败的原因（界面可提示，避免「配了证书却还是 HTTP」无从排查）。</summary>

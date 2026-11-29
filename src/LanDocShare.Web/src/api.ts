@@ -117,6 +117,8 @@ export interface LibraryProfile {
   mountedMarkdownDir: string;
   /** 当前 Markdown 目录是否由系统探测自动填入（换库时允许被清空/重探） */
   mountedMarkdownDirAutoFilled?: boolean;
+  /** "Auto" | "Manual" | ""（历史未知） */
+  mountedMarkdownDirSource?: string;
   enabled: boolean;
   scope: 'Department' | 'LocalOnly';
   useCustomAccess: boolean;

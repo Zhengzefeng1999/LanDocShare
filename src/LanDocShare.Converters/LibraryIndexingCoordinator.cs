@@ -272,7 +272,9 @@ public sealed class LibraryIndexingCoordinator : IDisposable
 
                     if (idx.Profile.Mode == LibraryMode.MountedIndex)
                     {
-                        idx.RefreshMountedLibrary();
+                        // 文件监听只是「有改动」，走增量即可；强制全量重读留给手动「立即刷新」
+                        //（复审第六轮 #2：原来默认 force=true，改一个文件就全库读取+重写）
+                        idx.RefreshMountedLibrary(force: false, ct: ct);
                         RefreshSnapshotForLibrary(idx);
                         anyUpdated = true;
                         continue;

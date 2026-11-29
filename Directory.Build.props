@@ -5,8 +5,8 @@
     （VersionConsistencyTests 会在两者不一致时让测试失败）。
   -->
   <PropertyGroup>
-    <VersionPrefix>1.2.5</VersionPrefix>
-    <FileVersion>1.2.5.0</FileVersion>
-    <ProductVersion>1.2.5</ProductVersion>
+    <VersionPrefix>1.2.6</VersionPrefix>
+    <FileVersion>1.2.6.0</FileVersion>
+    <ProductVersion>1.2.6</ProductVersion>
   </PropertyGroup>
 </Project>

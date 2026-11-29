@@ -987,7 +987,7 @@ public static class LibraryServerBuilder
                     if (string.IsNullOrEmpty(mdDir) && !string.IsNullOrEmpty(detMd))
                     {
                         incoming.MountedMarkdownDir = detMd!;
-                        incoming.MountedMarkdownDirAutoFilled = true;   // 服务端探测填入
+                        incoming.MountedMarkdownDirSource = "Auto";   // 服务端探测填入
                     }
                 }
                 if (!string.IsNullOrEmpty(incoming.MountedMarkdownDir) && !Directory.Exists(incoming.MountedMarkdownDir))
@@ -1341,6 +1341,8 @@ public static class LibraryServerBuilder
             }
 
             // 多库聚合审计结果
+            // 复审第六轮 #5：单库只取前 N 条，却用各库完整总数分页 → 后面的页会空白、总数也不对。
+            // 这里按「实际取到的行数」作为可分页总数，宁可少报也不给出点不动的页码。
             int fetchSize = Math.Clamp(filter.Page * filter.PageSize, 50, 200);
             var perLibFilter = filter with { Page = 1, PageSize = fetchSize };
             var allEvents = new List<AuditEventDto>();
@@ -1367,6 +1369,8 @@ public static class LibraryServerBuilder
 
             int pageSize = Math.Clamp(filter.PageSize, 10, 200);
             int page = Math.Max(1, filter.Page);
+            // 实际可翻页的总数以「本次真正取到的记录数」为准（跨库合并后）
+            int pageableTotal = allEvents.Count;
             var pagedEvents = allEvents
                 .OrderByDescending(e => e.Ts, StringComparer.Ordinal)
                 .ThenByDescending(e => e.Id)
@@ -1388,7 +1392,8 @@ public static class LibraryServerBuilder
             return Results.Json(new
             {
                 recentEvents = pagedEvents,
-                totalCount = totalSum,
+                totalCount = pageableTotal,
+                recordedTotal = totalSum,   // 各库真实总量（可能与可分页总数不同，界面可提示「仅显示最近 N 条」）
                 page,
                 pageSize,
                 distinctVisitors = visitorSet.OrderBy(v => v, StringComparer.OrdinalIgnoreCase).ToList(),
@@ -1403,7 +1408,11 @@ public static class LibraryServerBuilder
             if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
             var regUrl = (host.Config.RegistryUrl ?? "").Trim().TrimEnd('/');
             if (host.Config.EnableHubServer && host.ActiveHubPort is { } hp)
-                regUrl = $"http://{host.Fence.Current.ActiveIp}:{hp}";
+            {
+                // 跟随中心实际监听协议（复审第六轮 #6：原来写死 http://，中心上了 HTTPS 后导出的 skill 连不上）
+                var hubScheme = host.HubUsesHttps ? "https" : "http";
+                regUrl = $"{hubScheme}://{host.Fence.Current.ActiveIp}:{hp}";
+            }
 
             if (!string.IsNullOrWhiteSpace(regUrl) && !host.Config.EnableHubServer)
             {

@@ -68,6 +68,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
       mountedIndexDbPath: '',
       mountedMarkdownDir: '',
       mountedMarkdownDirAutoFilled: false,
+      mountedMarkdownDirSource: '',
       enabled: true,
       scope: defaultScope,
       useCustomAccess: false,
@@ -78,9 +79,15 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
   // 记录「上一次自动探测填进来的 Markdown 路径」。
   // 换库时只有它还能被自动清掉；用户手工选的路径不动，避免误删。
   const autoFilledMdDirRef = React.useRef<string>('');
-  // 从已保存配置恢复「这个目录当初是自动探测填入的」这一事实（体现在结构体字段里）
-  const syncAutoFilledFromProfile = (profile: { mountedMarkdownDir?: string; mountedMarkdownDirAutoFilled?: boolean }) => {
-    autoFilledMdDirRef.current = profile.mountedMarkdownDirAutoFilled ? (profile.mountedMarkdownDir || '') : '';
+  // 从已保存配置恢复目录来源（Auto / Manual / 历史未知）
+  const syncAutoFilledFromProfile = (profile: {
+    mountedMarkdownDir?: string;
+    mountedMarkdownDirSource?: string;
+    mountedMarkdownDirAutoFilled?: boolean;
+  }) => {
+    const src = profile.mountedMarkdownDirSource || (profile.mountedMarkdownDirAutoFilled ? 'Auto' : '');
+    autoFilledMdDirRef.current = src === 'Auto' ? (profile.mountedMarkdownDir || '') : '';
+    return src;
   };
 
   const inspectDbPath = async (dbPath: string, requestedFor?: string) => {
@@ -116,7 +123,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
           const cur = prev.mountedMarkdownDir;
           if (cur && cur !== autoFilledMdDirRef.current) return prev;
           autoFilledMdDirRef.current = res.detectedMarkdownDir;
-          return { ...prev, mountedMarkdownDir: res.detectedMarkdownDir, mountedMarkdownDirAutoFilled: true };
+          return { ...prev, mountedMarkdownDir: res.detectedMarkdownDir, mountedMarkdownDirSource: 'Auto', mountedMarkdownDirAutoFilled: true };
         });
       }
     } catch (err: any) {
@@ -160,7 +167,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     const picked = await pickNativePath('folder', '选择对应的 markdown 文件夹');
     if (picked && editing) {
       autoFilledMdDirRef.current = ''; // 用户手工指定，后续换库不再自动覆盖
-      setEditing({ ...editing, mountedMarkdownDir: picked, mountedMarkdownDirAutoFilled: false });
+      setEditing({ ...editing, mountedMarkdownDir: picked, mountedMarkdownDirSource: 'Manual', mountedMarkdownDirAutoFilled: false });
     }
   };
 
@@ -581,7 +588,11 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                         type="text"
                         id="library-markdown-path"
                         value={editing.mountedMarkdownDir}
-                        onChange={(e) => setEditing({ ...editing, mountedMarkdownDir: e.target.value })}
+                        onChange={(e) => {
+                  // 手工改写目录 → 立刻把来源标成 Manual，避免残留 Auto 标记导致换库被清空
+                  autoFilledMdDirRef.current = '';
+                  setEditing({ ...editing, mountedMarkdownDir: e.target.value, mountedMarkdownDirSource: 'Manual', mountedMarkdownDirAutoFilled: false });
+                }}
                         placeholder="选完 index.db 会自动探测同级 markdown/ 目录，也可手动指定"
                         className="min-w-0 flex-1 rounded-xl border border-slate-200 px-3.5 py-2 font-mono text-xs focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
                       />

@@ -58,12 +58,20 @@ Compress-Archive -Path "$pubDir\*" -DestinationPath $zipPath -Force
 $sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
 $size = (Get-Item $zipPath).Length
 $manifest = @{
-    version = "1.2.5"
+    version = "1.2.6"
     file = "LanDocShare.zip"
     sha256 = $sha
     size = $size
     released_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
     notes = @(
+        "修复：更新脚本先清理就绪标记再启动，避免新版本写得快反被删掉导致健康版本被回滚；且只认本次启动后写的标记",
+        "修复：备份目录创建失败也走统一回滚（此前原进程已退出，异常会让旧版再也不被拉起）",
+        "修复：回滚只停本次启动的进程，不再按进程名误杀同机的独立登记中心",
+        "修复：纯 Markdown 挂载也能「停止扫描」；文件监听刷新改为增量，改一个文件不再全库重读",
+        "修复：联合检索折叠键加入库标识，两个库各自都有 reports/draft.md 时不再共用一条正文",
+        "修复：审计多库分页总数改为实际可取行数，不再出现点得动却空白的高页码",
+        "修复：AI 助手导出地址跟随中心实际协议；HTTPS 换证会按证书指纹重建监听",
+        "修复：Markdown 目录来源改为三态（自动/手工/历史未知），手输目录会同步清除自动标记",
         "修复：一键更新脚本的端口变量笔误（`$port` 未赋值）导致健康检查永远失败、正常启动也被回滚",
         "修复：一键更新的目标版本改用发布清单里的版本，不再拿当前运行版本比对",
         "修复：更新脚本统一恢复出口，解包/拷贝/启动/健康检查任一失败都会回滚并清理新增文件",

@@ -6,7 +6,7 @@ namespace LanDocShare.Core.Models;
 
 public static class AppConstants
 {
-    public const string Version = "1.2.5";
+    public const string Version = "1.2.6";
     public const int DefaultLibraryPort = 8766;
     public const int DefaultRegistryPort = 8767;
     public const int DefaultUdpDiscoveryPort = 48766;
@@ -297,11 +297,19 @@ public sealed class LibraryProfile
     public string MountedMarkdownDir { get; set; } = "";
 
     /// <summary>
-    /// 当前 MountedMarkdownDir 是否是系统「探测 index.db 自动填入」的（而不是用户手选）。
-    /// 换库时只有自动填入的才允许被清掉/重探；来源随配置持久化，
-    /// 否则重开应用后这条信息丢失，已保存挂载的自动目录会被误当成手动指定值（复审第五轮 #4）。
+    /// Markdown 目录的来源：
+    /// "Auto" = 系统探测 index.db 自动填入；"Manual" = 用户自己选的；
+    /// "" = 历史配置未知（老版本保存的，无法区分）。
+    /// 换库时 Auto 可直接清空重探，Manual 保留，未知则需界面确认（复审第六、五轮 #4）。
     /// </summary>
-    public bool MountedMarkdownDirAutoFilled { get; set; } = false;
+    public string MountedMarkdownDirSource { get; set; } = "";
+
+    /// <summary>兼容旧字段：等价于 MountedMarkdownDirSource == "Auto"。</summary>
+    public bool MountedMarkdownDirAutoFilled
+    {
+        get => string.Equals(MountedMarkdownDirSource, "Auto", StringComparison.OrdinalIgnoreCase);
+        set => MountedMarkdownDirSource = value ? "Auto" : "Manual";
+    }
 
     public bool Enabled { get; set; } = true;
     public ShareScope Scope { get; set; } = ShareScope.Department;

@@ -170,8 +170,6 @@ public sealed class LibraryIndex : IDisposable
             candidates.Add(parent);
             foreach (var sub in new[] { "markdown", "md", "docs", "articles" })
                 candidates.Add(Path.Combine(parent, sub));
-            var grand = Directory.GetParent(parent)?.FullName;
-            if (!string.IsNullOrWhiteSpace(grand)) candidates.Add(grand);
         }
 
         // 用 documents 表里的真实样本相对路径探测哪个目录真正对得上磁盘上的 .md 文件
@@ -247,6 +245,51 @@ public sealed class LibraryIndex : IDisposable
         if (!deferInitialMountSync) RefreshMountedLibrary();
     }
 
+    /// <summary>
+    /// 磁盘上的旁路快照是不是为【当前数据源】建的（第九轮 #1）：挂载 index.db 时比对已保存的来源标识，
+    /// 纯 Markdown 目录时比对已保存的目录签名。证明不了就不算——否则换了源之后取消首次同步，会对外提供上一个源的旧正文。
+    /// </summary>
+    private bool OnDiskSnapshotBelongsToCurrentSource(string extDbPath, out string whyNot)
+    {
+        whyNot = "";
+        try
+        {
+            using var conn = OpenPrimaryConnection(readOnly: true);
+            string ReadMeta(string key) => Convert.ToString(ExecuteScalar(conn, "SELECT value FROM meta WHERE key = $k", ("$k", key))) ?? "";
+            int rows = Convert.ToInt32(ExecuteScalar(conn, "SELECT COUNT(*) FROM documents") ?? 0);
+            if (rows == 0)
+            {
+                whyNot = "缓存里还没有文档";
+                return false;
+            }
+            if (string.IsNullOrEmpty(extDbPath))
+            {
+                var savedMd = ReadMeta("mounted_md_sig");
+                var curMd = ComputeMarkdownDirSignature(string.IsNullOrWhiteSpace(MarkdownRootDir) ? "" : Path.GetFullPath(MarkdownRootDir));
+                if (string.IsNullOrEmpty(savedMd) || !string.Equals(savedMd, curMd, StringComparison.Ordinal))
+                {
+                    whyNot = "缓存不是为当前 Markdown 目录建的，或目录已变化";
+                    return false;
+                }
+                return true;
+            }
+            var savedId = ReadMeta("mounted_src_db_id");
+            var curId = ComputeSourceDbIdentity(extDbPath);
+            if (string.IsNullOrEmpty(savedId) || string.IsNullOrEmpty(curId) ||
+                !string.Equals(savedId, curId, StringComparison.OrdinalIgnoreCase))
+            {
+                whyNot = "缓存不是为当前 index.db 建的（来源标识缺失或不同）";
+                return false;
+            }
+            return true;
+        }
+        catch
+        {
+            whyNot = "无法读取缓存元数据";
+            return false;
+        }
+    }
+
     public void InvalidateMountedSnapshot()
     {
         if (Profile.Mode == LibraryMode.MountedIndex && !IsReadOnlyDirectTrigramMount)
@@ -288,12 +331,23 @@ public sealed class LibraryIndex : IDisposable
             catch (OperationCanceledException)
             {
                 // 用户主动「停止扫描」：事务已回滚，库内容仍是上一次完整结果。
-                // 这里把快照重新标为有效，避免界面把已建好的索引显示成 0 篇
+                // 快照本来就是为【当前数据源】建的（同一版本）→ 重新标为有效，避免界面把已建好的索引显示成 0 篇
                 //（复审第五轮 #5：取消不应让库变成「半成品」或不可读）。
-                Interlocked.Exchange(ref _validatedMountVersion, Interlocked.Read(ref _mountedSourceVersion));
-                _mountedSnapshotReady = true;
+                // 但换了数据源（A→B）后首次同步被取消时，磁盘上留下的还是 A 的正文，不能当成 B 的有效快照
+                //（第九轮 #1：否则暂停搜索的 B 库仍能返回 A 的结果）。
                 NeedsInitialMountSync = true;
-                MountStatusNote = "本次挂载同步已停止（保留上一次完整索引，可重新开始）";
+                // 「上次完整结果」是不是【当前数据源】的，要看磁盘上的来源标识，而不是内存里的版本计数：
+                // 新建的 LibraryIndex（换源后重载）两个计数器初值都是 0，单看它们会把 A 的旧快照当成 B 的。
+                if (OnDiskSnapshotBelongsToCurrentSource(extDb, out string whyNot))
+                {
+                    Interlocked.Exchange(ref _validatedMountVersion, Interlocked.Read(ref _mountedSourceVersion));
+                    _mountedSnapshotReady = true;
+                    MountStatusNote = "本次挂载同步已停止（保留上一次完整索引，可重新开始）";
+                }
+                else
+                {
+                    MountStatusNote = $"本次首次同步已停止：库内容尚未就绪（{whyNot}），请点「立即刷新」重新开始";
+                }
                 throw;
             }
             catch (Exception ex) when (ex is IOException or SqliteException or InvalidDataException or UnauthorizedAccessException)
@@ -445,6 +499,10 @@ public sealed class LibraryIndex : IDisposable
             bool sourceDbChanged = !string.IsNullOrEmpty(savedDbId)
                                    && !string.IsNullOrEmpty(currentDbId)
                                    && !string.Equals(savedDbId, currentDbId, StringComparison.OrdinalIgnoreCase);
+            // 第九轮 #1：老版本建的缓存没有来源标识（mounted_src_db_id 为空），无法证明缓存里的正文来自当前这个 index.db。
+            // 走到全量同步（签名已变或手动刷新）且缓存里已有文档 → 按「换了源」处理，整体重读正文；
+            // 热启动快路径（源库没动）不受影响。否则 A、B 两库有同路径、等长、元数据一致的文档时，换到 B 仍返回 A 的旧正文。
+            bool sourceIdentityUnknown = string.IsNullOrEmpty(savedDbId) && !string.IsNullOrEmpty(currentDbId);
 
             var savedMdSig = Convert.ToString(ExecuteScalar(dst, "SELECT value FROM meta WHERE key = 'mounted_md_sig'")) ?? "";
             // 首次升级到带 md 签名的版本时 savedMdSig 为空：此时只登记当前签名，不强制全量重读，
@@ -462,6 +520,7 @@ public sealed class LibraryIndex : IDisposable
             {
                 int existingCount = Convert.ToInt32(ExecuteScalar(dst, "SELECT COUNT(*) FROM documents") ?? 0);
                 if (existingCount > 0) EnsureFtsHealthy(dst, existingCount);
+                if (sourceIdentityUnknown && existingCount > 0) sourceDbChanged = true;
             }
 
             // 热启动极速通道：校验 SQLite 官方 change_counter + 文件长度/mtime + -wal 盐值，源库未发生任何改动时毫秒级就绪
@@ -596,19 +655,38 @@ public sealed class LibraryIndex : IDisposable
                     var indexedAt = reader.IsDBNull(6) ? "" : reader.GetString(6);
                     int withdrawn = reader.GetInt32(7);
 
+                    // D-5：按 rel_path 读盘只读 Markdown（非 .md 不读）；在这里先算好，Diff 与后面的取正文共用
+                    var diskMd = SafeResolveMarkdownFile(rel);
+                    bool diskMdIsMarkdown = diskMd is not null && File.Exists(diskMd) &&
+                                            diskMd.EndsWith(".md", StringComparison.OrdinalIgnoreCase);
+
                     // 增量元数据 Diff：若已有旁路记录且元数据未变，零磁盘读取、零正文重写；仅撤回状态变化时极速原地更新 withdrawn
                     if (!bulkRebuildMode && existing.TryGetValue(rel, out var cur))
                     {
                         // force=true（手动「立即刷新」）一律重读正文：
                         // 逐文件 path|size|mtime 签名抓不到「等长替换 + 保留旧时间戳」，
                         // 只有真读一遍才能保证手动刷新一定看到最新正文（复审第四轮 #6）。
-                        bool metaSame = !mdDirChanged && !sourceDbChanged && !force && cur.SourceMissing == 0
+                        // 第九轮 #1（旧格式库原地更新）：源表没有逐行修改时间（src_mtime 恒为 0）时，等长改正文后
+                    // 元数据完全一样，逐行 Diff 会当成没变而跳过。能走到这里说明源库签名已经变了（否则走快路径），
+                    // 就把这些行逐条比对正文（旁路库主键点查，毫秒级），不一样才重读。
+                    bool legacySourceRows = !cols.Contains("src_mtime");
+                    bool sourceDbSigChanged = force || !string.Equals(Convert.ToString(ExecuteScalar(dst, "SELECT value FROM meta WHERE key = 'mounted_src_db_sig'")) ?? "", currentSig, StringComparison.Ordinal);
+                    bool metaSame = !mdDirChanged && !sourceDbChanged && !force && cur.SourceMissing == 0
                             && string.Equals(cur.Title, title, StringComparison.Ordinal)
                             && string.Equals(cur.Ext, ext, StringComparison.Ordinal)
                             && string.Equals(cur.SourcePath, srcPath, StringComparison.Ordinal)
                             && cur.Size == size
                             && Math.Abs(cur.Mtime - mtime) < 0.001
                             && (string.IsNullOrWhiteSpace(indexedAt) || string.Equals(cur.IndexedAt, indexedAt, StringComparison.Ordinal));
+                        if (metaSame && legacySourceRows && sourceDbSigChanged && !diskMdIsMarkdown)
+                        {
+                            pFetchRel.Value = rawRel;
+                            var srcContent = Convert.ToString(fetchContentCmd.ExecuteScalar()) ?? "";
+                            var normalized = CjkSpaceRegex.Replace(StripFrontmatter(srcContent), "");
+                            if (normalized.Length > MaxIndexedContentChars) normalized = normalized[..MaxIndexedContentChars];
+                            var cachedContent = Convert.ToString(ExecuteScalar(dst, "SELECT content FROM documents WHERE rel_path = $r", ("$r", rel))) ?? "";
+                            metaSame = string.Equals(cachedContent, normalized, StringComparison.Ordinal);
+                        }
                         if (metaSame)
                         {
                             if (cur.Withdrawn != withdrawn)
@@ -624,9 +702,9 @@ public sealed class LibraryIndex : IDisposable
                     }
 
                     // 优先直接读取磁盘上的原始未分词 Markdown（避免旧库 jieba 空格切碎“水面线”等专名及破坏表格）
+                    // 复审第十轮 D-5：diskMdIsMarkdown 已在 Diff 前算好（非 .md 不读，防恶意 index.db 把任意文本文件索引进库）
                     string? rawMd = null;
-                    var diskMd = SafeResolveMarkdownFile(rel);
-                    if (diskMd is not null && File.Exists(diskMd))
+                    if (diskMdIsMarkdown)
                     {
                         try { rawMd = File.ReadAllText(diskMd, Encoding.UTF8); } catch { }
                     }
@@ -968,6 +1046,9 @@ public sealed class LibraryIndex : IDisposable
         if (IsReadOnlyDirectTrigramMount) return false;
         var cleanRel = NormalizeRelPath(relPath);
         var cleanBody = StripFrontmatter(markdownBody ?? "");
+        // 复审第十轮 D-4：自建库也截断（以前只有挂载路径截断，超大正文原样进 content 与 FTS 索引）
+        if (cleanBody.Length > MaxIndexedContentChars)
+            cleanBody = cleanBody[..MaxIndexedContentChars];
         var tableCount = CountTablesFast(cleanBody);
         lock (_writeLock)
         {
@@ -1385,13 +1466,43 @@ public sealed class LibraryIndex : IDisposable
             }
         }
 
+        // 复审第十轮 D-3 / B-9：词数与词长有界。每个词都会变成一次全表 instr(lower(content))，
+        // 一条 200 字的查询能塞进约 100 个词，等于让库主机器为一个请求扫 100 遍全库。
+        const int MaxIncludeTerms = 8, MaxExcludeTerms = 4, MaxTermLength = 64;
+        if (include.Count > MaxIncludeTerms) include.RemoveRange(MaxIncludeTerms, include.Count - MaxIncludeTerms);
+        if (exclude.Count > MaxExcludeTerms) exclude.RemoveRange(MaxExcludeTerms, exclude.Count - MaxExcludeTerms);
+        for (int k = 0; k < include.Count; k++) if (include[k].Length > MaxTermLength) include[k] = include[k][..MaxTermLength];
+        for (int k = 0; k < exclude.Count; k++) if (exclude[k].Length > MaxTermLength) exclude[k] = exclude[k][..MaxTermLength];
         return new ParsedSearchQuery(include, exclude);
     }
 
     private static bool IsQueryWhitespace(char ch) => char.IsWhiteSpace(ch) || ch == '\u3000';
     private static bool IsOpenQuote(char ch) => ch is '"' or '“';
 
+    /// <summary>同一知识库同一时刻最多 2 个检索在跑：慢查询排队，而不是把 CPU 打满、拖垮建索引与工作台（复审第十轮 D-3）。</summary>
+    private readonly SemaphoreSlim _searchGate = new(2, 2);
+
     public (List<SearchHitDto> Results, bool FellBack) Search(
+        string query,
+        string dirFilter = "",
+        int limit = 20,
+        bool includeWithdrawn = false,
+        string? extFilter = null,
+        bool strictAnd = false)
+    {
+        if (!CanReadDocuments) return ([], false);
+        _searchGate.Wait();
+        try
+        {
+            return SearchCore(query, dirFilter, limit, includeWithdrawn, extFilter, strictAnd);
+        }
+        finally
+        {
+            _searchGate.Release();
+        }
+    }
+
+    private (List<SearchHitDto> Results, bool FellBack) SearchCore(
         string query,
         string dirFilter = "",
         int limit = 20,
@@ -1475,6 +1586,13 @@ public sealed class LibraryIndex : IDisposable
         var matchOr = string.Join(" OR ", longTerms.Select(FtsPhrase));
         foreach (var row in RunFtsCandidateQuery(matchOr, [], exclude, dirFilter, candidateCap, includeWithdrawn, extension))
             fallbackCollected.TryAdd(row.RelPath, (row.Title, row.Ext, row.Score, row.Content, row.Withdrawn, row.TableCount));
+        // 第九轮 #7a：放宽成「任一词」后，长词只出现在文件夹路径里的文档（rel_path 不在 FTS 正文表里）也要进来——
+        // 否则「丰城河道 火星术语」返回了含「火星术语」的文档，却漏掉了精确搜「丰城河道」能命中的目录命中
+        if (longTerms.Length > 0 && fallbackCollected.Count < limit)
+        {
+            foreach (var row in RunPathMatchedCandidateQuery(longTerms, [], exclude, dirFilter, limit, includeWithdrawn, extension))
+                fallbackCollected.TryAdd(row.RelPath, (row.Title, row.Ext, row.Score, row.Content, row.Withdrawn, row.TableCount));
+        }
 
         if (shortTerms.Length > 0 && fallbackCollected.Count < limit)
         {
@@ -1894,6 +2012,8 @@ public sealed class LibraryIndex : IDisposable
             int allowedLen = Math.Min(end - start, AppConstants.MaxTotalSnippetCharsPerDoc - totalChars);
             if (allowedLen <= 16) break;
             var slice = cleanText.Substring(start, allowedLen);
+            // 复审第十轮 F-16：正文里字面的 << / >> 会和高亮定界符混淆（前端按 <<词>> 切分）→ 片段里改成单书名号
+            slice = slice.Replace("<<", "‹‹").Replace(">>", "››");
             totalChars += slice.Length;
             var highlighted = hlRegex.Replace(slice, m => $"<<{m.Value}>>");
             var prefix = start > 0 ? "…" : "";
@@ -2429,6 +2549,7 @@ public sealed class LibraryIndex : IDisposable
             var combined = Path.GetFullPath(Path.Combine([rootFull, .. parts]));
             if (!combined.StartsWith(rootFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
                 return null;
+            // 注意：这里只负责「算路径」（WriteSourceMarkdownCopy 也用它算写入目标），「只读 .md」的限制放在读取处。
             if (File.Exists(combined)) return combined;
             if (!combined.EndsWith(".md", StringComparison.OrdinalIgnoreCase) && File.Exists(combined + ".md"))
                 return combined + ".md";

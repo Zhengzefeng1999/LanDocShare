@@ -467,7 +467,18 @@ public sealed class UpdateService
             }
 
             Write-Log "Files copied. Starting new version for health check..."
-            $proc = Start-Process -FilePath $exePath -WorkingDirectory $appDir -PassThru
+            # Start-Process 本身也会失败（exe 不是有效可执行文件 / 被占用），
+            # 在 $ErrorActionPreference='Stop' 下会直接终止脚本、跳过回滚。
+            # 真实端到端测试就踩到这条：坏包更新后程序起不来且没有自动恢复。
+            $proc = $null
+            try {
+                $proc = Start-Process -FilePath $exePath -WorkingDirectory $appDir -PassThru -ErrorAction Stop
+            } catch {
+                Restore-Previous ("启动新版本失败: " + $_.Exception.Message)
+            }
+            if ($null -eq $proc) {
+                Restore-Previous "启动新版本未返回进程句柄"
+            }
             $healthy = $false
             # 健康判定优先读「新进程自己写的就绪文件」（含真实监听地址），
             # 读不到再退回候选端口探测 —— 自定义端口/端口冲突换端口都能覆盖。

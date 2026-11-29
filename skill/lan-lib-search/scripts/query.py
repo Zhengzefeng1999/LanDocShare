@@ -351,26 +351,64 @@ def search_all(
     return out
 
 
-def merge(found: list[dict], weights: dict | None = None, take: int = TAKE) -> list[dict]:
+# snippet 里的命中标记形如 <<表象线>>；数一共有几种不同词被标出，
+# 就是「这条结果覆盖了查询里的几个词」。跨库可比（不受各库语料规模影响）。
+_HIGHLIGHT_RE = re.compile(r"<<([^<>]{1,40})>>")
+
+
+def _term_coverage(row: dict) -> int:
+    text = (row.get("snippet") or "") + " " + (row.get("title") or "")
+    return len({m.strip().lower() for m in _HIGHLIGHT_RE.findall(text) if m.strip()})
+
+
+# 自己库的优先级系数：命中最多的那个库之下，自己库优先。
+#
+# 为什么不是「自己库一律置顶」：各库的 bm25 分数不可比，代码把「每个库自己的最佳」
+# 归一到 1.0，所以自己库的弱命中与别人库的精准命中都等于 1.0。系数一大，
+# 自己库里一堆勉强命中就会全压在别人库的精准命中之上。
+# 1.05 是个折中：自己库排名前 5% 的结果能胜出，更靠后的仍按质量排。
+# config.json 可覆盖：{"self_priority": 1.3}（1.0 = 完全不优先）。
+DEFAULT_SELF_PRIORITY = 1.05
+
+
+def merge(
+    found: list[dict],
+    weights: dict | None = None,
+    take: int = TAKE,
+    self_name: str = "",
+    self_priority: float | None = None,
+    group_self_first: bool = False,
+) -> list[dict]:
     """按库归一化后合并排序。
 
     bm25 的 score 是负数、越负越相关，且各库量纲不同（篇数、词频），
     所以先除以本库最负的那条（= 本库最佳）得到 0~1，再乘库级权重。
+
+    排序优先级（从高到低）：
+      1) 命中质量（跨库归一化后的 ratio × 自己库系数）
+      2) 命中覆盖度（snippet 里被高亮的词种数，跨库可比，用来打破 1.0 平局）
+      3) 库名、库内次序
     """
     weights = weights or {}
+    priority = DEFAULT_SELF_PRIORITY if self_priority is None else float(self_priority)
+    self_key = (self_name or "").strip().lower()
+
     merged: list[dict] = []
     for item in found:
         if not item["ok"] or not item["results"]:
             continue
         lib = item["lib"]
-        weight = float(weights.get(lib.get("name", ""), 1.0))
+        lib_name = lib.get("name") or lib.get("lib_name", "")
+        weight = float(weights.get(lib_name, 1.0))
+        is_self = bool(self_key) and lib_name.strip().lower() == self_key
         best = min(float(row.get("score", 0.0)) for row in item["results"])
         for order, row in enumerate(item["results"]):
             score = float(row.get("score", 0.0))
             ratio = (score / best) if best else 0.0
+            boosted = ratio * (priority if is_self else 1.0) * weight
             merged.append(
                 {
-                    "lib_name": lib.get("name") or lib.get("lib_name", ""),
+                    "lib_name": lib_name,
                     "lib_url": lib.get("url", ""),
                     "doc_count": lib.get("doc_count", 0),
                     "title": row.get("title", ""),
@@ -378,11 +416,23 @@ def merge(found: list[dict], weights: dict | None = None, take: int = TAKE) -> l
                     "ext": row.get("ext", ""),
                     "snippet": row.get("snippet", ""),
                     "score": score,
-                    "rank": round(ratio * weight, 4),
+                    "is_self": is_self,
+                    "coverage": _term_coverage(row),
+                    "rank": round(boosted, 4),
                     "order": order,
                 }
             )
-    merged.sort(key=lambda row: (-row["rank"], row["lib_name"], row["order"]))
+    # 排序：
+    #   默认（group_self_first=false）：按 rank（已含自己库系数）→ coverage → 库名 → 库内次序，
+    #     这样别人库的精准命中仍能压过自己库的弱命中。
+    #   开启 group_self_first：自己的库整体排前面，组内再按 rank，
+    #     适合「先看自己有没有，没有再看同事」的使用习惯。
+    if group_self_first:
+        merged.sort(key=lambda row: (0 if row.get("is_self") else 1,
+                                     -row["rank"], -row.get("coverage", 0),
+                                     row["lib_name"], row["order"]))
+    else:
+        merged.sort(key=lambda row: (-row["rank"], -row.get("coverage", 0), row["lib_name"], row["order"]))
     result = _dedupe(merged)[:take]
     annotate_cross_library_overlap(result)
     return result
@@ -520,7 +570,8 @@ def print_results(query: str, merged: list[dict], found: list[dict], libraries: 
     for row in merged:
         if row["lib_name"] != current:
             current = row["lib_name"]
-            print(f"【{current}】{row['doc_count']} 篇 · {row['lib_url']}")
+            tag = "（我自己的库）" if row.get("is_self") else ""
+            print(f"【{current}】{row['doc_count']} 篇{tag} · {row['lib_url']}")
         print(f"  {index}. {row['title']}  ({row['ext']})")
         print(f"     {row['path']}")
         copies = row.get("copies") or []
@@ -590,7 +641,14 @@ def cmd_search(args) -> int:
             print(f"没找到叫「{args.lib}」的库（在线名单里没有）。", file=sys.stderr)
             return 3
     found = search_all(libraries, query, name=name, per_lib=args.per_lib)
-    merged = merge(found, weights=cfg.get("weights") or {}, take=args.take)
+    merged = merge(
+        found,
+        weights=cfg.get("weights") or {},
+        take=args.take,
+        self_name=name,
+        self_priority=cfg.get("self_priority"),
+        group_self_first=bool(cfg.get("group_self_first", False)),
+    )
     if args.json:
         payload = {
             "query": query,

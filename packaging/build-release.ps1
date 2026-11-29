@@ -61,13 +61,16 @@ Compress-Archive -Path "$pubDir\*" -DestinationPath $zipPath -Force
 $sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
 $size = (Get-Item $zipPath).Length
 $manifest = @{
-    version = "1.2.17"
+    version = "1.2.19"
     file = "LanDocShare.zip"
     sha256 = $sha
     size = $size
     released_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
     # 面向普通用户的更新说明：只写「这次修了什么、要不要动」，历史流水在 CHANGELOG.md
     notes = @(
+        "AI Skill：检索结果里自己的库优先显示（同质量下排前面，别人库的精准命中仍可胜出）",
+        "AI Skill：结果会标出「我自己的库」，跨库内容重合时互相提示",
+        "安装包不再带调试符号文件（PDB），反编译后变量名与行号信息明显减少",
         "AI Skill 修复：安装配置里中心地址自动跟随 HTTPS 与证书指纹，查得到全院所有库（此前只查到部分库）",
         "AI Skill 改进：同一份文档被多个库收录时，逐条列出每个来源库；不同库内容高度重合会互相提示",
         "安装包精简：不再附带用不到的 skill 文件夹，需要的人从「下载 AI Skill」按需自取"

@@ -28,6 +28,8 @@
 
 **不需要安装 .NET 或任何运行时。** 压缩包里已带 `使用说明.txt` 和 `certs/hub.cer`。
 
+另有一个体积小得多的标准包 `LanDocShare.zip`（中心一键更新用的就是它），**需要机器上装有 .NET 8 桌面运行时和 ASP.NET Core 运行时**；没装的话请用便携包。两种包不能互相覆盖更新。
+
 ## 快速开始（内网已有登记中心时）
 
 从院内登记中心下载 `LanDocShare.zip`，解压运行 `LanDocShare.exe`。
@@ -49,8 +51,18 @@ dotnet test LanDocShare.sln
 # 运行工作台
 dotnet run --project src/LanDocShare.Desktop
 
-# 打包发布（输出 distribution/LanDocShare.zip + latest.json）
+# 正式发包（会跑全部测试；必须有发版私钥，否则中止且不动已发布的文件）
 powershell -ExecutionPolicy Bypass -File packaging/build-release.ps1
+
+# 本机联调用的未签名包（输出到 distribution/local/，不对外发布）
+powershell -ExecutionPolicy Bypass -File packaging/build-release.ps1 -Local -SkipTests
+
+# 私钥不在这台机器上：先出未签名包，拿去离线机签名，再拿回来验签发布
+python packaging/release_key_tool.py --key-file <U 盘上的私钥.pem> sign <暂存目录>/latest.json
+powershell -ExecutionPolicy Bypass -File packaging/build-release.ps1 -PublishStaged <暂存目录>
+
+# 便携版（自带运行时，不走一键更新）
+powershell -ExecutionPolicy Bypass -File packaging/build-release-portable.ps1
 ```
 
 需要 .NET 8 SDK、Node 20+（前端依赖 vite 6 / @tailwindcss/vite 4 要求 Node 20 及以上）。
@@ -61,14 +73,22 @@ powershell -ExecutionPolicy Bypass -File packaging/build-release.ps1
 
 | 端口 | 用途 |
 |---|---|
-| 8766 | 知识库检索服务 |
-| 8767 | 登记中心（可选，一台机器开即可） |
+| 8766 | 知识库检索服务（每台机器；HTTP，可按库配置 HTTPS） |
+| 8769 | 登记中心（可选，一台机器开即可；HTTPS，自签名证书 + SHA-256 指纹固定） |
+
+8767 是已停用的老中心端口，代码里的默认值只为兼容旧配置。
 
 ## 接口
 
-`/api/search` `/api/tables` `/api/health` `/libraries` `/register` `/mcp`
+| 类别 | 接口 |
+|---|---|
+| 检索（每台机器） | `/api/search` `/api/tables` `/api/health` `/api/info` `/api/meta` `/api/tree` `/api/list` `/api/recent` `/mcp` |
+| 联合检索（每台机器） | `/api/v2/federated/libraries` `/api/v2/federated/search` `/api/v2/federated/tables` |
+| 本机管理（仅回环 + 本机令牌） | `/api/v2/admin/*` `/api/v2/account/*` |
+| 登记、发现、更新（中心） | `/register` `/libraries` `/api/update` `/download` `/skill.zip` `/api/anchor-challenge` |
+| 账号与花名册（中心） | `/api/v2/auth/login` `/api/v2/auth/refresh` `/api/v2/hub/*` |
 
-所有接口按库校验访问权限，与网页端一致。
+检索类接口逐个请求校验来源：中心花名册登记的固定 IP、已绑定设备的签名，或浏览器配对令牌；只有**回环地址且带本机管理令牌**的请求才是库主。
 
 ## LICENSE
 

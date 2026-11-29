@@ -27,7 +27,7 @@ public sealed class UpdaterScriptTests : IDisposable
         var m = typeof(UpdateService).GetMethod("BuildUpdaterScript",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
         return (string)m.Invoke(null, [123456, zipPath, staging, appDir, exePath, logPath, backup,
-            version, (IReadOnlyList<int>)new List<int> { 18876 }])!;
+            version, (IReadOnlyList<int>)new List<int> { 18876 }, ""])!;   // 第十轮 T7：末尾新增 zipSha256（空串 = 脚本不复核）
     }
 
     private (int ExitCode, string Output) RunScript(string scriptPath)

@@ -284,7 +284,9 @@ public sealed class LanDocRebuildTests : IDisposable
             DefaultScope = ShareScope.Department,
             EnableHubServer = true,
             HubPort = hubPort,
-            RegistryUrl = $"http://127.0.0.1:{hubPort}",
+            // 第十轮 P0-5 之后，回环来源不再自动等于库主：让中心地址用本机局域网 IP，
+            // 库向中心登记的就是局域网 IP，Skill（一个没有令牌的普通客户端）按「本机 IP = 花名册成员」的正常路径访问
+            RegistryUrl = $"http://{NetworkUtils.GetPreferredLanIp()}:{hubPort}",
             Fence = new IntranetFenceConfig
             {
                 EnforceIntranetOnly = false,
@@ -315,8 +317,12 @@ public sealed class LanDocRebuildTests : IDisposable
         }
 
         await runtime.Federation.SendHeartbeatOnceAsync();
+        // 心跳后中心已为本库主建好账号（固定 IP = 本机局域网 IP）；拉一次花名册，本机的 Skill 请求才能按成员身份通过库端鉴权
+        await runtime.SyncDepartmentRosterAsync(force: true);
 
         using var http = new HttpClient();
+        // 第十轮 P0-5：回环来源不再自动等于库主，库主身份必须带本机管理令牌（工作台就是这么调的）
+        http.DefaultRequestHeaders.Add("X-LanDoc-Admin", runtime.Identity.LocalAdminToken);
         var baseUrl = $"http://127.0.0.1:{runtime.ListeningPort}";
 
         // 1) 验证 v0.2.x 兼容 /api/search 接口：同篇多处命中窗口均被捕获，且绝不含 source_path 或完整长正文！

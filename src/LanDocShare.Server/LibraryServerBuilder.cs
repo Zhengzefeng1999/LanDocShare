@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using LanDocShare.Converters;
@@ -19,6 +21,25 @@ public static class LibraryServerBuilder
 {
     private const string BrowserTokenCookieName = "__Host-landoc_peer_token";
     private const string HttpBrowserTokenCookieName = "landoc_peer_token";
+
+    /// <summary>复审第十轮 F-1：API JSON 与静态文件/SPA 统一的安全响应头（前端产物兼容性由 web 分支核对）。</summary>
+    internal const string SecurityCsp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+                                      "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http: https:; " +
+                                      "base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
+    internal const int MaxAdminTokenLength = 64;
+    internal const int MaxClaimedNameLength = 64;
+
+    // 复审第十轮 T3（B-3）：拒绝/限流审计按 IP 聚合，同一 IP 每分钟最多落 1 条；字典有界。
+    private const int DeniedAuditWindowMs = 60_000;
+    private const int MaxDeniedAuditBuckets = 4096;
+    private static readonly ConcurrentDictionary<string, (int Count, long FirstTick)> DeniedAuditBuckets = new();
+
+    /// <summary>open-local 允许打开的文档扩展名（复审第十轮 T4 / B-4）。</summary>
+    internal static readonly HashSet<string> OpenableExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".pdf", ".doc", ".docx", ".ppt", ".pptx", ".wps", ".dps", ".md", ".txt", ".xls", ".xlsx", ".et"
+    };
 
     public static WebApplication BuildLibraryWebApp(LanDocRuntimeHost host, int port)
     {
@@ -46,8 +67,28 @@ public static class LibraryServerBuilder
 
         app.Use(async (ctx, next) =>
         {
+            // 复审第十轮 F-1：全站安全响应头（API JSON 与静态文件/SPA 都经这里）
             ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
             ctx.Response.Headers["Cache-Control"] = "no-store";
+            ctx.Response.Headers["Content-Security-Policy"] = SecurityCsp;
+            ctx.Response.Headers["X-Frame-Options"] = "DENY";
+            ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
+
+            // 复审第十轮 T1（B-1 / E-1）DNS Rebinding 防线一：Host 只认 IP 字面量或 localhost（端口不校验）
+            if (!IsAllowedRequestHost(ctx.Request.Host.Host))
+            {
+                ctx.Response.StatusCode = 403;
+                await ctx.Response.WriteAsJsonAsync(new { error = "host not allowed" });
+                return;
+            }
+            // 防线二：回环来源带 Origin 时，Origin 的 host 必须是回环（WebView2 工作台与同源页面不受影响）
+            var remoteIp = NetworkUtils.NormalizeIp(ctx.Connection.RemoteIpAddress?.ToString() ?? "");
+            if (NetworkUtils.IsLoopback(remoteIp) && !IsAllowedLoopbackOrigin(ctx.Request.Headers.Origin.ToString()))
+            {
+                ctx.Response.StatusCode = 403;
+                await ctx.Response.WriteAsJsonAsync(new { error = "origin not allowed" });
+                return;
+            }
             await next();
         });
 
@@ -66,11 +107,13 @@ public static class LibraryServerBuilder
             var clientIp = NetworkUtils.NormalizeIp(ctx.Connection.RemoteIpAddress?.ToString() ?? "");
             var query = NetworkUtils.ParseQueryCompat(ctx.Request.QueryString.Value);
             var claimedName = query.GetValueOrDefault("name", "");
+            // 复审第十轮 T3（B-3）：匿名自报的 name 截断，绝不原样进审计
+            if (claimedName.Length > MaxClaimedNameLength) claimedName = claimedName[..MaxClaimedNameLength];
 
             if (!rateLimiter.Allow(clientIp))
             {
-                host.Coordinator.GetPrimaryOrById()?.RecordAudit(clientIp, claimedName, ctx.Request.Path, 429);
-                return (false, new AuthDecision(false, 429, "rate limit exceeded", claimedName, false, "Denied"), clientIp, query);
+                RecordDenied(clientIp, "-", ctx.Request.Path, 429, host);
+                return (false, new AuthDecision(false, 429, "rate limit exceeded", "-", false, "Denied"), clientIp, query);
             }
 
             var hdrDict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -82,8 +125,11 @@ public static class LibraryServerBuilder
                 : (!host.ShareUsesHttps && host.Config.AllowIntranetHttpPairing ? ctx.Request.Cookies[HttpBrowserTokenCookieName] : null);
             var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
 
+            // 复审第十轮 T1：回环来源要当 Owner 必须带本机管理令牌（PeerAuthService 据此判定）；非回环一律传 null
+            var localAdminToken = GetLocalAdminToken(ctx);
             AuthDecision Authorize(LibraryProfile? profile) => host.Auth.Authorize(
-                clientIp, ctx.Request.Method, pathAndQuery, claimedName, null, hdrDict, cookieToken, profile);
+                clientIp, ctx.Request.Method, pathAndQuery, claimedName,
+                NetworkUtils.IsLoopback(clientIp) ? localAdminToken : null, hdrDict, cookieToken, profile);
 
             (AuthDecision Decision, List<(LibraryProfile Profile, LibraryIndex Index)> Libraries) EvaluateAll()
             {
@@ -111,10 +157,19 @@ public static class LibraryServerBuilder
 
             var (decision, libraries) = EvaluateAll();
 
+            // 复审第十轮 T1 纵深：回环来源即使被判为 Owner，也必须持有正确令牌，否则按匿名处理（403）。
+            // 正常情况下 PeerAuthService.Authorize 已按令牌判定；这里保证「本文件单独合并」时不变量同样成立。
+            if (decision.IsOwner && NetworkUtils.IsLoopback(clientIp) &&
+                !IsCorrectAdminToken(localAdminToken, host.Identity.LocalAdminToken))
+            {
+                decision = new AuthDecision(false, 403, "local request requires admin token", "-", false, "Denied");
+                libraries = [];
+            }
+
             // 部门共享按需即时同步兜底：若遇到未命中的 10.91 内网成员（例如新入部同事刚加入），先轻量向中心拉一次最新部门名单再复核一次
             if (!decision.Allowed &&
                 decision.HttpStatus == 401 &&
-                !NetworkUtils.IsLoopbackOrLocal(clientIp) &&
+                !NetworkUtils.IsLoopback(clientIp) &&
                 host.Fence.Current.IsAllowedToShare &&
                 NetworkUtils.IpMatchesCidrs(clientIp, host.Config.Fence.AllowedIntranetCidrs) &&
                 !NetworkUtils.IpMatchesCidrs(clientIp, host.Config.Fence.DeniedCidrs) &&
@@ -127,7 +182,7 @@ public static class LibraryServerBuilder
             ctx.Items[readableLibrariesKey] = libraries;
 
             if (!decision.Allowed)
-                host.Coordinator.GetPrimaryOrById()?.RecordAudit(clientIp, decision.AuditName, ctx.Request.Path, decision.HttpStatus);
+                RecordDenied(clientIp, SanitizeDeniedName(decision.AuditName, claimedName), ctx.Request.Path, decision.HttpStatus, host);
 
             return (decision.Allowed, decision, clientIp, query);
         }
@@ -135,11 +190,8 @@ public static class LibraryServerBuilder
         bool IsLocalOwnerAdmin(HttpContext ctx)
         {
             var ip = NetworkUtils.NormalizeIp(ctx.Connection.RemoteIpAddress?.ToString() ?? "");
-            if (!NetworkUtils.IsLoopbackOrLocal(ip)) return false;
-            var token = ctx.Request.Headers["X-LanDoc-Admin"].ToString();
-            if (string.IsNullOrEmpty(token))
-                token = ctx.Request.Query["admin_token"].ToString();
-            return !string.IsNullOrEmpty(token) && token == host.Identity.LocalAdminToken;
+            if (!NetworkUtils.IsLoopback(ip)) return false;
+            return IsCorrectAdminToken(GetLocalAdminToken(ctx), host.Identity.LocalAdminToken);
         }
 
         List<(LibraryProfile Profile, LibraryIndex Index)> GetAuthorizedLocalLibraries(HttpContext ctx, string? requestedLibId = null)
@@ -190,6 +242,7 @@ public static class LibraryServerBuilder
                 status = "online",
                 service = "landoc",
                 version = AppConstants.Version,
+                pid = Environment.ProcessId,   // 复审第十轮 T6（C-3）：更新脚本兜底健康检查据此确认「响应来自本次启动的进程」
                 doc_count = total,
                 name = libs.FirstOrDefault().Profile?.Name ?? $"{host.Config.OwnerName}的资料库",
                 last_scan = primary?.GetMeta("last_scan", "") ?? ""
@@ -448,9 +501,14 @@ public static class LibraryServerBuilder
         // =========================================================================
         app.MapPost("/mcp", async (HttpContext ctx) =>
         {
-            var (ok, dec, _, _) = await CheckReadAccessAsync(ctx);
+            var (ok, dec, ip, _) = await CheckReadAccessAsync(ctx);
             if (!ok) return Results.Json(new { jsonrpc = "2.0", error = new { code = -32001, message = dec.Reason } }, statusCode: dec.HttpStatus);
-            return await McpEndpointHandler.HandleAsync(ctx, GetAuthorizedLocalLibraries(ctx), GetCurrentNode(ctx, dec.IsOwner), host.Federation, dec.IsOwner);
+            // 复审第十轮 T2（B-2）：MCP 工具调用与网页检索同样落审计（api 形如 "/mcp search_lan_knowledge"）
+            var audit = new List<McpEndpointHandler.AuditEntry>();
+            var result = await McpEndpointHandler.HandleAsync(ctx, GetAuthorizedLocalLibraries(ctx), GetCurrentNode(ctx, dec.IsOwner), host.Federation, dec.IsOwner, audit);
+            foreach (var a in audit)
+                GetAuthorizedLocalLibraries(ctx).FirstOrDefault().Index?.RecordAudit(ip, dec.AuditName, a.Api, 200, a.Query, "", a.Count, a.Fallback, a.Scope);
+            return result;
         });
 
         // =========================================================================
@@ -460,6 +518,19 @@ public static class LibraryServerBuilder
         {
             bool isWorkbench = IsLocalOwnerAdmin(ctx);
             var (_, dec, ip, _) = await CheckReadAccessAsync(ctx);
+            // 复审第十轮 B-5：匿名（非 Owner、未登录）只回最小字段集，不再下发库主姓名/库名/围栏/拒绝原因
+            if (!dec.Allowed && !isWorkbench)
+            {
+                return Results.Json(new
+                {
+                    requiresLogin = host.RequiresAccountLogin,
+                    viewerName = "",
+                    serverVersion = AppConstants.Version,
+                    version = AppConstants.Version,
+                    strictStaticIpOnly = host.Config.StrictStaticIpOnly,
+                    pairingRetired = true
+                });
+            }
             var node = GetCurrentNode(ctx, dec.IsOwner);
             var building = dec.IsOwner && host.Coordinator.GetWorkspaceSummary().AnyBuilding;
             var fence = host.Fence.Current;
@@ -531,7 +602,7 @@ public static class LibraryServerBuilder
 
         app.MapGet("/api/v2/federated/search", async (HttpContext ctx) =>
         {
-            var (ok, dec, _, q) = await CheckReadAccessAsync(ctx);
+            var (ok, dec, ip, q) = await CheckReadAccessAsync(ctx);
             if (!ok) return Results.Json(new { error = dec.Reason }, statusCode: dec.HttpStatus);
             var query = q.GetValueOrDefault("q", "").Trim();
             if (string.IsNullOrEmpty(query))
@@ -558,12 +629,15 @@ public static class LibraryServerBuilder
                     : h with { LibUrl = "", LibKey = PeerAuthService.MakePublicLibKey(h.LibKey) }).ToList();
                 resp = resp with { Results = maskedHits };
             }
+            // 复审第十轮 T2（B-2）：联合检索落审计；scope 规则与 /api/search 一致（点名 lib 才记）
+            GetAuthorizedLocalLibraries(ctx).FirstOrDefault().Index?.RecordAudit(
+                ip, dec.AuditName, "/api/v2/federated/search", 200, query, "", resp.Results.Count, fallback: false, scope: libsParam);
             return Results.Json(resp);
         });
 
         app.MapGet("/api/v2/federated/tables", async (HttpContext ctx) =>
         {
-            var (ok, dec, _, q) = await CheckReadAccessAsync(ctx);
+            var (ok, dec, ip, q) = await CheckReadAccessAsync(ctx);
             if (!ok) return Results.Json(new { error = dec.Reason }, statusCode: dec.HttpStatus);
             var selector = q.GetValueOrDefault("libKey", "").Trim();
             if (selector.Length == 0) selector = q.GetValueOrDefault("libUrl", "").Trim();
@@ -573,9 +647,14 @@ public static class LibraryServerBuilder
                 return Results.Json(new { error = "path required" }, statusCode: 400);
 
             var current = GetCurrentNode(ctx, dec.IsOwner);
+            // 复审第十轮 T2（B-2）：表格提取落审计；scope 规则与 /api/search 一致（点名 lib 才记）
+            void RecordTablesAudit(int count) => GetAuthorizedLocalLibraries(ctx).FirstOrDefault().Index?.RecordAudit(
+                ip, dec.AuditName, "/api/v2/federated/tables", 200, "", "", count, fallback: false, scope: libraryId);
+
             if (IsCurrentNode(current, selector))
             {
                 var (tables, _) = FindTables(GetAuthorizedLocalLibraries(ctx, libraryId), docPath, dec.IsOwner, legacyPath: libraryId.Length == 0);
+                RecordTablesAudit(tables?.Count ?? 0);
                 return tables is null
                     ? Results.Json(new { error = "document not in this library" }, statusCode: 404)
                     : Results.Json(new { path = docPath, count = tables.Count, tables });
@@ -586,7 +665,11 @@ public static class LibraryServerBuilder
 
             var remote = await host.Federation.FetchRemoteTablesAsync(selector, docPath, libraryId, ctx.RequestAborted);
             if (remote is null)
+            {
+                RecordTablesAudit(0);
                 return Results.Json(new { error = "remote table fetch failed" }, statusCode: 404);
+            }
+            RecordTablesAudit(1);
             return Results.Json(remote.Value);
         });
 
@@ -608,6 +691,154 @@ public static class LibraryServerBuilder
 
         return app;
     }
+
+    /// <summary>Host 头只认 IP 字面量（含 IPv6）或 localhost；主机名一律拒绝（复审第十轮 T1）。</summary>
+    internal static bool IsAllowedRequestHost(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host)) return false;
+        var h = host.Trim().Trim('[', ']');
+        if (h.Equals("localhost", StringComparison.OrdinalIgnoreCase)) return true;
+        return System.Net.IPAddress.TryParse(h, out _);
+    }
+
+    /// <summary>回环来源的 Origin（无 Origin 头视为同源导航/非浏览器，放行）：host 必须是 localhost 或回环地址。</summary>
+    internal static bool IsAllowedLoopbackOrigin(string? origin)
+    {
+        if (string.IsNullOrWhiteSpace(origin)) return true;
+        if (!Uri.TryCreate(origin.Trim(), UriKind.Absolute, out var uri)) return false;
+        if (uri.Scheme is not ("http" or "https")) return false;
+        var h = uri.Host.Trim('[', ']');
+        return h.Equals("localhost", StringComparison.OrdinalIgnoreCase) || NetworkUtils.IsLoopback(h);
+    }
+
+    /// <summary>本机管理令牌：优先 X-LanDoc-Admin 头，缺失时回退 admin_token 查询参数（旧工作台链接兼容）；超长一律视为无效。</summary>
+    internal static string GetLocalAdminToken(HttpContext ctx)
+    {
+        var token = ctx.Request.Headers["X-LanDoc-Admin"].ToString().Trim();
+        if (token.Length == 0) token = ctx.Request.Query["admin_token"].ToString().Trim();
+        return token.Length <= MaxAdminTokenLength ? token : "";
+    }
+
+    internal static bool IsCorrectAdminToken(string? presented, string? expected)
+    {
+        if (string.IsNullOrEmpty(presented) || string.IsNullOrEmpty(expected) || presented.Length > MaxAdminTokenLength) return false;
+        return CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(presented), Encoding.UTF8.GetBytes(expected));
+    }
+
+    /// <summary>被拒决策的审计名：只保留经花名册解析出来的名字；等于调用方自报的 name、为空或超长一律写 "-"（复审第十轮 T3 / B-3）。</summary>
+    internal static string SanitizeDeniedName(string? auditName, string claimedName)
+    {
+        var n = (auditName ?? "").Trim();
+        if (n.Length == 0 || n == "-") return "-";
+        var claimed = (claimedName ?? "").Trim();
+        if (claimed.Length > 0 && n.Equals(claimed, StringComparison.OrdinalIgnoreCase)) return "-";
+        if (n.Length > MaxClaimedNameLength) return "-";
+        return n;
+    }
+
+    /// <summary>
+    /// 拒绝/限流审计按 IP 聚合：窗口内第一条落盘（count=1），窗口内后续被拒只计数不落盘，
+    /// 窗口过期后的第一条落盘并带上一窗口的计数（count=上一窗口条数+1）。字典有界（超限先清过期项，仍超限则整体重置）。
+    /// </summary>
+    internal static (bool Write, int Count) AcquireDeniedAuditSlot(string ip, long? nowTicks = null)
+    {
+        var now = nowTicks ?? Environment.TickCount64;
+        var key = string.IsNullOrWhiteSpace(ip) ? "-" : ip;
+        while (true)
+        {
+            if (DeniedAuditBuckets.TryGetValue(key, out var b))
+            {
+                if (now - b.FirstTick < DeniedAuditWindowMs)
+                {
+                    if (DeniedAuditBuckets.TryUpdate(key, (b.Count + 1, b.FirstTick), b)) return (false, b.Count + 1);
+                    continue;
+                }
+                if (DeniedAuditBuckets.TryUpdate(key, (1, now), b)) return (true, b.Count + 1);
+                continue;
+            }
+            if (DeniedAuditBuckets.Count >= MaxDeniedAuditBuckets && !PurgeExpiredDeniedBuckets(now))
+                DeniedAuditBuckets.Clear();
+            DeniedAuditBuckets.TryAdd(key, (1, now));
+            return (true, 1);
+        }
+    }
+
+    private static bool PurgeExpiredDeniedBuckets(long now)
+    {
+        foreach (var kv in DeniedAuditBuckets)
+        {
+            if (now - kv.Value.FirstTick >= DeniedAuditWindowMs)
+                DeniedAuditBuckets.TryRemove(kv.Key, out _);
+        }
+        return DeniedAuditBuckets.Count < MaxDeniedAuditBuckets;
+    }
+
+    private static void RecordDenied(string ip, string name, string path, int status, LanDocRuntimeHost host)
+    {
+        var (write, count) = AcquireDeniedAuditSlot(ip);
+        if (!write) return;
+        host.Coordinator.GetPrimaryOrById()?.RecordAudit(ip, name, path, status, count: count);
+    }
+
+    /// <summary>
+    /// open-local 的 fullPath（调用方直接给出的绝对路径）必须位于任一已登记库的源目录 / DataDir / Markdown 根目录之下，
+    /// 且扩展名在文档白名单内；拒绝 UNC、file:、引号与换行（复审第十轮 T4 / B-4）。
+    /// </summary>
+    internal static (bool Ok, string Error) ValidateOpenLocalPath(LanDocRuntimeHost host, string fullPath, bool reveal)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath)) return (false, "路径为空");
+        var raw = fullPath.Trim();
+        if (raw.StartsWith(@"\\") || raw.StartsWith("//")) return (false, "不支持网络共享路径");
+        if (raw.StartsWith("file:", StringComparison.OrdinalIgnoreCase)) return (false, "不支持 file: 协议");
+        if (raw.IndexOfAny(['"', '\'', '\r', '\n']) >= 0) return (false, "路径含有非法字符");
+        string full;
+        try { full = Path.GetFullPath(raw); } catch { return (false, "路径无效"); }
+        if (!Path.IsPathRooted(full)) return (false, "必须是绝对路径");
+
+        bool under = false;
+        foreach (var (profile, index, _) in host.Coordinator.GetAllLibraryStates())
+        {
+            foreach (var root in EnumerateLibraryRoots(profile, index))
+            {
+                if (IsUnderDirectory(full, root)) { under = true; break; }
+            }
+            if (under) break;
+        }
+        if (!under) return (false, "只能打开已登记知识库目录（源文件夹 / 数据目录 / Markdown 目录）内的文件");
+
+        if (Directory.Exists(full))
+            return reveal ? (true, "") : (false, "不支持直接打开目录，请使用「在资源管理器中显示」");
+        if (!File.Exists(full)) return (false, "文件不存在");
+        var ext = Path.GetExtension(full);
+        if (!OpenableExtensions.Contains(ext)) return (false, $"不支持打开 {ext} 文件（仅限文档类型）");
+        return (true, "");
+    }
+
+    private static IEnumerable<string> EnumerateLibraryRoots(LibraryProfile profile, LibraryIndex index)
+    {
+        foreach (var f in profile.SourceFolders) if (!string.IsNullOrWhiteSpace(f)) yield return f;
+        if (!string.IsNullOrWhiteSpace(profile.DataDir)) yield return profile.DataDir;
+        if (!string.IsNullOrWhiteSpace(profile.MountedMarkdownDir)) yield return profile.MountedMarkdownDir;
+        if (!string.IsNullOrWhiteSpace(index.MarkdownRootDir)) yield return index.MarkdownRootDir;
+    }
+
+    private static bool IsUnderDirectory(string full, string root)
+    {
+        try
+        {
+            var r = Path.GetFullPath(root).TrimEnd('\\', '/');
+            return full.Equals(r, StringComparison.OrdinalIgnoreCase)
+                || full.StartsWith(r + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    /// <summary>复审第十轮 B-7：管理 POST 统一要求 application/json（text/plain 等简单请求不再进入 JSON 解析）。</summary>
+    internal static IResult JsonRequired() => Results.Json(new { error = "请求必须使用 application/json" }, statusCode: 415);
+
+    internal static Task WriteJsonRequiredAsync(HttpContext ctx) => JsonRequired().ExecuteAsync(ctx);
+
+    internal static bool HasJsonBody(HttpContext ctx) => ctx.Request.HasJsonContentType();
 
     internal static bool IsCurrentNode(DiscoveredLibraryDto node, string selector) =>
         string.IsNullOrWhiteSpace(selector) || selector.Equals("self", StringComparison.OrdinalIgnoreCase) ||
@@ -824,6 +1055,7 @@ public static class LibraryServerBuilder
         app.MapPost("/api/v2/account/login", async (HttpContext ctx) =>
         {
             if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
+            if (!HasJsonBody(ctx)) return JsonRequired();   // 复审第十轮 B-7
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             var root = doc.RootElement;
             var username = (root.TryGetProperty("username", out var un) ? un.GetString() ?? "" : "").Trim();
@@ -953,6 +1185,7 @@ public static class LibraryServerBuilder
         app.MapPost("/api/v2/admin/inspect-index-db", async (HttpContext ctx) =>
         {
             if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
+            if (!HasJsonBody(ctx)) return JsonRequired();   // 复审第十轮 B-7
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             var dbPath = doc.RootElement.TryGetProperty("dbPath", out var p) ? p.GetString() ?? "" : "";
             var (mdDir, docCount, hint, err) = LibraryIndex.InspectExistingIndexDb(dbPath);
@@ -962,6 +1195,7 @@ public static class LibraryServerBuilder
         app.MapPost("/api/v2/admin/native-dialog", async (HttpContext ctx) =>
         {
             if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
+            if (!HasJsonBody(ctx)) return JsonRequired();   // 复审第十轮 B-7
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             var kind = doc.RootElement.TryGetProperty("kind", out var k) ? k.GetString() ?? "folder" : "folder";
             var title = doc.RootElement.TryGetProperty("title", out var t) ? t.GetString() ?? "请选择" : "请选择";
@@ -986,7 +1220,21 @@ public static class LibraryServerBuilder
         app.MapPost("/api/v2/admin/libraries/save", async (HttpContext ctx) =>
         {
             if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
-            var incoming = await JsonSerializer.DeserializeAsync<LibraryProfile>(ctx.Request.Body, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            var jsonOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+            LibraryProfile? incoming;
+            bool reprobe;
+            try
+            {
+                // 复审第十轮 T10：请求可显式带 reprobe=true 强制重新探测 Markdown 目录（LibraryProfile 本身不含该字段）
+                using var reqDoc = await JsonDocument.ParseAsync(ctx.Request.Body);
+                reprobe = reqDoc.RootElement.ValueKind == JsonValueKind.Object &&
+                          reqDoc.RootElement.TryGetProperty("reprobe", out var rpEl) && rpEl.ValueKind == JsonValueKind.True;
+                incoming = reqDoc.RootElement.Deserialize<LibraryProfile>(jsonOpts);
+            }
+            catch (JsonException)
+            {
+                return Results.Json(new { error = "知识库参数格式无效" }, statusCode: 400);
+            }
             if (incoming is null) return Results.Json(new { error = "参数为空" }, statusCode: 400);
 
             if (incoming.Scope is ShareScope.Lan or ShareScope.People)
@@ -1012,7 +1260,8 @@ public static class LibraryServerBuilder
                     return Results.Json(new { error = "请至少选择一个要共享的文档文件夹" }, statusCode: 400);
                 foreach (var f in incoming.SourceFolders)
                 {
-                    if (f.StartsWith(@"\\"))
+                    // 复审第十轮 B-8：\\server、//server、\\?\、\\.\ 开头一律拒绝（后两类会绕过首检进 Directory.Exists 触发出站 SMB）
+                    if (f.StartsWith(@"\\") || f.StartsWith("//"))
                         return Results.Json(new { error = $"不支持网络共享路径（{f}），请选择本机硬盘目录" }, statusCode: 400);
                     if (!Directory.Exists(f))
                         return Results.Json(new { error = $"目录不存在：{f}" }, statusCode: 400);
@@ -1032,24 +1281,32 @@ public static class LibraryServerBuilder
                     var (detMd, _, _, err) = LibraryIndex.InspectExistingIndexDb(dbPath);
                     if (err is not null)
                         return Results.Json(new { error = err }, statusCode: 400);
-                    // 重新探测的判定（复审第七轮 #5 + 第八轮 #2）：
-                    // - 目录为空：必须探测
-                    // - 来源是 Auto：允许刷新（本来就是探测来的）
-                    // - 来源未知：如果 DB 没变且已有目录，保留用户能用的旧目录，
-                    //   避免「只改库名」就把可读目录换掉（探测还可能退回到数据库父目录）
+                    // 重新探测的判定（复审第七轮 #5 + 第八轮 #2 + 第十轮 T10）：
+                    // 只有「换了数据库源 / 现 Markdown 目录不存在 / 请求显式 reprobe=true」才重新探测；
+                    // 只改库名、改范围等绝不换掉用户正在用的目录（探测还可能退回到数据库父目录）。
                     var existing = host.Config.Libraries.FirstOrDefault(
                         l => l.Id.Equals(incoming.Id, StringComparison.OrdinalIgnoreCase));
                     var dbChanged = existing is null ||
                         !string.Equals((existing.MountedIndexDbPath ?? "").Trim(),
                                         (incoming.MountedIndexDbPath ?? "").Trim(),
                                         StringComparison.OrdinalIgnoreCase);
-                    var sourceIsAuto = string.Equals(incoming.MountedMarkdownDirSource, "Auto", StringComparison.OrdinalIgnoreCase);
-                    var shouldProbe = string.IsNullOrEmpty(mdDir) || sourceIsAuto || (sourceIsAuto == false
-                        && string.IsNullOrWhiteSpace(incoming.MountedMarkdownDirSource) && dbChanged);
-                    if (shouldProbe && !string.IsNullOrEmpty(detMd))
+                    var currentRoot = host.Coordinator.GetPrimaryOrById(incoming.Id)?.MarkdownRootDir ?? "";
+                    bool rootUsable = !string.IsNullOrWhiteSpace(currentRoot) && Directory.Exists(currentRoot);
+                    var shouldProbe = reprobe || dbChanged || !rootUsable;
+                    if (shouldProbe)
                     {
-                        incoming.MountedMarkdownDir = detMd!;
-                        incoming.MountedMarkdownDirSource = "Auto";   // 服务端探测填入
+                        if (!string.IsNullOrEmpty(detMd))
+                        {
+                            incoming.MountedMarkdownDir = detMd!;
+                            incoming.MountedMarkdownDirSource = "Auto";   // 服务端探测填入
+                        }
+                    }
+                    else if (string.IsNullOrEmpty(mdDir))
+                    {
+                        // 沿用现目录（请求没带目录，且无需探测）
+                        incoming.MountedMarkdownDir = currentRoot;
+                        if (string.IsNullOrWhiteSpace(incoming.MountedMarkdownDirSource))
+                            incoming.MountedMarkdownDirSource = existing?.MountedMarkdownDirSource ?? "";
                     }
                 }
                 if (!string.IsNullOrEmpty(incoming.MountedMarkdownDir) && !Directory.Exists(incoming.MountedMarkdownDir))
@@ -1077,6 +1334,7 @@ public static class LibraryServerBuilder
         app.MapPost("/api/v2/admin/libraries/delete", async (HttpContext ctx) =>
         {
             if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
+            if (!HasJsonBody(ctx)) return JsonRequired();   // 复审第十轮 B-7
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             var id = doc.RootElement.TryGetProperty("id", out var p) ? p.GetString() ?? "" : "";
             host.Config.Libraries.RemoveAll(l => l.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
@@ -1088,6 +1346,7 @@ public static class LibraryServerBuilder
         app.MapPost("/api/v2/admin/libraries/scan", async (HttpContext ctx) =>
         {
             if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
+            if (!HasJsonBody(ctx)) return JsonRequired();   // 复审第十轮 B-7
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             var action = doc.RootElement.TryGetProperty("action", out var a) ? a.GetString() ?? "start" : "start";
             if (action == "stop")
@@ -1100,6 +1359,7 @@ public static class LibraryServerBuilder
         app.MapPost("/api/v2/admin/libraries/prune", async (HttpContext ctx) =>
         {
             if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
+            if (!HasJsonBody(ctx)) return JsonRequired();   // 复审第十轮 B-7
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             var libId = doc.RootElement.TryGetProperty("libId", out var p) ? p.GetString() : null;
             var target = host.Coordinator.GetPrimaryOrById(libId);
@@ -1112,6 +1372,7 @@ public static class LibraryServerBuilder
         app.MapPost("/api/v2/admin/libraries/failures", async (HttpContext ctx) =>
         {
             if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
+            if (!HasJsonBody(ctx)) return JsonRequired();   // 复审第十轮 B-7
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             var root = doc.RootElement;
             var libId = root.TryGetProperty("libId", out var lp) ? lp.GetString() : null;
@@ -1142,12 +1403,14 @@ public static class LibraryServerBuilder
         app.MapPost("/api/v2/admin/open-local", async (HttpContext ctx) =>
         {
             if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
+            if (!HasJsonBody(ctx)) return JsonRequired();   // 复审第十轮 B-7
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             var root = doc.RootElement;
             var fullPath = root.TryGetProperty("fullPath", out var fp) ? fp.GetString() ?? "" : "";
             var relPath = root.TryGetProperty("relPath", out var rp) ? rp.GetString() ?? "" : "";
             var libId = root.TryGetProperty("libId", out var id) ? id.GetString() ?? "" : "";
             var reveal = !root.TryGetProperty("reveal", out var rv) || rv.GetBoolean();
+            bool callerSuppliedFullPath = !string.IsNullOrWhiteSpace(fullPath);
 
             if (string.IsNullOrWhiteSpace(fullPath) && !string.IsNullOrWhiteSpace(relPath))
             {
@@ -1168,6 +1431,12 @@ public static class LibraryServerBuilder
                 }
             }
 
+            // 复审第十轮 T4（B-4）：调用方直接给出的 fullPath 只能是已登记库目录内的文档；relPath 分支来自索引库 source_path，本就受限
+            if (callerSuppliedFullPath)
+            {
+                var (allowed, err) = ValidateOpenLocalPath(host, fullPath, reveal);
+                if (!allowed) return Results.Json(new { ok = false, error = err }, statusCode: 400);
+            }
             bool ok = LanDocRuntimeHost.RevealOrOpenLocalPath(fullPath, reveal);
             return Results.Json(new { ok, fullPath });
         });
@@ -1344,6 +1613,7 @@ public static class LibraryServerBuilder
         {
             if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
             if (!host.IsCurrentUserAdmin) return Results.Json(new { error = "仅管理员可修改通讯录" }, statusCode: 403);
+            if (!HasJsonBody(ctx)) return JsonRequired();   // 复审第十轮 B-7
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             var namesToRemove = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var singleName = (doc.RootElement.TryGetProperty("name", out var nm) ? nm.GetString() ?? "" : "").Trim();
@@ -1414,12 +1684,14 @@ public static class LibraryServerBuilder
 
             // 多库聚合审计结果
             // 复审第六轮 #5：单库只取前 N 条，却用各库完整总数分页 → 后面的页会空白、总数也不对。
-            // 这里按「实际取到的行数」作为可分页总数，宁可少报也不给出点不动的页码。
-            // 复审第八轮 #3：单库上限 200 会让忙碌库漏掉较新记录，也让「下一页」永远点不动。
-            // 这里把每库取数上限抬到 1000（审计是低频操作，可接受），
-            // 并额外返回 hasMore 由前端决定按钮状态。
-            int fetchSize = Math.Clamp(filter.Page * filter.PageSize, 50, 1000);
-            var perLibFilter = filter with { Page = 1, PageSize = fetchSize };
+            // 复审第八轮 #3 / 第十轮 T9（第九轮 #2）：取数上限与「当前页」绑定会让 pageableTotal 永远 ≤ page*pageSize，
+            // hasMore 恒为 false（第一页就禁用「下一页」）。现在每库按同一排序键取「本页区间 + 1 条」（needed = page*pageSize+1），
+            // 多取的 1 条只用来判定 hasMore；LibraryIndex.QueryAudit 单次最多 200 条，这里按 200 一段分页累加取满 needed。
+            int pageSize = Math.Clamp(filter.PageSize, 10, 200);
+            int page = Math.Max(1, filter.Page);
+            int needed = Math.Min(page * pageSize + 1, 5000);
+            const int Chunk = 200;
+            var perLibFilter = filter with { Page = 1, PageSize = Chunk };
             var allEvents = new List<AuditEventDto>();
             var allDenied = new List<AuditEventDto>();
             var visitorSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1428,12 +1700,21 @@ public static class LibraryServerBuilder
 
             foreach (var (_, idx, _) in allStates)
             {
-                var r = idx.QueryAudit(perLibFilter);
-                totalSum += r.TotalCount;
-                allEvents.AddRange(r.Events);
-                if (includeDenied) allDenied.AddRange(r.DeniedEvents);
-                foreach (var v in r.DistinctVisitors) visitorSet.Add(v);
-                foreach (var z in r.ZeroHitTerms)
+                AuditQueryResult? first = null;
+                int taken = 0;
+                for (int chunkPage = 1; taken < needed; chunkPage++)
+                {
+                    var r = idx.QueryAudit(perLibFilter with { Page = chunkPage });
+                    first ??= r;
+                    totalSum += chunkPage == 1 ? r.TotalCount : 0;
+                    allEvents.AddRange(r.Events.Take(needed - taken));
+                    taken += r.Events.Count;
+                    if (r.Events.Count < Chunk) break;
+                }
+                if (first is null) continue;
+                if (includeDenied) allDenied.AddRange(first.DeniedEvents);
+                foreach (var v in first.DistinctVisitors) visitorSet.Add(v);
+                foreach (var z in first.ZeroHitTerms)
                 {
                     if (zeroMap.TryGetValue(z.Query, out var prev))
                         zeroMap[z.Query] = (prev.Misses + z.MissCount, string.CompareOrdinal(z.LastAskedAt, prev.LastTs) > 0 ? z.LastAskedAt : prev.LastTs);
@@ -1442,13 +1723,13 @@ public static class LibraryServerBuilder
                 }
             }
 
-            int pageSize = Math.Clamp(filter.PageSize, 10, 200);
-            int page = Math.Max(1, filter.Page);
-            // 实际可翻页的总数以「本次真正取到的记录数」为准（跨库合并后）
-            int pageableTotal = allEvents.Count;
-            var pagedEvents = allEvents
+            // 跨库合并后按同一排序键（ts desc, id desc）取本页区间
+            var mergedEvents = allEvents
                 .OrderByDescending(e => e.Ts, StringComparer.Ordinal)
                 .ThenByDescending(e => e.Id)
+                .ToList();
+            int pageableTotal = Math.Min(mergedEvents.Count, page * pageSize);
+            var pagedEvents = mergedEvents
                 .Skip((page - 1) * pageSize)
                 .Take(pageSize)
                 .ToList();
@@ -1471,9 +1752,9 @@ public static class LibraryServerBuilder
                 new Dictionary<string, object?>
                 {
                     ["recordedTotal"] = totalSum,   // 各库真实总量（可能与可分页总数不同，界面可提示「仅显示最近 N 条」）
-                    ["pageableLimitReached"] = pageableTotal >= 1000,
-                    // 明确的「还有下一页」信号：比让前端用总数估算更可靠（复审第八轮 #3）
-                    ["hasMore"] = page * pageSize < pageableTotal
+                    ["pageableLimitReached"] = totalSum > page * pageSize && mergedEvents.Count <= page * pageSize,
+                    // 明确的「还有下一页」信号：每库多取的 1 条合并后仍落在本页之后 → 还有下一页（复审第十轮 T9）
+                    ["hasMore"] = mergedEvents.Count > page * pageSize
                 }));
         });
 
@@ -1593,12 +1874,14 @@ public static class LibraryServerBuilder
 
         app.MapPost("/api/v2/admin/hub/users/upsert", async (HttpContext ctx) =>
         {
+            if (!HasJsonBody(ctx)) { await WriteJsonRequiredAsync(ctx); return; }   // 复审第十轮 B-7
             using var sr = new StreamReader(ctx.Request.Body, Encoding.UTF8);
             await ProxyHubAdminAsync(ctx, HttpMethod.Post, "/api/v2/hub/users/upsert", await sr.ReadToEndAsync());
         });
 
         app.MapPost("/api/v2/admin/hub/users/delete", async (HttpContext ctx) =>
         {
+            if (!HasJsonBody(ctx)) { await WriteJsonRequiredAsync(ctx); return; }   // 复审第十轮 B-7
             using var sr = new StreamReader(ctx.Request.Body, Encoding.UTF8);
             await ProxyHubAdminAsync(ctx, HttpMethod.Post, "/api/v2/hub/users/delete", await sr.ReadToEndAsync());
         });
@@ -1630,6 +1913,7 @@ public static class LibraryServerBuilder
         {
             if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
             if (!host.IsCurrentUserAdmin) return Results.Json(new { error = "仅管理员可导入全院账号" }, statusCode: 403);
+            if (!HasJsonBody(ctx)) return JsonRequired();   // 复审第十轮 B-7
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             try
             {
@@ -1656,6 +1940,7 @@ public static class LibraryServerBuilder
                 await Results.Json(new { error = "仅管理员可批量导入全院账号" }, statusCode: 403).ExecuteAsync(ctx);
                 return;
             }
+            if (!HasJsonBody(ctx)) { await WriteJsonRequiredAsync(ctx); return; }   // 复审第十轮 B-7
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             var (ok, csvText, err) = ReadCsvTextFromFileOrBody(doc.RootElement);
             if (!ok)
@@ -1669,12 +1954,14 @@ public static class LibraryServerBuilder
 
         app.MapPost("/api/v2/admin/hub/users/activation-code", async (HttpContext ctx) =>
         {
+            if (!HasJsonBody(ctx)) { await WriteJsonRequiredAsync(ctx); return; }   // 复审第十轮 B-7
             using var sr = new StreamReader(ctx.Request.Body, Encoding.UTF8);
             await ProxyHubAdminAsync(ctx, HttpMethod.Post, "/api/v2/hub/users/activation-code", await sr.ReadToEndAsync());
         });
 
         app.MapPost("/api/v2/admin/hub/users/revoke-device", async (HttpContext ctx) =>
         {
+            if (!HasJsonBody(ctx)) { await WriteJsonRequiredAsync(ctx); return; }   // 复审第十轮 B-7
             using var sr = new StreamReader(ctx.Request.Body, Encoding.UTF8);
             await ProxyHubAdminAsync(ctx, HttpMethod.Post, "/api/v2/hub/users/revoke-device", await sr.ReadToEndAsync());
         });

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Text;
 using LanDocShare.Core.Models;
@@ -27,14 +28,49 @@ public sealed record LibraryRuntimeProgress(
 /// 2) 对自建库的明文文件（.md/.txt/.docx/.pptx/文字层.pdf）通过 FileSystemWatcher 实现秒级静默增量入库！
 /// 3) 对挂载库的 markdown 目录同样实时监听增量同步
 /// 4) 对透明加密/旧 OLE/扫描件自动排入后台工作线程，支持「空闲转换」或「立即全量更新 / 随时停止」
+///
+/// 复审第十轮（D 报告）加固：
+/// - D-1：OLE 复合文档含 VBA 存储 → 不交给 Office COM，记失败 macro_suspicious
+/// - D-4：按扩展名的输入大小上限（too_large）；zip/PDF/OCR 上限在各自转换器里
+/// - D-6：Office 崩溃 → 重建 COM 会话而不是整轮失败（OfficeComCrashedException）
+/// - D-7/D-8：跳过 reparse point（junction/符号链接）；源目录包含 DataDir 时把 DataDir 排除
+/// - D-9：自建库也订阅 Deleted/Renamed，立刻打 source_missing 标记并唤醒增量刷新
+/// - D-10：单个挂载 index.db 损坏只让该库不可用，不再拖垮整个宿主
+/// - D-11：文本编码先看 BOM（UTF-8/UTF-16 LE/BE），GBK 退路用 GB18030，不再依赖别的类的静态构造副作用
+/// - D-15：监听器快速通道与全量扫描共用同一份目录跳过规则
 /// </summary>
 public sealed class LibraryIndexingCoordinator : IDisposable
 {
+    static LibraryIndexingCoordinator()
+    {
+        // GB18030/GBK 代码页必须先注册（D-11：原来依赖 NetworkUtils 的静态构造先执行）
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+    }
+
+    // ---------------- 输入上限（D-4） ----------------
+    /// <summary>OOXML（zip）文档上限。</summary>
+    public const long MaxOoxmlInputBytes = 100L << 20;
+    /// <summary>PDF 上限（文字层抽取与 OCR 各自还有更严的内部上限）。</summary>
+    public const long MaxPdfInputBytes = 200L << 20;
+    /// <summary>纯文本上限。</summary>
+    public const long MaxTextInputBytes = 20L << 20;
+    /// <summary>其它（.doc/.ppt/.wps/.dps 等走 COM 的二进制文档）上限。</summary>
+    public const long MaxBinaryInputBytes = 200L << 20;
+
+    public static long MaxInputBytesFor(string ext) => ext.ToLowerInvariant() switch
+    {
+        ".docx" or ".pptx" => MaxOoxmlInputBytes,
+        ".pdf" => MaxPdfInputBytes,
+        ".md" or ".txt" => MaxTextInputBytes,
+        _ => MaxBinaryInputBytes
+    };
+
     private readonly Func<WorkspaceConfig> _getConfig;
     private readonly ConcurrentDictionary<string, LibraryIndex> _indices = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, LibraryRuntimeProgress> _progress = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _unavailable = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<FileSystemWatcher> _watchers = [];
-    private readonly ConcurrentDictionary<string, (string LibId, string FullPath, DateTime DueAt)> _debouncedChanges = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, (string LibId, string FullPath, DateTime DueAt, bool Deleted)> _debouncedChanges = new(StringComparer.OrdinalIgnoreCase);
     private readonly ManualResetEventSlim _wakeWorker = new(false);
     private readonly CancellationTokenSource _cts = new();
 
@@ -45,6 +81,10 @@ public sealed class LibraryIndexingCoordinator : IDisposable
 
     public event Action? StateChanged;
     public event Action<string>? NotificationRequested;
+
+    /// <summary>构造失败（如挂载的 index.db 不是 SQLite）而被标记为不可用的库：libId → 可读原因（D-10）。</summary>
+    public IReadOnlyDictionary<string, string> UnavailableLibraries
+        => new ReadOnlyDictionary<string, string>(_unavailable.ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase));
 
     public LibraryIndexingCoordinator(Func<WorkspaceConfig> getConfig)
     {
@@ -69,37 +109,110 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                 if (_indices.TryRemove(staleId, out var oldIdx)) oldIdx.Dispose();
                 _progress.TryRemove(staleId, out _);
             }
+            foreach (var staleId in _unavailable.Keys.Where(k => !activeIds.Contains(k)).ToList())
+            {
+                _unavailable.TryRemove(staleId, out _);
+                _progress.TryRemove(staleId, out _);
+            }
 
             foreach (var lib in profiles)
             {
-                if (_indices.TryGetValue(lib.Id, out var index))
+                LibraryIndex? index = null;
+                if (_indices.TryGetValue(lib.Id, out var existing))
                 {
-                    if (index.Profile.Mode != lib.Mode ||
-                        index.Profile.DataDir != lib.DataDir ||
-                        index.Profile.MountedIndexDbPath != lib.MountedIndexDbPath ||
-                        index.Profile.MountedMarkdownDir != lib.MountedMarkdownDir)
+                    if (existing.Profile.Mode != lib.Mode ||
+                        existing.Profile.DataDir != lib.DataDir ||
+                        existing.Profile.MountedIndexDbPath != lib.MountedIndexDbPath ||
+                        existing.Profile.MountedMarkdownDir != lib.MountedMarkdownDir)
                     {
-                        index.Dispose();
-                        index = new LibraryIndex(lib, deferInitialMountSync: true);
-                        _indices[lib.Id] = index;
+                        existing.Dispose();
+                        _indices.TryRemove(lib.Id, out _);
                     }
                     else
                     {
-                        index.UpdateProfile(lib);
+                        existing.UpdateProfile(lib);
+                        index = existing;
                     }
                 }
-                else
+
+                if (index is null && !TryOpenLibrary(lib, out index, out var openError))
                 {
-                    index = new LibraryIndex(lib, deferInitialMountSync: true);
-                    _indices[lib.Id] = index;
+                    // D-10：单个库（典型：挂载的 index.db 被截断/替换成非 SQLite）不能拖垮整个宿主
+                    MarkLibraryUnavailable(lib, openError ?? "未知错误");
+                    continue;
                 }
-                RefreshSnapshotForLibrary(index);
+                _unavailable.TryRemove(lib.Id, out _);
+                _indices[lib.Id] = index!;
+                RefreshSnapshotForLibrary(index!);
             }
 
             RebuildWatchers();
             _wakeWorker.Set();
         }
         StateChanged?.Invoke();
+    }
+
+    private static bool TryOpenLibrary(LibraryProfile lib, out LibraryIndex? index, out string? error)
+    {
+        index = null;
+        error = null;
+        try
+        {
+            index = new LibraryIndex(lib, deferInitialMountSync: true);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"index_db_corrupt: 无法打开{DescribeLibraryTarget(lib)}（{ex.GetType().Name}: {TrimMessage(ex.Message, 120)}）";
+            return false;
+        }
+    }
+
+    private static string DescribeLibraryTarget(LibraryProfile lib)
+        => lib.Mode == LibraryMode.MountedIndex ? $"挂载的索引库 {Path.GetFileName(lib.MountedIndexDbPath ?? "")}" : $"知识库「{lib.Name}」的数据目录";
+
+    private static string TrimMessage(string? message, int max)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return "";
+        var oneLine = message.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return oneLine.Length <= max ? oneLine : oneLine[..max] + "…";
+    }
+
+    private void MarkLibraryUnavailable(LibraryProfile lib, string reason)
+    {
+        _unavailable[lib.Id] = reason;
+        _progress[lib.Id] = new LibraryRuntimeProgress(lib.Id, "error", 0, 0, 0, 0, 0, 0, 0, 0, "", "", reason);
+        LastScanError = $"{lib.Name}：{reason}";
+    }
+
+    /// <summary>后台每轮顺带重试不可用的库（用户替换/修好 index.db 后不必重启）。</summary>
+    private void TryRecoverUnavailableLibraries()
+    {
+        if (_unavailable.IsEmpty) return;
+        var profiles = _getConfig().Libraries;
+        bool recovered = false;
+        foreach (var lib in profiles)
+        {
+            if (!_unavailable.ContainsKey(lib.Id)) continue;
+            if (TryOpenLibrary(lib, out var index, out var error))
+            {
+                _indices[lib.Id] = index!;
+                _unavailable.TryRemove(lib.Id, out _);
+                RefreshSnapshotForLibrary(index!);
+                recovered = true;
+            }
+            else
+            {
+                _unavailable[lib.Id] = error ?? "未知错误";
+            }
+        }
+        if (recovered)
+        {
+            if (_unavailable.IsEmpty) LastScanError = "";
+            else LastScanError = string.Join("；", _unavailable.Select(kv => $"{profiles.FirstOrDefault(l => l.Id == kv.Key)?.Name ?? kv.Key}：{kv.Value}"));
+            lock (_watcherLock) RebuildWatchers();
+            StateChanged?.Invoke();
+        }
     }
 
     public LibraryIndex? GetPrimaryOrById(string? libId = null)
@@ -182,6 +295,107 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         return string.IsNullOrWhiteSpace(root) ? "root" : root;
     }
 
+    // ---------------- 目录规则（D-7 / D-8 / D-15：全量扫描与监听器共用） ----------------
+
+    private static readonly EnumerationOptions SafeEnumOptions = new()
+    {
+        RecurseSubdirectories = false,
+        AttributesToSkip = FileAttributes.ReparsePoint,
+        IgnoreInaccessible = true,
+        MatchType = MatchType.Win32,
+        MatchCasing = MatchCasing.PlatformDefault
+    };
+
+    /// <summary>目录名级规则：以 . 开头、$RECYCLE.BIN/node_modules 等系统与依赖目录。</summary>
+    public static bool IsSkippedDirectoryName(string name)
+        => name.StartsWith('.') || AppConstants.SkipDirNames.Contains(name);
+
+    /// <summary>相对路径（相对源根目录）里任一层目录命中跳过规则 → 全量扫描与监听器都不收。</summary>
+    public static bool HasSkippedPathSegment(string baseFolder, string fullPath)
+    {
+        var rel = Path.GetRelativePath(baseFolder, fullPath);
+        if (rel == "." || rel.StartsWith("..")) return true;
+        foreach (var seg in rel.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).SkipLast(1))
+        {
+            if (IsSkippedDirectoryName(seg)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>DataDir / MarkdownRootDir（默认在「文档」下）落在源目录里时，md 副本不能反过来当成文档（D-8 链式自吞）。</summary>
+    public static bool IsUnderAnyRoot(string fullPath, IEnumerable<string> roots)
+    {
+        var full = Path.GetFullPath(fullPath);
+        foreach (var raw in roots)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            string root;
+            try { root = Path.GetFullPath(raw); } catch { continue; }
+            root = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (full.Equals(root, StringComparison.OrdinalIgnoreCase) ||
+                full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>文件自身或其任一级父目录（到 baseFolder 为止）是 junction / 符号链接 → 跳过（D-7：越界读取、循环递归）。</summary>
+    public static bool HasReparsePointInChain(string baseFolder, string fullPath)
+    {
+        try
+        {
+            var full = Path.GetFullPath(fullPath);
+            var stop = Path.GetFullPath(baseFolder).TrimEnd(Path.DirectorySeparatorChar);
+            if ((File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0) return true;
+            var dir = Path.GetDirectoryName(full);
+            int guard = 0;
+            while (!string.IsNullOrEmpty(dir) && guard++ < 128)
+            {
+                if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) return true;
+                if (dir.TrimEnd(Path.DirectorySeparatorChar).Equals(stop, StringComparison.OrdinalIgnoreCase)) break;
+                dir = Path.GetDirectoryName(dir);
+            }
+            return false;
+        }
+        catch
+        {
+            // 文件已不存在/不可访问：按「非链接」处理，交给后续逻辑
+            return false;
+        }
+    }
+
+    private static string[] ExcludedRootsFor(LibraryIndex idx)
+        => new[] { idx.Profile.DataDir, idx.MarkdownRootDir }.Where(r => !string.IsNullOrWhiteSpace(r)).Select(r => r!).ToArray();
+
+    /// <summary>监听器收到的事件是否应当完全忽略（D-8 自吞、D-15 目录规则、D-7 链接）。</summary>
+    public static bool ShouldIgnoreWatchedPath(LibraryIndex idx, string fullPath)
+    {
+        if (IsUnderAnyRoot(fullPath, ExcludedRootsFor(idx))) return true;
+        var baseFolder = TryGetBaseFolder(idx.Profile, fullPath);
+        if (baseFolder is null) return true;
+        if (HasSkippedPathSegment(baseFolder, fullPath)) return true;
+        if (HasReparsePointInChain(baseFolder, fullPath)) return true;
+        return false;
+    }
+
+    private static string? TryGetBaseFolder(LibraryProfile profile, string fullPath)
+    {
+        string full;
+        try { full = Path.GetFullPath(fullPath); } catch { return null; }
+        return profile.SourceFolders
+            .Select(Path.GetFullPath)
+            .FirstOrDefault(f => full.StartsWith(f.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>自建库文件 → 库内相对路径（含顶层目录名前缀，不带 .md）。</summary>
+    public static string? TryGetRelPath(LibraryProfile profile, string fullPath)
+    {
+        var baseFolder = TryGetBaseFolder(profile, fullPath);
+        if (baseFolder is null) return null;
+        var top = GetFolderTopName(baseFolder);
+        return $"{top}/{Path.GetRelativePath(baseFolder, fullPath).Replace('\\', '/')}";
+    }
+
     private void RebuildWatchers()
     {
         lock (_watcherLock)
@@ -223,34 +437,45 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                 IncludeSubdirectories = databaseName is null,
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size
             };
-            void OnFsEvent(object _, FileSystemEventArgs e)
-            {
-                if (string.IsNullOrEmpty(e.FullPath)) return;
-                var name = Path.GetFileName(e.FullPath);
-                if (databaseName is not null)
-                {
-                    if (!name.Equals(databaseName, StringComparison.OrdinalIgnoreCase) &&
-                        !name.Equals(databaseName + "-wal", StringComparison.OrdinalIgnoreCase)) return;
-                }
-                else
-                {
-                    if (name.StartsWith("~$") || name.StartsWith('.')) return;
-                    if (!AppConstants.SupportedDocExtensions.Contains(Path.GetExtension(name))) return;
-                }
-                var key = mounted ? libId : $"{libId}|{e.FullPath}";
-                if (mounted && _indices.TryGetValue(libId, out var index)) index.InvalidateMountedSnapshot();
-                _debouncedChanges[key] = (libId, e.FullPath, DateTime.UtcNow.AddSeconds(1.8));
-            }
+            void OnFsEvent(object _, FileSystemEventArgs e) => EnqueueFsEvent(libId, e.FullPath, deleted: false, directory, mounted, databaseName);
+            void OnFsDeleted(object _, FileSystemEventArgs e) => EnqueueFsEvent(libId, e.FullPath, deleted: true, directory, mounted, databaseName);
             watcher.Created += OnFsEvent;
             watcher.Changed += OnFsEvent;
+            // D-9：自建库也订阅 Deleted / Renamed（旧名字按删除处理），已删/改名的文档立刻打 source_missing 标记
+            watcher.Deleted += OnFsDeleted;
             watcher.Renamed += (s, e) =>
             {
-                if (mounted) OnFsEvent(s, new FileSystemEventArgs(WatcherChangeTypes.Deleted, directory, e.OldName));
+                OnFsDeleted(s, new FileSystemEventArgs(WatcherChangeTypes.Deleted, directory, e.OldName));
                 OnFsEvent(s, e);
             };
-            if (mounted) watcher.Deleted += OnFsEvent;
+            watcher.Error += (_, _) => { };
             watcher.EnableRaisingEvents = true;
             _watchers.Add(watcher);
+        }
+        catch { }
+    }
+
+    private void EnqueueFsEvent(string libId, string fullPath, bool deleted, string directory, bool mounted, string? databaseName)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(fullPath)) return;
+            var name = Path.GetFileName(fullPath);
+            if (databaseName is not null)
+            {
+                if (!name.Equals(databaseName, StringComparison.OrdinalIgnoreCase) &&
+                    !name.Equals(databaseName + "-wal", StringComparison.OrdinalIgnoreCase)) return;
+            }
+            else
+            {
+                if (name.StartsWith("~$") || name.StartsWith('.')) return;
+                if (!deleted && !AppConstants.SupportedDocExtensions.Contains(Path.GetExtension(name))) return;
+                // D-8/D-15/D-7：监听器与全量扫描共用同一份规则（DataDir 自吞、node_modules 等、junction）
+                if (_indices.TryGetValue(libId, out var index) && ShouldIgnoreWatchedPath(index, fullPath)) return;
+            }
+            var key = mounted ? libId : $"{libId}|{fullPath}";
+            if (mounted && _indices.TryGetValue(libId, out var idx)) idx.InvalidateMountedSnapshot();
+            _debouncedChanges[key] = (libId, fullPath, DateTime.UtcNow.AddSeconds(1.8), deleted);
         }
         catch { }
     }
@@ -280,6 +505,16 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                         continue;
                     }
 
+                    if (item.Deleted)
+                    {
+                        // D-9：已删除/改名 → 立刻打 source_missing 标记（不做自动 prune，清理由管理员「清理」或下一轮增量刷新完成）
+                        MarkSourceFileGone(idx, item.FullPath);
+                        RefreshSnapshotForLibrary(idx);
+                        _wakeWorker.Set();
+                        anyUpdated = true;
+                        continue;
+                    }
+
                     // 实时监听快速通道：仅对纯明文、无需启动 Office/Acrobat/OCR 的文件立即秒级入库！
                     if (TryFastConvertPlainFile(idx, item.FullPath))
                     {
@@ -301,24 +536,49 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         }
     }
 
+    /// <summary>
+    /// 对被删除/改名的自建库文件打「源已缺失」标记：复用 LibraryIndex.UpdateMissingAndWithdrawnFlags，
+    /// 传「已知文档 − 这一个」作为当前扫描集合；其余缺失状态由随后唤醒的增量刷新按真实磁盘情况纠正。
+    /// </summary>
+    public static bool MarkSourceFileGone(LibraryIndex idx, string fullPath)
+    {
+        try
+        {
+            var rel = TryGetRelPath(idx.Profile, fullPath);
+            if (rel is null) return false;
+            var known = idx.ReadKnownStates();
+            // documents.rel_path 的键就是 UpsertDocument 收到的相对路径；有的库对转换件补了 .md 后缀，两种都认
+            string? key = known.ContainsKey(rel) ? rel : (known.ContainsKey(rel + ".md") ? rel + ".md" : null);
+            if (key is null) return false;
+            var remaining = known.Keys.Where(k => !k.Equals(key, StringComparison.OrdinalIgnoreCase)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            idx.UpdateMissingAndWithdrawnFlags(remaining, idx.Profile);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private bool TryFastConvertPlainFile(LibraryIndex idx, string fullPath)
     {
         try
         {
             if (!File.Exists(fullPath)) return false;
-            var baseFolder = idx.Profile.SourceFolders
-                .Select(Path.GetFullPath)
-                .FirstOrDefault(f => fullPath.StartsWith(f.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase));
+            if (ShouldIgnoreWatchedPath(idx, fullPath)) return false;
+            var baseFolder = TryGetBaseFolder(idx.Profile, fullPath);
             if (baseFolder is null) return false;
+
+            var ext = Path.GetExtension(fullPath).ToLowerInvariant();
+            EnsureWithinInputLimit(fullPath, ext);
 
             var kind = FileProbe.Classify(fullPath);
             if (kind != FileContentKind.Plain) return false;
 
-            var ext = Path.GetExtension(fullPath).ToLowerInvariant();
             string? md = null;
             if (ext is ".md" or ".txt")
             {
-                md = File.ReadAllText(fullPath, Encoding.UTF8);
+                md = ReadTextAutoEncoding(fullPath);
             }
             else if (ext == ".docx" && FileProbe.IsOoxmlZip(fullPath))
             {
@@ -331,6 +591,11 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             else if (ext == ".pdf")
             {
                 var pdfRes = PdfAndOcrEngine.ExtractPdf(fullPath, new WorkspaceConfig { OcrScannedPdfs = false });
+                if (!string.IsNullOrEmpty(pdfRes.ErrorReason) && pdfRes.ErrorReason != "no_text_layer" && pdfRes.ErrorReason != "no_ocr")
+                {
+                    RecordRejection(idx, fullPath, baseFolder, pdfRes.ErrorReason);
+                    return false;
+                }
                 if (pdfRes.Text.Trim().Length >= PdfAndOcrEngine.MinPdfTextChars)
                     md = pdfRes.Text;
             }
@@ -346,10 +611,27 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             idx.SetMeta("last_scan", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
             return true;
         }
+        catch (DocumentRejectedException ex)
+        {
+            RecordRejection(idx, fullPath, null, ex.Message);
+            return false;
+        }
         catch
         {
             return false;
         }
+    }
+
+    private static void RecordRejection(LibraryIndex idx, string fullPath, string? baseFolder, string reason)
+    {
+        try
+        {
+            var rel = TryGetRelPath(idx.Profile, fullPath);
+            if (rel is null) return;
+            var info = new FileInfo(fullPath);
+            idx.RecordFailure(rel + ".md", fullPath, info.Length, new DateTimeOffset(info.LastWriteTimeUtc).ToUnixTimeSeconds(), reason);
+        }
+        catch { }
     }
 
     private async Task BackgroundWorkerLoopAsync(CancellationToken ct)
@@ -361,6 +643,8 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             // 兜底：任何未预期异常都不能让后台扫描线程永久退出（否则此后所有库都不再更新）
             try
             {
+                TryRecoverUnavailableLibraries();
+
                 var cfg = _getConfig();
                 bool forced = _forceImmediateRun;
                 _forceImmediateRun = false;
@@ -399,8 +683,11 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                         }
                         catch (OperationCanceledException)
                         {
-                            // 用户点了「停止扫描」：保留上一次完整索引，本轮结果整体丢弃
+                            // 用户点了「停止扫描」：保留上一次完整索引，本轮结果整体丢弃；
+                            // 进度必须刷新回真实的停止状态，不能停留在「正在转换」（复审第九轮 #1 第三点）
                             LastScanError = "已停止本次挂载同步";
+                            try { RefreshSnapshotForLibrary(idx); } catch { }
+                            StateChanged?.Invoke();
                             break;
                         }
                         RefreshSnapshotForLibrary(idx);
@@ -412,6 +699,10 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                     if (canRunHeavy)
                     {
                         int totalConverted = 0;
+                        CancellationToken passToken;
+                        try { passToken = _abortCts?.Token ?? ct; }
+                        catch (ObjectDisposedException) { passToken = ct; }
+
                         foreach (var (_, idx) in _indices)
                         {
                             if (_abortCurrentRun || ct.IsCancellationRequested) break;
@@ -419,7 +710,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                             // 单库故障必须隔离：一个库扫描抛异常不能让其余库和后台线程一起死掉
                             try
                             {
-                                totalConverted += RunSourceLibraryPass(idx, cfg, forced, ct);
+                                totalConverted += RunSourceLibraryPass(idx, cfg, forced, passToken);
                             }
                             catch (OperationCanceledException) { break; }
                             catch (Exception ex)
@@ -453,7 +744,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
     private int RunSourceLibraryPass(LibraryIndex idx, WorkspaceConfig cfg, bool forced, CancellationToken ct)
     {
         var profile = idx.Profile;
-        var candidates = ScanCandidateFiles(profile.SourceFolders);
+        var candidates = ScanCandidateFiles(profile.SourceFolders, ExcludedRootsFor(idx));
         var known = idx.ReadKnownStates();
         var failures = idx.ReadFailuresMap();
         var currentRelSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -520,7 +811,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
 
                 try
             {
-                    var md = ConvertSingleDocument(item.FullPath, item.Ext, cfg, ref writerCom, ref pptCom, ref pdfCom);
+                    var md = ConvertSingleDocument(item.FullPath, item.Ext, cfg, ct, ref writerCom, ref pptCom, ref pdfCom);
                     if (string.IsNullOrWhiteSpace(md))
                     {
                         idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, "empty_text");
@@ -541,10 +832,27 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                     idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, "timeout");
                     ResetDeadComSessions(ref writerCom, ref pptCom, ref pdfCom);
                 }
+                catch (OfficeComCrashedException)
+                {
+                    // D-6：Office 进程崩溃 → 本篇记失败，会话已作废，下一篇自动重建实例
+                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, "office_crashed: Office 服务进程中途崩溃，本篇跳过，会话已重建");
+                    ResetDeadComSessions(ref writerCom, ref pptCom, ref pdfCom);
+                }
                 catch (ConverterUnavailableException)
                 {
                     idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, "no_office");
                     ResetDeadComSessions(ref writerCom, ref pptCom, ref pdfCom);
+                }
+                catch (DocumentRejectedException ex)
+                {
+                    // too_large / zip_limits_exceeded / macro_suspicious / too_many_pages…：可读原因直接进失败清单
+                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, ex.Message);
+                }
+                catch (OperationCanceledException)
+                {
+                    // 用户点了「停止扫描」（或宿主退出）：当前文档不记失败，会话作废，本轮到此为止
+                    ResetDeadComSessions(ref writerCom, ref pptCom, ref pdfCom);
+                    break;
                 }
                 catch (Exception ex)
                 {
@@ -558,16 +866,26 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             pptCom?.Dispose();
             pdfCom?.Dispose();
             idx.SetMeta("last_scan", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            // 停止/完成都回到真实快照（不在「正在转换」里停留）
             RefreshSnapshotForLibrary(idx);
         }
 
         return converted;
     }
 
+    private static void EnsureWithinInputLimit(string fullPath, string ext)
+    {
+        var size = new FileInfo(fullPath).Length;
+        var max = MaxInputBytesFor(ext);
+        if (size > max)
+            throw new DocumentRejectedException("too_large", $"{Path.GetFileName(fullPath)} 为 {size / (1024 * 1024)} MB，超过 {ext} 文档上限 {max / (1024 * 1024)} MB");
+    }
+
     private static string ConvertSingleDocument(
         string fullPath,
         string ext,
         WorkspaceConfig cfg,
+        CancellationToken ct,
         ref StaComSession? writerSession,
         ref StaComSession? pptSession,
         ref StaComSession? pdfSession)
@@ -576,12 +894,15 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         if (kind == FileContentKind.Blocked)
             throw new IOException("unreadable");
 
+        EnsureWithinInputLimit(fullPath, ext);
+
         if (ext is ".md" or ".txt")
         {
             if (kind == FileContentKind.Encrypted)
             {
+                RejectIfMacroBearing(fullPath);
                 writerSession ??= new StaComSession(["KWPS.Application", "Word.Application"], ["wps", "WINWORD"]);
-                var xml = writerSession.ExtractWordFlatOpcXml(fullPath, TimeSpan.FromSeconds(60));
+                var xml = writerSession.ExtractWordFlatOpcXml(fullPath, TimeSpan.FromSeconds(60), ct);
                 return OpenXmlConverters.ConvertDocxBytesToMarkdown(OpenXmlConverters.RebuildDocxFromFlatOpcXml(xml));
             }
             return ReadTextAutoEncoding(fullPath);
@@ -593,8 +914,9 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             if (!needCom)
                 return OpenXmlConverters.ConvertDocxBytesToMarkdown(File.ReadAllBytes(fullPath));
 
+            RejectIfMacroBearing(fullPath);
             writerSession ??= new StaComSession(["KWPS.Application", "Word.Application"], ["wps", "WINWORD"]);
-            var flatXml = writerSession.ExtractWordFlatOpcXml(fullPath, TimeSpan.FromSeconds(120));
+            var flatXml = writerSession.ExtractWordFlatOpcXml(fullPath, TimeSpan.FromSeconds(120), ct);
             var docxBytes = OpenXmlConverters.RebuildDocxFromFlatOpcXml(flatXml);
             return OpenXmlConverters.ConvertDocxBytesToMarkdown(docxBytes);
         }
@@ -605,8 +927,9 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             if (!needCom)
                 return OpenXmlConverters.ConvertPlainPptxToMarkdown(fullPath);
 
+            RejectIfMacroBearing(fullPath);
             pptSession ??= new StaComSession(["KWPP.Application", "PowerPoint.Application"], ["wpp", "POWERPNT"]);
-            return pptSession.ExtractPresentationMarkdown(fullPath, TimeSpan.FromSeconds(120));
+            return pptSession.ExtractPresentationMarkdown(fullPath, TimeSpan.FromSeconds(120), ct);
         }
 
         if (ext == ".pdf")
@@ -620,13 +943,21 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                 }
                 pdfSession ??= new StaComSession(["AcroExch.App"], ["Acrobat", "AcroRd32"]);
             }
-            var res = PdfAndOcrEngine.ExtractPdf(fullPath, cfg, pdfSession);
+            var res = PdfAndOcrEngine.ExtractPdf(fullPath, cfg, pdfSession, ct);
             if (!string.IsNullOrEmpty(res.ErrorReason))
                 throw new InvalidOperationException(res.ErrorReason);
             return res.Text;
         }
 
         throw new NotSupportedException("unsupported_extension");
+    }
+
+    /// <summary>D-1：OLE 复合文档（.doc/.ppt/.wps/.dps 或伪装的 .docx）含 VBA 存储 → 不交给 Office，记 macro_suspicious。</summary>
+    private static void RejectIfMacroBearing(string fullPath)
+    {
+        if (!FileProbe.HasOleHeader(fullPath)) return;
+        if (FileProbe.ContainsVbaStorage(fullPath))
+            throw new DocumentRejectedException("macro_suspicious", "文档含宏，已跳过，请在 Office 中另存为无宏版本");
     }
 
     private static void ResetDeadComSessions(ref StaComSession? w, ref StaComSession? p, ref StaComSession? a)
@@ -638,21 +969,40 @@ public sealed class LibraryIndexingCoordinator : IDisposable
     }
 
     private static string ReadTextAutoEncoding(string path)
+        => DecodeTextBytes(File.ReadAllBytes(path));
+
+    /// <summary>D-11：先看 BOM（UTF-8 / UTF-16 LE / UTF-16 BE / UTF-32），再严格 UTF-8，再 GB18030（GBK 超集），最后宽松 UTF-8。</summary>
+    public static string DecodeTextBytes(ReadOnlySpan<byte> bytes)
     {
-        var bytes = File.ReadAllBytes(path);
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+            return Encoding.UTF8.GetString(bytes[3..]);
+        if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+        {
+            if (bytes.Length >= 4 && bytes[2] == 0x00 && bytes[3] == 0x00)
+                return new UTF32Encoding(bigEndian: false, byteOrderMark: false).GetString(bytes[4..]);   // FF FE 00 00 = UTF-32 LE
+            return Encoding.Unicode.GetString(bytes[2..]);
+        }
+        if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+        {
+            if (bytes.Length >= 4 && bytes[2] == 0x00 && bytes[3] == 0x00)
+                return new UTF32Encoding(bigEndian: true, byteOrderMark: false).GetString(bytes[4..]);   // 00 00 FE FF = UTF-32 BE
+            return Encoding.BigEndianUnicode.GetString(bytes[2..]);
+        }
+
         var utf8 = new UTF8Encoding(false, throwOnInvalidBytes: true);
         try { return utf8.GetString(bytes); }
         catch
         {
-            try { return Encoding.GetEncoding("GBK").GetString(bytes); }
+            try { return Encoding.GetEncoding("GB18030").GetString(bytes); }
             catch { return Encoding.UTF8.GetString(bytes); }
         }
     }
 
-    private static List<(string FullPath, string RelWithoutMd)> ScanCandidateFiles(IEnumerable<string> folders)
+    public static List<(string FullPath, string RelWithoutMd)> ScanCandidateFiles(IEnumerable<string> folders, IEnumerable<string>? excludedRoots = null)
     {
         var results = new List<(string, string)>();
         var seenTops = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var excluded = excludedRoots?.ToList() ?? [];
 
         foreach (var rawFolder in folders)
         {
@@ -668,14 +1018,16 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                 var dir = stack.Pop();
                 try
             {
-                    foreach (var sub in Directory.EnumerateDirectories(dir))
+                    // D-7：AttributesToSkip = ReparsePoint → junction / 符号链接目录与文件一律不枚举（防越界读取与循环递归）
+                    foreach (var sub in Directory.EnumerateDirectories(dir, "*", SafeEnumOptions))
                     {
                         var dName = Path.GetFileName(sub);
-                        if (dName.StartsWith('.') || AppConstants.SkipDirNames.Contains(dName)) continue;
+                        if (IsSkippedDirectoryName(dName)) continue;
+                        if (IsUnderAnyRoot(sub, excluded)) continue; // D-8：DataDir / md 副本目录不进扫描
                         stack.Push(sub);
                     }
 
-                    foreach (var file in Directory.EnumerateFiles(dir))
+                    foreach (var file in Directory.EnumerateFiles(dir, "*", SafeEnumOptions))
                     {
                         var fName = Path.GetFileName(file);
                         if (fName.StartsWith("~$") || fName.StartsWith('.')) continue;
@@ -744,6 +1096,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
     public void Dispose()
     {
         _cts.Cancel();
+        try { _abortCts?.Cancel(); } catch { }
         lock (_watcherLock)
         {
             foreach (var w in _watchers)

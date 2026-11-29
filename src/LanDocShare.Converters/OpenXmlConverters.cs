@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Xml;
 using System.Xml.Linq;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
@@ -21,9 +22,69 @@ public static class OpenXmlConverters
     private static readonly Regex HeadingStyleRegex = new(@"^(?:heading|标题)\s*([1-6])$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly XNamespace PkgNs = "http://schemas.microsoft.com/office/2006/xmlPackage";
 
+    // ---------------- 解压上限（复审第十轮 D-4：docx/pptx zip bomb 只能在服务进程里解） ----------------
+    /// <summary>zip 条目数上限。</summary>
+    public const int MaxZipEntries = 2000;
+    /// <summary>单个条目解压后上限。</summary>
+    public const long MaxZipEntryBytes = 64L << 20;
+    /// <summary>全部条目解压后合计上限。</summary>
+    public const long MaxZipTotalBytes = 200L << 20;
+    /// <summary>解压比上限（只对解压后 ≥ 1 MB 的条目生效，小条目的比值只是噪声）。</summary>
+    public const int MaxZipRatio = 100;
+    /// <summary>Flat OPC XML 字符数上限（DtdProcessing=Prohibit，防实体膨胀）。</summary>
+    public const long MaxFlatOpcChars = 64_000_000;
+
+    /// <summary>打开 OOXML 前先过一遍压缩包：条目数 / 单条解压后大小 / 合计 / 解压比，超限抛 <see cref="DocumentRejectedException"/>（zip_limits_exceeded）。</summary>
+    public static void ValidateZipLimits(Stream stream, string fileNameForMessage)
+    {
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true);
+        ValidateZipLimits(archive.Entries, fileNameForMessage);
+    }
+
+    /// <summary>
+    /// 不信任中央目录里声明的解压后大小（可伪造）：逐条目实际解压计数，一旦越线立即停止读取。
+    /// 代价是每篇文档多解压一次（正常文档 ≤ 200 MB，秒级），换来的是 zip bomb 无法把 OpenXml SDK 的 DOM 撑爆。
+    /// </summary>
+    public static void ValidateZipLimits(IEnumerable<ZipArchiveEntry> entries, string fileNameForMessage)
+    {
+        long total = 0;
+        int count = 0;
+        var buffer = new byte[64 * 1024];
+        foreach (var entry in entries)
+        {
+            count++;
+            if (count > MaxZipEntries)
+                throw new DocumentRejectedException("zip_limits_exceeded", $"{fileNameForMessage}：压缩包条目 {count} 个，超过上限 {MaxZipEntries}");
+
+            long declared = entry.Length;
+            if (declared > MaxZipEntryBytes)
+                throw new DocumentRejectedException("zip_limits_exceeded", $"{fileNameForMessage}：条目 {entry.FullName} 解压后 {declared / (1024 * 1024)} MB，超过单条上限 {MaxZipEntryBytes / (1024 * 1024)} MB");
+            if (total + declared > MaxZipTotalBytes)
+                throw new DocumentRejectedException("zip_limits_exceeded", $"{fileNameForMessage}：解压后合计超过 {MaxZipTotalBytes / (1024 * 1024)} MB");
+
+            long len = 0;
+            using var s = entry.Open();
+            int n;
+            while ((n = s.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                len += n;
+                if (len > MaxZipEntryBytes)
+                    throw new DocumentRejectedException("zip_limits_exceeded", $"{fileNameForMessage}：条目 {entry.FullName} 实际解压超过单条上限 {MaxZipEntryBytes / (1024 * 1024)} MB");
+                if (total + len > MaxZipTotalBytes)
+                    throw new DocumentRejectedException("zip_limits_exceeded", $"{fileNameForMessage}：实际解压合计超过 {MaxZipTotalBytes / (1024 * 1024)} MB");
+            }
+            total += len;
+            long compressed = Math.Max(1, entry.CompressedLength);
+            if (len >= 1024 * 1024 && len / compressed > MaxZipRatio)
+                throw new DocumentRejectedException("zip_limits_exceeded", $"{fileNameForMessage}：条目 {entry.FullName} 解压比 {len / compressed}:1 超过 {MaxZipRatio}:1");
+        }
+    }
+
     public static string ConvertDocxBytesToMarkdown(byte[] docxBytes)
     {
         using var ms = new MemoryStream(docxBytes, writable: false);
+        ValidateZipLimits(ms, "docx");
+        ms.Position = 0;
         using var doc = WordprocessingDocument.Open(ms, isEditable: false);
         var body = doc.MainDocumentPart?.Document?.Body;
         if (body is null) return "";
@@ -177,6 +238,8 @@ public static class OpenXmlConverters
     public static string ConvertPlainPptxToMarkdown(string filePath)
     {
         using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        ValidateZipLimits(fs, Path.GetFileName(filePath));
+        fs.Position = 0;
         using var doc = PresentationDocument.Open(fs, isEditable: false);
         var presPart = doc.PresentationPart;
         var slideIds = presPart?.Presentation?.SlideIdList?.Elements<P.SlideId>().ToList();
@@ -249,7 +312,7 @@ public static class OpenXmlConverters
     /// </summary>
     public static byte[] RebuildDocxFromFlatOpcXml(string flatOpcXml)
     {
-        var root = XElement.Parse(flatOpcXml, LoadOptions.PreserveWhitespace);
+        var root = ParseFlatOpcStrict(flatOpcXml);
         var parts = new List<(string Name, byte[] Payload)>();
         var overrides = new List<(string Name, string ContentType)>();
         var defaults = new SortedSet<(string Ext, string ContentType)>();
@@ -304,6 +367,38 @@ public static class OpenXmlConverters
                 WriteZipEntry(archive, pName, pBytes);
         }
         return zipBuf.ToArray();
+    }
+
+    /// <summary>
+    /// 解析 COM 返回的 Flat OPC（复审第十轮 D-13）：显式禁止 DTD、不解析外部实体、限制字符数，超限给出可读原因。
+    /// </summary>
+    public static XElement ParseFlatOpcStrict(string flatOpcXml)
+    {
+        if (flatOpcXml is null) throw new ArgumentNullException(nameof(flatOpcXml));
+        if (flatOpcXml.Length > MaxFlatOpcChars)
+            throw new DocumentRejectedException("flat_opc_too_large", $"Word 返回的内容 {flatOpcXml.Length / 1_000_000}M 字符，超过上限 {MaxFlatOpcChars / 1_000_000}M");
+        var settings = new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Prohibit,
+            XmlResolver = null,
+            MaxCharactersInDocument = MaxFlatOpcChars,
+            IgnoreComments = true,
+            IgnoreProcessingInstructions = true,
+            IgnoreWhitespace = false
+        };
+        try
+        {
+            using var reader = XmlReader.Create(new StringReader(flatOpcXml), settings);
+            return XElement.Load(reader, LoadOptions.PreserveWhitespace);
+        }
+        catch (XmlException ex) when (ex.Message.Contains("MaxCharactersInDocument", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new DocumentRejectedException("flat_opc_too_large", $"Word 返回的内容超过 {MaxFlatOpcChars / 1_000_000}M 字符上限");
+        }
+        catch (XmlException ex) when (ex.Message.Contains("DTD", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("实体", StringComparison.Ordinal))
+        {
+            throw new DocumentRejectedException("flat_opc_dtd_rejected", "Word 返回的 XML 含 DTD/实体声明，已拒绝解析");
+        }
     }
 
     private static void WriteZipEntry(ZipArchive archive, string entryName, byte[] data)

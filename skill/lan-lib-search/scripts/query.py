@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -40,7 +41,7 @@ from pathlib import Path
 
 # 默认登记中心（院内主中心）。其它机器可通过环境变量 LANLIB_REGISTRY
 # 或 %LOCALAPPDATA%\lan-lib-search\config.json 覆盖；LanDocShare 分发 skill 时会自动写入 config.json。
-DEFAULT_REGISTRY = "http://10.91.1.206:8769"
+DEFAULT_REGISTRY = "https://10.91.1.206:8769"
 PER_LIB_LIMIT = 8
 TAKE = 20
 TIMEOUT = 1.2  # 单库默认超时：睡着的库最多拖 1.2 s（原来是 2 s）
@@ -80,11 +81,22 @@ def load_config() -> dict:
 def registry_url(cfg: dict | None = None) -> str:
     cfg = cfg if cfg is not None else load_config()
     value = os.environ.get("LANLIB_REGISTRY") or cfg.get("registry") or DEFAULT_REGISTRY
-    return str(value).rstrip("/")
+    value = str(value).rstrip("/")
+    # 复审第十轮 E-4：中心已是 HTTPS（v1.2.0 起），仍配明文 http:// 时查询词与姓名在网内裸奔——只警告，不替用户改配置
+    if value.lower().startswith("http://") and not _PLAIN_HTTP_WARNED:
+        _PLAIN_HTTP_WARNED.append(True)
+        print(
+            "警告：登记中心走的是明文 HTTP（%s），查询词与姓名未加密；建议改成 https:// 并在 config.json 填 hub_cert_sha256。" % value,
+            file=sys.stderr,
+        )
+    return value
+
+
+_PLAIN_HTTP_WARNED: list[bool] = []
 
 
 # ---------------------------------------------------------------- HTTP
-def _ssl_context():
+def _ssl_context(url: str = ""):
     """按配置里的证书指纹校验自签名中心（复审第八轮 #5）。
 
     院内部署用自签名证书，公共 CA 无法验证；直接用 CERT_NONE 等于不校验，
@@ -95,6 +107,14 @@ def _ssl_context():
     pinned = (cfg.get("hub_cert_sha256") or "").replace(":", "").replace(" ", "").lower()
     if not pinned:
         return None
+    # 第九轮 #8b：config.json 的 pin_scope 为 "hub"（中心下发的默认值）时，指纹只用于中心地址；
+    # 各知识库节点按自身地址访问，走系统默认校验——以前把中心指纹套在每个 https 请求上，
+    # 用独立证书的知识库永远连不上。老 config.json 没有这个字段，同样按 hub 处理（这才是原意）。
+    if (cfg.get("pin_scope") or "hub").strip().lower() == "hub":
+        hub_host = (urllib.parse.urlsplit(registry_url(cfg)).hostname or "").lower()
+        url_host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        if url_host and hub_host and url_host != hub_host:
+            return None
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -124,10 +144,33 @@ def _ssl_context():
     ctx.wrap_socket = wrap_socket  # type: ignore[assignment]
     return ctx
 
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024   # 一个检索响应远用不到 4 MB；对端无限吐数据时不能把内存吃光
+
+
+class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+    """复审第十轮 E-4：只允许同主机、同协议（或 http→https）的重定向——中心/库把请求引到别的主机时，查询词与姓名会被带过去。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, D401
+        old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
+        same_host = (old.hostname or "").lower() == (new.hostname or "").lower()
+        scheme_ok = new.scheme in ("http", "https") and (new.scheme == "https" or new.scheme == old.scheme)
+        if not same_host or not scheme_ok:
+            raise urllib.error.URLError("拒绝跨主机/降级重定向：" + newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_SameOriginRedirect)
+
+
 def _get_json(url: str, timeout: float = TIMEOUT) -> dict:
-    ctx = _ssl_context() if url.lower().startswith("https://") else None
-    with urllib.request.urlopen(url, timeout=timeout, context=ctx) as resp:  # noqa: S310 - 内网地址
-        return json.loads(resp.read().decode("utf-8") or "{}")
+    # OpenerDirector.open 不接受 context 参数：需要指纹固定时现建一个带 HTTPSHandler(context=…) 的 opener
+    opener = _OPENER
+    if url.lower().startswith("https://"):
+        ctx = _ssl_context(url)
+        if ctx is not None:
+            opener = urllib.request.build_opener(_SameOriginRedirect, urllib.request.HTTPSHandler(context=ctx))
+    with opener.open(url, timeout=timeout) as resp:  # noqa: S310 - 内网地址
+        return json.loads(resp.read(MAX_RESPONSE_BYTES + 1).decode("utf-8") or "{}")
 
 
 def _cache_path(name: str) -> Path:
@@ -153,6 +196,7 @@ def fetch_libraries(name: str = "") -> tuple[list[dict], str]:
         payload = _get_json(url, timeout=3.0)
         libraries = payload.get("libraries", [])
         _LATEST["version"] = str(payload.get("latest_version") or "")
+        payload["_fetched_at"] = time.time()
         cache_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         return libraries, "registry"
     except (OSError, ValueError, urllib.error.URLError):
@@ -160,6 +204,12 @@ def fetch_libraries(name: str = "") -> tuple[list[dict], str]:
     try:
         cached = json.loads(cache_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        return [], "none"
+    # 复审第十轮 E-4：缓存 24 小时有效（SKILL.md 一直这么写，代码却从不过期——
+    # 一份被污染的名单在中心不可达时会永久生效，把查询词导向任意主机）。没有时间戳的旧缓存同样视为过期。
+    fetched_at = float(cached.get("_fetched_at") or 0)
+    if not fetched_at or time.time() - fetched_at > 24 * 3600:
+        print("中心不可达，且本地库清单缓存已超过 24 小时（或没有时间戳），本次不使用缓存。", file=sys.stderr)
         return [], "none"
     libraries = cached.get("libraries", [])
     _LATEST["version"] = str(cached.get("latest_version") or "")
@@ -283,6 +333,29 @@ class LatencyBook:
         self.dirty = True
 
 
+def _library_url_problem(url: str) -> str:
+    """复审第十轮 E-4：库地址来自中心/缓存，不由本机控制。只接受 http/https 且主机是内网 IP 或 localhost；
+    file:// 经 urllib 能读本机文件，任意主机名会把查询词与姓名发到别处。返回空串表示没问题。"""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "库地址无法解析"
+    if parts.scheme not in ("http", "https"):
+        return "库地址协议不允许（%s）" % (parts.scheme or "空")
+    host = (parts.hostname or "").strip().lower().strip("[]")
+    if not host:
+        return "库地址缺少主机"
+    if host == "localhost":
+        return ""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return "库地址不是 IP 字面量"
+    if not (ip.is_private or ip.is_loopback):
+        return "库地址不是内网地址"
+    return ""
+
+
 def search_one(
     lib: dict,
     query: str,
@@ -303,8 +376,12 @@ def search_one(
         params["name"] = name
     if explicit_lib:
         params["lib"] = explicit_lib
-    url = urllib.parse.urljoin(lib["url"], "api/search") + "?" + urllib.parse.urlencode(params)
+    base = str(lib.get("url") or "").strip()
     started = time.perf_counter()
+    reason = _library_url_problem(base)
+    if reason:
+        return {"lib": lib, "ok": False, "error": reason, "results": [], "elapsed_ms": 0.0}
+    url = urllib.parse.urljoin(base, "api/search") + "?" + urllib.parse.urlencode(params)
     try:
         payload = _get_json(url, timeout=timeout)
         elapsed = (time.perf_counter() - started) * 1000
@@ -415,7 +492,7 @@ def merge(
       3) 库名、库内次序
     """
     weights = weights or {}
-    priority = DEFAULT_SELF_PRIORITY if self_priority is None else float(self_priority)
+    priority = DEFAULT_SELF_PRIORITY if self_priority is None else _num(self_priority, DEFAULT_SELF_PRIORITY)
     self_key = (self_name or "").strip().lower()
 
     merged: list[dict] = []
@@ -424,11 +501,11 @@ def merge(
             continue
         lib = item["lib"]
         lib_name = lib.get("name") or lib.get("lib_name", "")
-        weight = float(weights.get(lib_name, 1.0))
+        weight = _num(weights.get(lib_name), 1.0)
         is_self = bool(self_key) and lib_name.strip().lower() == self_key
-        best = min(float(row.get("score", 0.0)) for row in item["results"])
+        best = min(_num(row.get("score")) for row in item["results"])
         for order, row in enumerate(item["results"]):
-            score = float(row.get("score", 0.0))
+            score = _num(row.get("score"))
             ratio = (score / best) if best else 0.0
             boosted = ratio * (priority if is_self else 1.0) * weight
             merged.append(
@@ -550,8 +627,21 @@ def annotate_cross_library_overlap(rows: list[dict], min_shared: int = 2) -> Non
 
 
 # ---------------------------------------------------------------- 输出
+def _num(value, default: float = 0.0) -> float:
+    """复审第十轮 E-4：对端返回 "score": "x" / null 时不能让整次查询崩掉。"""
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+# 终端转义序列：CSI（清屏/改颜色）、OSC（改标题、OSC 52 写剪贴板、OSC 8 伪链接）、其余控制字符
+_ESCAPE_RE = re.compile("\x1b\\[[0-?]*[ -/]*[@-~]|\x1b\\][^\x07\x1b]*(?:\x07|\x1b\\\\)|[\x00-\x08\x0b-\x1f\x7f]")
+
+
 def _clip(text: str, limit: int = 220) -> str:
-    text = " ".join(str(text).split())
+    """复审第十轮 E-4：先剥掉终端转义序列。片段来自别人的文档，是不可信数据，不能让它操纵查询人的终端。"""
+    text = " ".join(_ESCAPE_RE.sub("", str(text)).split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
@@ -626,6 +716,34 @@ def print_results(query: str, merged: list[dict], found: list[dict], libraries: 
     print("只给片段和路径，不含原文；要某篇里的表格用：tables --lib <库主人> --path <路径>")
 
 
+def _shared_lib_names(lib: dict) -> list[str]:
+    """第九轮 #8c：中心每台机器只发一条公告，lib_name 只带第一个共享库，lib_names 带全部（';' 分隔）。
+    点名「--lib <库主>」是要查这个人的库，不能只剩第一个。"""
+    names: list[str] = []
+    for part in str(lib.get("lib_names") or "").split(";"):
+        part = part.strip()
+        if part and part not in names:
+            names.append(part)
+    first = (lib.get("lib_name") or lib.get("name") or "").strip()
+    if first and first not in names:
+        names.insert(0, first)
+    return names
+
+
+def _expand_named_libraries(libraries: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    for lib in libraries:
+        names = _shared_lib_names(lib)
+        if len(names) <= 1:
+            out.append(lib)
+            continue
+        for name in names:
+            copy = dict(lib)
+            copy["lib_name"] = name
+            out.append(copy)
+    return out
+
+
 def _lib_param(lib: dict) -> str:
     """服务端 /api/search 的 lib 参数：优先库名（lib_name），其次主人名。
 
@@ -674,6 +792,9 @@ def cmd_search(args) -> int:
         if not libraries:
             print(f"没找到叫「{args.lib}」的库（在线名单里没有）。", file=sys.stderr)
             return 3
+    if args.lib:
+        # 第九轮 #8c：点名的是「库主」，把他共享的每一个库都各查一次（每个库一次请求、各带各的 lib）
+        libraries = _expand_named_libraries(libraries)
     explicit = bool(args.lib)
     if explicit and not args.json and not getattr(args, "quiet_notice", False):
         print(

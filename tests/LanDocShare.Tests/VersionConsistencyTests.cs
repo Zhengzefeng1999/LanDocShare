@@ -100,12 +100,21 @@ public class ReleaseCompatibilityTests
         var id = NodeIdentityStore.LoadOrCreate(Path.Combine(Path.GetTempPath(), "landoc_relcompat_" + Guid.NewGuid().ToString("N")));
         const string ver = "1.2.26", sha = "abc123";
         const long size = 12345;
+        // 1.2.26 客户端的验签入口（先按清单的 flavor 验，不过再按不带 flavor 验——兼容老工具签的清单）
+        var clientVerify = typeof(LanDocShare.Server.UpdateService).GetMethod("VerifyReleaseSignature",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static, null,
+            new[] { typeof(List<string>), typeof(string), typeof(string), typeof(long), typeof(string), typeof(string) }, null)!;
+        bool NewClient(string sig, string flavor) => (bool)clientVerify.Invoke(null,
+            new object?[] { new List<string> { id.PublicKeyPem }, ver, sha, size, sig, flavor })!;
+
         var noFlavor = id.SignReleaseManifest(ver, sha, size);
-        Assert.True(NodeIdentityStore.VerifyReleaseManifest(id.PublicKeyPem, ver, sha, size, noFlavor));            // 老客户端验得过
-        Assert.True(NodeIdentityStore.VerifyReleaseManifest(id.PublicKeyPem, ver, sha, size, noFlavor, ""));        // 新客户端（清单不带 flavor）
-        Assert.True(NodeIdentityStore.VerifyReleaseManifest(id.PublicKeyPem, ver, sha, size, noFlavor, "fx-dependent")); // 新客户端兼容：清单带 flavor 而签名没带
+        Assert.True(NodeIdentityStore.VerifyReleaseManifest(id.PublicKeyPem, ver, sha, size, noFlavor));   // 老客户端（1.2.25）验得过
+        Assert.True(NewClient(noFlavor, ""));                        // 新客户端：清单不带 flavor
+        Assert.True(NewClient(noFlavor, "fx-dependent"));            // 新客户端：清单带了 flavor 而签名没带 → 回退按不带 flavor 验
+
         var withFlavor = id.SignReleaseManifest(ver, sha, size, "fx-dependent");
-        Assert.False(NodeIdentityStore.VerifyReleaseManifest(id.PublicKeyPem, ver, sha, size, withFlavor));         // 老客户端验不过 → 这就是 v1.2.26 不能带 flavor 的原因
-        Assert.True(NodeIdentityStore.VerifyReleaseManifest(id.PublicKeyPem, ver, sha, size, withFlavor, "fx-dependent"));
+        Assert.False(NodeIdentityStore.VerifyReleaseManifest(id.PublicKeyPem, ver, sha, size, withFlavor)); // 老客户端验不过 → 这就是 v1.2.26 不能带 flavor 的原因
+        Assert.True(NewClient(withFlavor, "fx-dependent"));          // 全员 ≥1.2.26 之后的做法
+        Assert.False(NewClient(withFlavor, "self-contained"));       // 清单里的 flavor 被改 → 拒
     }
 }

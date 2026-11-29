@@ -383,7 +383,9 @@ def merge(found: list[dict], weights: dict | None = None, take: int = TAKE) -> l
                 }
             )
     merged.sort(key=lambda row: (-row["rank"], row["lib_name"], row["order"]))
-    return _dedupe(merged)[:take]
+    result = _dedupe(merged)[:take]
+    annotate_cross_library_overlap(result)
+    return result
 
 
 def _norm_text(text: str) -> str:
@@ -421,6 +423,55 @@ def _dedupe(rows: list[dict]) -> list[dict]:
         else:
             first["copies"].append({"lib_name": row["lib_name"], "path": row["path"]})
     return kept
+
+
+# 具体工程数值（至少两位小数），用于判断两个库的命中是否在讲同一套数据。
+# 选两位小数是因为「152.00」「154.38」这类特征水位/高程极少巧合重复，
+# 而整数（年份、页码、条数）重复率高，容易误判。
+_NUM_RE = re.compile(r"\d+\.\d{2}")
+
+
+def _distinct_numbers(text: str) -> set[str]:
+    return set(_NUM_RE.findall(text or ""))
+
+
+def annotate_cross_library_overlap(rows: list[dict], min_shared: int = 2) -> None:
+    """跨库内容重合提示（不改排序、不合并）。
+
+    背景：不同人的库里可能有同一份报告的副本，但标题/路径不同，
+    按「标题+类型+文件名」是折不到一起的。这里退一步，
+    只在两条结果「共享 N 个以上具体小数数值」时打一个提示，
+    让人和 AI 知道「另一个库里有内容相近的东西」，而不是完全没提到。
+
+    阈值取 2：单个数值重复可能是巧合（如「10.30 米」），
+    两个以上带小数的数值同时命中，基本就是同一套工程数据。
+    """
+    for i, a in enumerate(rows):
+        a_nums = _distinct_numbers(a.get("snippet", ""))
+        if len(a_nums) < min_shared:
+            continue
+        hints = []
+        for j, b in enumerate(rows):
+            if i == j:
+                continue
+            # 只看「不同库」之间：同库重复由 _dedupe 处理
+            if (a.get("lib_name") or "") == (b.get("lib_name") or ""):
+                continue
+            shared = a_nums & _distinct_numbers(b.get("snippet", ""))
+            if len(shared) >= min_shared:
+                hints.append(
+                    {
+                        "lib_name": b.get("lib_name") or "?",
+                        "title": b.get("title") or "",
+                        "path": b.get("path") or "",
+                        "shared_numbers": sorted(shared)[:6],
+                        "shared_count": len(shared),
+                    }
+                )
+        if hints:
+            # 分享数值最多的排前面，最多列 3 条，避免刷屏
+            hints.sort(key=lambda h: -h["shared_count"])
+            a["cross_library_overlap"] = hints[:3]
 
 
 # ---------------------------------------------------------------- 输出
@@ -474,9 +525,21 @@ def print_results(query: str, merged: list[dict], found: list[dict], libraries: 
         print(f"     {row['path']}")
         copies = row.get("copies") or []
         if len(copies) > 1:
-            names = sorted({c["lib_name"] or "?" for c in copies})
-            where = "、".join(names) if len(names) > 1 else "同一库内另一处"
-            print(f"     · 同一份文档共 {len(copies)} 处（{where}）")
+            cross_lib = len({c["lib_name"] for c in copies}) > 1
+            label = "同一份文档也被以下库收录" if cross_lib else "同一库内重复收录"
+            print(f"     · {label}（共 {len(copies)} 处）：")
+            for c in copies:
+                cname = c["lib_name"] or "?"
+                cpath = c.get("path") or ""
+                mark = "  ← 本条" if cname == row["lib_name"] and cpath == row["path"] else ""
+                print(f"         - {cname} · {cpath}{mark}")
+        for hint in row.get("cross_library_overlap") or []:
+            nums = "、".join(hint["shared_numbers"])
+            print(
+                f"     ↳ 【{hint['lib_name']}】的「{_clip(hint['title'], 30)}」"
+                f"数值高度重合（{hint['shared_count']} 个：{nums}）"
+            )
+            print(f"       {hint['path']}")
         print(f"     {_clip(row['snippet'])}")
         index += 1
     print()

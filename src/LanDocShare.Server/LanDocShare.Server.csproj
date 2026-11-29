@@ -1,9 +1,16 @@
-<Project Sdk="Microsoft.NET.Sdk.Web">
+﻿<Project Sdk="Microsoft.NET.Sdk.Web">
   <PropertyGroup>
     <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
+  <ItemGroup>
+    <!-- AI Skill 模板作为嵌入资源编进程序集：发布包不再需要带 skill 目录，
+         需要的人从软件里「下载 AI Skill」按需自取（BuildClientSkillZip 从资源里读）。 -->
+    <EmbeddedResource Include="..\..\skill\lan-lib-search\**\*">
+      <LogicalName>skill/%(RecursiveDir)%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\LanDocShare.Core\LanDocShare.Core.csproj" />
     <ProjectReference Include="..\LanDocShare.Converters\LanDocShare.Converters.csproj" />

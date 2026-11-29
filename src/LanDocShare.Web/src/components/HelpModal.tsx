@@ -248,19 +248,45 @@ export const HelpModal: React.FC<Props> = ({ open, isAdmin, isSuperAdmin, onClos
 
             {tab === 'ai' && (
               <>
-                <h3 className="text-base font-bold text-slate-900 dark:text-zinc-100">配合 AI Agent 检索全院授权资料</h3>
-                <p>本工作台专注个人知识库管理，日常高频查询推荐使用您的 AI 助手配合技能包自动完成：</p>
+                <h3 className="text-base font-bold text-slate-900 dark:text-zinc-100">让 AI 助手查全院授权资料</h3>
+                <p>
+                  LanDocShare 本身不带 AI，但可以把「查全院资料」这件事交给你的 AI 助手。
+                  两种接法，任选其一：
+                </p>
                 <div className="space-y-3">
-                  <div className="rounded-xl border border-slate-200/90 p-4 dark:border-zinc-800">
-                    <div className="font-semibold text-slate-900 dark:text-zinc-100">一键下载 AI Skill 压缩包（推荐）</div>
+                  <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-4 dark:border-blue-900 dark:bg-blue-950/30">
+                    <div className="font-semibold text-slate-900 dark:text-zinc-100">方式一：下载 AI Skill（推荐，功能最全）</div>
                     <p className="mt-1">
-                      点击顶部「<strong>联合检索</strong>」页面右上角的「<strong>下载 AI Skill</strong>」按钮，即可获取已自动配置好院内中心地址的 <code>lan-lib-search.zip</code>，解压放入 <code>pi-web</code> / Claude Code / Codex 等 Agent 的 skills 目录即可直接提问查全院报告与表格。
+                      在「联合检索」页右上角点「<strong>下载 AI Skill</strong>」，得到
+                      <code>lan-lib-search.zip</code>。解压后把 <code>lan-lib-search</code> 文件夹放进你的
+                      Agent 的 skills 目录：
+                    </p>
+                    <ul className="mt-1.5 space-y-0.5 font-mono text-[11px] text-slate-600 dark:text-zinc-300">
+                      <li>· pi / pi-web：<code>~/.pi/agent/skills/</code></li>
+                      <li>· Claude Code：<code>~/.claude/skills/</code></li>
+                      <li>· Codex：<code>~/.codex/skills/</code></li>
+                    </ul>
+                    <p className="mt-1.5">
+                      包里已经写好了院内中心地址与证书指纹，放进去重启 Agent 即可问
+                      「查一下四方井的特征水位」。
+                    </p>
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      需要本机有 Python 3.9+（Windows 上一般已自带或装了 Anaconda）。
                     </p>
                   </div>
                   <div className="rounded-xl border border-slate-200/90 p-4 dark:border-zinc-800">
-                    <div className="font-semibold text-slate-900 dark:text-zinc-100">原生 MCP 端点直连（免 Python 环境）</div>
+                    <div className="font-semibold text-slate-900 dark:text-zinc-100">方式二：MCP 直连（不需要 Python）</div>
                     <p className="mt-1">
-                      本机或已授权节点的 <code>http://库主IP:8766/mcp</code> 均提供标准 Streamable HTTP MCP 服务，在支持 MCP 的客户端填入目标地址即可调用检索与查表工具。
+                      任何支持 MCP 的客户端都能直接连本机或已授权节点的
+                      <code>http://库主IP:8766/mcp</code>，无需安装 skill、无需 Python 环境。
+                      适合只用对话式 AI、不想折腾文件的情况。
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-4 dark:border-amber-900 dark:bg-amber-950/25">
+                    <div className="font-semibold text-amber-900 dark:text-amber-300">两种方式都只给片段，不给原文</div>
+                    <p className="mt-1">
+                      命中的是「上下文片段 + 文档内嵌表格」，没有全文、没有下载。
+                      要原文请向资料所属同事索取。
                     </p>
                   </div>
                 </div>

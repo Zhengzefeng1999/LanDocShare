@@ -40,6 +40,9 @@ Get-ChildItem -Path $pubDir -Directory |
     Where-Object { $_.Name -notin @('zh-Hans','zh-Hant','en','runtimes','wwwroot','skill') } |
     ForEach-Object { Remove-Item $_.FullName -Recurse -Force }
 Get-ChildItem -Path $pubDir -Recurse -Include *.pdb -File | Remove-Item -Force -ErrorAction SilentlyContinue
+# skill 模板已作为嵌入资源编进程序集，发布包不再附带 skill 目录
+$pubSkill2 = Join-Path $pubDir "skill"
+if (Test-Path $pubSkill2) { Remove-Item $pubSkill2 -Recurse -Force }
 
 $localDefaults = Join-Path $PSScriptRoot "site_defaults.local.json"
 if (Test-Path $localDefaults) {

@@ -1934,21 +1934,44 @@ public static class RegistryHubServerHost
         using var ms = new MemoryStream();
         using (var zf = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
         {
-            var skillDir = FindSkillTemplateDir();
-            if (skillDir is not null && Directory.Exists(skillDir))
+            // skill 模板已作为嵌入资源编进程序集（发布包不再附带 skill 目录）；
+            // 开发期直接跑源码时若没嵌入，则回退到磁盘上的模板目录。
+            var asm = typeof(RegistryHubServerHost).Assembly;
+            var embedded = asm.GetManifestResourceNames()
+                .Where(n => n.StartsWith("skill/", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            if (embedded.Count > 0)
             {
-                foreach (var file in Directory.EnumerateFiles(skillDir, "*", SearchOption.AllDirectories))
+                foreach (var name in embedded)
                 {
-                    if (file.Contains("__pycache__", StringComparison.OrdinalIgnoreCase)) continue;
-                    var rel = Path.GetRelativePath(skillDir, file).Replace('\\', '/');
+                    if (name.Contains("__pycache__", StringComparison.OrdinalIgnoreCase)) continue;
+                    var rel = name.Substring("skill/".Length);
                     var entry = zf.CreateEntry($"lan-lib-search/{rel}");
                     using var es = entry.Open();
-                    var data = File.ReadAllBytes(file);
-                    es.Write(data, 0, data.Length);
+                    using var rs = asm.GetManifestResourceStream(name);
+                    if (rs is null) continue;
+                    rs.CopyTo(es);
+                }
+            }
+            else
+            {
+                var skillDir = FindSkillTemplateDir();
+                if (skillDir is not null && Directory.Exists(skillDir))
+                {
+                    foreach (var file in Directory.EnumerateFiles(skillDir, "*", SearchOption.AllDirectories))
+                    {
+                        if (file.Contains("__pycache__", StringComparison.OrdinalIgnoreCase)) continue;
+                        var rel = Path.GetRelativePath(skillDir, file).Replace(Path.DirectorySeparatorChar, '/');
+                        var entry = zf.CreateEntry($"lan-lib-search/{rel}");
+                        using var es = entry.Open();
+                        var data = File.ReadAllBytes(file);
+                        es.Write(data, 0, data.Length);
+                    }
                 }
             }
 
-            // 连带下发证书指纹，Python 客户端才能对自签名 HTTPS 中心做指纹校验（复审第八轮 #5）
+            // 连带下发证书指纹，Python 客户端才能对自签名 HTTPS 中心做指纹校验
             var pinnedCert = NetworkUtils.NormalizeThumbprint(pinnedHubCertSha256);
             var cfgJson = JsonSerializer.Serialize(new
             {

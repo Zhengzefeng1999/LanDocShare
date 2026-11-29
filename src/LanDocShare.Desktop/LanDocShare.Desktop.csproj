@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
@@ -21,7 +21,6 @@
   </ItemGroup>
   <ItemGroup>
     <Content Include="..\LanDocShare.Server\wwwroot\**\*" CopyToOutputDirectory="PreserveNewest" LinkBase="wwwroot" />
-    <Content Include="..\..\skill\**\*" CopyToOutputDirectory="PreserveNewest" LinkBase="skill" />
     <Content Include="..\..\packaging\landoc.ico" CopyToOutputDirectory="PreserveNewest" Link="landoc.ico" />
   </ItemGroup>
 </Project>

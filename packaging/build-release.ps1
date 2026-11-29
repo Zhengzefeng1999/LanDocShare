@@ -35,7 +35,10 @@ dotnet publish "$root\src\LanDocShare.Desktop\LanDocShare.Desktop.csproj" `
     --nologo
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败！" }
 
-Write-Host "=== [4/4] 生成分发压缩包与 latest.json ===" -ForegroundColor Cyan
+Write-Host "=== [4/4] 清理发布目录里的 skill 并生成压缩包与 latest.json ===" -ForegroundColor Cyan
+# skill 已作为嵌入资源编进程序集，发布目录不再需要 skill 文件夹（普通用户用不到，徒增困惑）
+$pubSkill = Join-Path $pubDir "skill"
+if (Test-Path $pubSkill) { Remove-Item $pubSkill -Recurse -Force }
 $localDefaultsPath = Join-Path $PSScriptRoot "site_defaults.local.json"
 if (Test-Path $localDefaultsPath) {
     Copy-Item -LiteralPath $localDefaultsPath -Destination "$pubDir\site_defaults.json" -Force
@@ -58,16 +61,16 @@ Compress-Archive -Path "$pubDir\*" -DestinationPath $zipPath -Force
 $sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
 $size = (Get-Item $zipPath).Length
 $manifest = @{
-    version = "1.2.16"
+    version = "1.2.17"
     file = "LanDocShare.zip"
     sha256 = $sha
     size = $size
     released_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
     # 面向普通用户的更新说明：只写「这次修了什么、要不要动」，历史流水在 CHANGELOG.md
     notes = @(
-        "联合检索修复：3 个在线库时只有 1 个能查，其余报「未响应」",
-        "访客页修复：不再要求输入已停用的「6 位配对码」，改为提示正确做法",
-        "更新弹窗修复：说明过长把按钮挤出屏幕，现在限高可滚动、默认只显示 3 条"
+        "AI Skill 修复：安装配置里中心地址自动跟随 HTTPS 与证书指纹，查得到全院所有库（此前只查到部分库）",
+        "AI Skill 改进：同一份文档被多个库收录时，逐条列出每个来源库；不同库内容高度重合会互相提示",
+        "安装包精简：不再附带用不到的 skill 文件夹，需要的人从「下载 AI Skill」按需自取"
     )
     platform = "windows-x64"
 } | ConvertTo-Json -Depth 4

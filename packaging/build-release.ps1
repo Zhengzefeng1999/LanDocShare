@@ -58,7 +58,7 @@ Compress-Archive -Path "$pubDir\*" -DestinationPath $zipPath -Force
 $sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
 $size = (Get-Item $zipPath).Length
 $manifest = @{
-    version = "1.2.15"
+    version = "1.2.16"
     file = "LanDocShare.zip"
     sha256 = $sha
     size = $size

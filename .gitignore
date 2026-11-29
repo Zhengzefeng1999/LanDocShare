@@ -26,3 +26,6 @@ packaging/site_defaults.local.json
 # 发版签名私钥（绝不入库；公钥 release_public_key.pem 要入库）
 release_private_key*
 *.dpapi
+
+# 发版私钥保管说明不要入库（含本地路径与运维细节）
+packaging/发版私钥保管说明.md

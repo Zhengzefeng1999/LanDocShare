@@ -33,6 +33,8 @@ dotnet publish "$root\src\LanDocShare.Desktop\LanDocShare.Desktop.csproj" `
     -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false `
     -o $pubDir --nologo
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败" }
+# 第三方原生库（如 SkiaSharp）会自带 .pdb；安装包不带 PDB
+Get-ChildItem -LiteralPath $pubDir -Recurse -Filter *.pdb | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
 
 Write-Host "=== [4/5] 精简语言资源并注入站点配置 ===" -ForegroundColor Cyan
 # 只留中文（简/繁）与英文，其余卫星程序集删掉

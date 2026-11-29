@@ -112,6 +112,99 @@ public sealed class AccountAndRoleTests : IDisposable
     }
 
     [Fact]
+    public async Task Audit_Endpoint_Masks_Searcher_Identity_For_Members_But_Not_Admins()
+    {
+        Directory.CreateDirectory(_root);
+
+        // 造一个「我是普通用户」的本机实例（与 Member_Role_... 同一套登录方式）
+        var hubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "audit_hub_id"));
+        var clientDir = Path.Combine(_root, "audit_client");
+        var clientId = NodeIdentityStore.LoadOrCreate(clientDir);
+        var issuedAtOffset = DateTimeOffset.UtcNow;
+        var issuedAt = issuedAtOffset.ToString("O");
+        var expiresAt = issuedAtOffset.AddDays(7).ToString("O");
+        var sig = hubId.SignAccountSession("普通同事", UserRole.Member, clientId.DeviceId, issuedAt, expiresAt);
+
+        var dataDir = Path.Combine(_root, "audit_lib_data");
+        var cfg = new WorkspaceConfig
+        {
+            OwnerName = "普通同事",
+            RegistryUrl = "http://127.0.0.1:9",
+            DefaultScope = ShareScope.Department,
+            EnableLanDiscovery = false,
+            Fence = new IntranetFenceConfig { PinnedHubPublicKeyPem = hubId.PublicKeyPem },
+            Libraries =
+            [
+                new LibraryProfile { Id = "mylib", Name = "我的库", Mode = LibraryMode.SourceFolders, DataDir = dataDir, Scope = ShareScope.Department }
+            ],
+            AccountSession = new UserAccountSession
+            {
+                Username = "普通同事",
+                Department = "水文所",
+                Role = UserRole.Member,
+                VerifiedIp = "10.91.1.170",
+                AuthMode = "StaticIp",
+                HubUrl = "http://127.0.0.1:9",
+                HubPublicKeyPem = hubId.PublicKeyPem,
+                IssuedAt = issuedAt,
+                ExpiresAt = expiresAt,
+                Signature = sig
+            }
+        };
+        var cfgPath = Path.Combine(clientDir, "workspace.json");
+        cfg.Save(cfgPath);
+
+        await using var host = new LanDocRuntimeHost(cfg, cfgPath, clientDir);
+        await host.StartAsync(overridePort: 0);
+        Assert.False(host.IsCurrentUserAdmin);
+
+        // 直接往审计库写两条：一条泛搜（scope 空）、一条别人点名只搜我的库
+        var idx = host.Coordinator.GetAllLibraryStates().First().Index;
+        idx.RecordAudit("10.91.1.50", "张三", "/api/search", 200, "四方井特征水位", "", 3, false);
+        idx.RecordAudit("10.91.1.51", "李四", "/api/search", 200, "潦河防洪", "", 2, false, "我的库");
+
+        using var http = new HttpClient(new HttpClientHandler { UseProxy = false })
+        {
+            BaseAddress = new Uri($"http://127.0.0.1:{host.ListeningPort}")
+        };
+        // 普通用户：带本地 admin token 只能过「本机」校验，但 host 不是管理员 → 走脱敏分支
+        http.DefaultRequestHeaders.Add("X-LanDoc-Admin", host.Identity.LocalAdminToken);
+
+        using var resp = await http.GetAsync("/api/v2/admin/audit?range=7d&page=1&pageSize=50");
+        resp.EnsureSuccessStatusCode();
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        var root = doc.RootElement;
+
+        Assert.False(root.GetProperty("includeDenied").GetBoolean());
+        Assert.Equal(0, root.GetProperty("distinctVisitors").GetArrayLength()); // 谁找过我 → 不下发
+        Assert.Equal(0, root.GetProperty("deniedEvents").GetArrayLength());
+        Assert.Equal(0, root.GetProperty("zeroHitTerms").GetArrayLength());
+
+        var rows = root.GetProperty("recentEvents").EnumerateArray().ToList();
+        Assert.NotEmpty(rows);
+
+        var masked = rows.Where(r => r.GetProperty("query").GetString() == "").ToList();
+        var visible = rows.Where(r => r.GetProperty("query").GetString() != "").ToList();
+
+        // 泛搜那条必须脱敏
+        Assert.Contains(masked, r => r.GetProperty("name").GetString() == "已保护隐私");
+        foreach (var r in masked)
+        {
+            Assert.Equal("已保护隐私", r.GetProperty("name").GetString());
+            Assert.Equal("", r.GetProperty("ip").GetString());
+            Assert.Equal("", r.GetProperty("dir").GetString());
+        }
+
+        // 别人点名只搜我的库 → 保留访问人与查询词
+        Assert.Contains(visible, r =>
+            r.GetProperty("name").GetString() == "李四" &&
+            r.GetProperty("query").GetString() == "潦河防洪");
+
+        // 来源 IP 仍不下发给非管理员（沿用既有策略：连「谁」都只说姓名，不给定位信息）
+        foreach (var r in visible) Assert.Equal("", r.GetProperty("ip").GetString());
+    }
+
+    [Fact]
     public async Task Member_Role_Cannot_Enable_Lan_Scope_Or_Call_Admin_Endpoints()
     {
         Directory.CreateDirectory(_root);

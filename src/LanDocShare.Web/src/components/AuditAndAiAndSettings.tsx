@@ -41,6 +41,7 @@ export const AuditPanel: React.FC<{
     recordedTotal?: number;
     pageableLimitReached?: boolean;
     hasMore?: boolean;
+    maskedCount?: number;
   }>({
     recentEvents: [],
     totalCount: 0,
@@ -149,7 +150,8 @@ export const AuditPanel: React.FC<{
   return (
     <div className="space-y-5">
       <div className={`grid grid-cols-1 gap-5 ${isAdmin ? 'lg:grid-cols-2' : ''}`}>
-        {/* 0 命中资料缺口榜 */}
+        {/* 0 命中资料缺口榜：等价于「别人搜了什么」，仅管理员可见 */}
+        {isAdmin && (
         <div className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
           <h3 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
             📊 零命中检索热词榜（团队资料缺口线索）
@@ -171,6 +173,24 @@ export const AuditPanel: React.FC<{
             ))}
           </div>
         </div>
+        )}
+
+        {/* 普通用户：隐私说明 + 可见范围 */}
+        {!isAdmin && (
+          <div className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+              🔒 检索隐私说明
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-500">
+              为了保护同事的检索隐私，这里只显示「别人明确指定只搜我这个库」的访问记录；
+              泛搜（同时搜了多个库）的记录只保留时间和命中数，访问人和查询词会隐藏。
+            </p>
+            <ul className="mt-2 space-y-1 text-xs text-slate-500">
+              <li>· 管理员可见访问人、来源 IP、查询词与被拦截记录</li>
+              <li>· 零命中热词榜涉及他人检索内容，仅管理员可见</li>
+            </ul>
+          </div>
+        )}
 
         {/* 被拦截的访问尝试（仅管理员/超级管理员可见） */}
         {isAdmin && (
@@ -211,6 +231,11 @@ export const AuditPanel: React.FC<{
             <h3 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">实时检索访问流水</h3>
             <p className="text-[11px] text-slate-400">
               系统自动仅保留最近 30 天访问记录 · 当前共 {data.totalCount} 条匹配记录
+              {!isAdmin && (data.maskedCount ?? 0) > 0 && (
+                <span className="ml-1 text-amber-600 dark:text-amber-500">
+                  （其中 {data.maskedCount} 条已按隐私规则隐藏访问人与查询词）
+                </span>
+              )}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -385,6 +410,9 @@ export const AuditPanel: React.FC<{
                       </span>
                     ) : (
                       <span className="font-mono text-slate-500">{ev.api}</span>
+                    )}
+                    {!isAdmin && !ev.query && ev.api === '/api/search' && (
+                      <span className="ml-1 text-[11px] text-slate-400">（查询词已隐藏）</span>
                     )}
                   </td>
                   <td className="px-3 py-2 font-mono">{ev.count}</td>

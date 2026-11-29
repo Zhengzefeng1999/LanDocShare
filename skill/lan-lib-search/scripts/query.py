@@ -283,11 +283,26 @@ class LatencyBook:
         self.dirty = True
 
 
-def search_one(lib: dict, query: str, name: str = "", limit: int = PER_LIB_LIMIT, timeout: float = TIMEOUT) -> dict:
-    """查一个库；失败也返回结构、不抛异常（不能让一个库拖垮全院）。"""
+def search_one(
+    lib: dict,
+    query: str,
+    name: str = "",
+    limit: int = PER_LIB_LIMIT,
+    timeout: float = TIMEOUT,
+    explicit_lib: str = "",
+) -> dict:
+    """查一个库；失败也返回结构、不抛异常（不能让一个库拖垮全院）。
+
+    explicit_lib 只有「用户点名只查这一个库」时才传（对应 /api/search?...&lib=xxx）。
+    带上的后果要说清楚：库主的审计里会把这条记成「有人点名只搜我的库」，
+    于是库主能看到查询人姓名和查询词；泛搜（不带 lib）则记为空 scope，
+    库主只看到「有人搜过」，看不到是谁。这是有意的隐私设计，别顺手改成总是带。
+    """
     params = {"q": query, "limit": str(limit)}
     if name:
         params["name"] = name
+    if explicit_lib:
+        params["lib"] = explicit_lib
     url = urllib.parse.urljoin(lib["url"], "api/search") + "?" + urllib.parse.urlencode(params)
     started = time.perf_counter()
     try:
@@ -332,7 +347,9 @@ def search_all(
     name: str = "",
     per_lib: int = PER_LIB_LIMIT,
     book: LatencyBook | None = None,
+    explicit_lib: bool = False,
 ) -> list[dict]:
+    """并发查所有库。explicit_lib=True 表示用户点名只查这些库（会把 lib 参数带给服务端）。"""
     online = [lib for lib in libraries if lib.get("online", True)]
     if not online:
         return []
@@ -340,7 +357,15 @@ def search_all(
     out: list[dict] = []
     with ThreadPoolExecutor(max_workers=min(WORKERS, len(online))) as pool:
         futures = [
-            pool.submit(search_one, lib, query, name, per_lib, book.timeout_for(lib.get("url", "")))
+            pool.submit(
+                search_one,
+                lib,
+                query,
+                name,
+                per_lib,
+                book.timeout_for(lib.get("url", "")),
+                _lib_param(lib) if explicit_lib else "",
+            )
             for lib in online
         ]
         for future in as_completed(futures):
@@ -601,6 +626,15 @@ def print_results(query: str, merged: list[dict], found: list[dict], libraries: 
     print("只给片段和路径，不含原文；要某篇里的表格用：tables --lib <库主人> --path <路径>")
 
 
+def _lib_param(lib: dict) -> str:
+    """服务端 /api/search 的 lib 参数：优先库名（lib_name），其次主人名。
+
+    服务端按 profile.Id 或 profile.Name 匹配；对不上就退化成查全部可读库，
+    此时审计 scope 落空 → 库主看不到这条细节（fail-closed，宁可少暴露）。
+    """
+    return (lib.get("lib_name") or lib.get("name") or "").strip()
+
+
 # ---------------------------------------------------------------- 命令
 def cmd_libs(args) -> int:
     name = personal_name()
@@ -640,7 +674,13 @@ def cmd_search(args) -> int:
         if not libraries:
             print(f"没找到叫「{args.lib}」的库（在线名单里没有）。", file=sys.stderr)
             return 3
-    found = search_all(libraries, query, name=name, per_lib=args.per_lib)
+    explicit = bool(args.lib)
+    if explicit and not args.json and not getattr(args, "quiet_notice", False):
+        print(
+            "（点名查询：库主会看到是你的姓名和这次查询词；不带 --lib 的泛搜库主看不到查询人）",
+            file=sys.stderr,
+        )
+    found = search_all(libraries, query, name=name, per_lib=args.per_lib, explicit_lib=explicit)
     merged = merge(
         found,
         weights=cfg.get("weights") or {},

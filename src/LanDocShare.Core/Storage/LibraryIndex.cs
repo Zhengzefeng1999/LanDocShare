@@ -22,7 +22,12 @@ public sealed record TreeNodeDto(string Name, int Count, string Path);
 public sealed record FileRowDto(string Path, string Title, string Ext, long Size, int TableCount, bool Withdrawn);
 public sealed record TableBlockDto(int Index, string Kind, string Context, string Markdown, bool Truncated);
 public sealed record FailureRowDto(string RelPath, string SourcePath, string Reason, int Attempts, string LastTry, bool SourceMissing);
-public sealed record AuditEventDto(long Id, string Ts, string Ip, string Name, string Api, int Status, string Query, string Dir, int Count, bool Fallback);
+/// <summary>
+/// 一条检索审计记录。
+/// Scope = 调用方明确指定的库（/api/search?...&amp;lib=xxx 时的 lib 参数），空表示泛搜（搜了本机所有可读库）。
+/// 非管理员查看审计时，只有「别人明确指定只搜我的库」的记录才允许显示访问人与查询词。
+/// </summary>
+public sealed record AuditEventDto(long Id, string Ts, string Ip, string Name, string Api, int Status, string Query, string Dir, int Count, bool Fallback, string Scope = "");
 public sealed record ZeroHitTermDto(string Query, int MissCount, string LastAskedAt);
 public sealed record AuditQueryFilter(
     string Range = "7d",
@@ -914,12 +919,24 @@ public sealed class LibraryIndex : IDisposable
                 q        TEXT NOT NULL DEFAULT '',
                 dir      TEXT NOT NULL DEFAULT '',
                 count    INTEGER NOT NULL DEFAULT 0,
-                fallback INTEGER NOT NULL DEFAULT 0
+                fallback INTEGER NOT NULL DEFAULT 0,
+                scope    TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_events(id DESC);
             CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_events(ts DESC);
             CREATE INDEX IF NOT EXISTS idx_audit_q ON audit_events(api, count);
             """);
+
+        // 老库升级：1.2.21 之前没有 scope 列。补齐后再置位 _hasAuditScopeColumn，
+        // 否则 RecordAudit 会退化成不写 scope（旧行为），审计可见性判断就永远拿到空值。
+        var auditCols = GetColumns(conn, "audit_events");
+        if (!auditCols.Contains("scope"))
+        {
+            try { ExecuteNonQuery(conn, "ALTER TABLE audit_events ADD COLUMN scope TEXT NOT NULL DEFAULT '';"); }
+            catch { }
+        }
+        _hasAuditScopeColumn = GetColumns(conn, "audit_events").Contains("scope");
+
         PruneOldAuditRecords(AppConstants.AuditRetainDays);
     }
 
@@ -2094,7 +2111,7 @@ public sealed class LibraryIndex : IDisposable
 
     // ---------------- 审计日志与资料缺口统计 ----------------
 
-    public void RecordAudit(string ip, string name, string api, int status, string query = "", string dir = "", int count = 0, bool fallback = false)
+    public void RecordAudit(string ip, string name, string api, int status, string query = "", string dir = "", int count = 0, bool fallback = false, string scope = "")
     {
         var now = DateTime.Now;
         var ts = now.ToString("yyyy-MM-dd HH:mm:ss");
@@ -2116,6 +2133,8 @@ public sealed class LibraryIndex : IDisposable
                 payload["dir"] = dir ?? "";
                 payload["fallback"] = fallback;
             }
+            if (!string.IsNullOrEmpty(scope))
+                payload["scope"] = scope;
             var line = JsonSerializer.Serialize(payload) + "\n";
             var logDir = Path.GetDirectoryName(_accessLogPath)!;
             var dailyPath = Path.Combine(logDir, $"access_log-{now:yyyyMMdd}.jsonl");
@@ -2132,13 +2151,21 @@ public sealed class LibraryIndex : IDisposable
         {
             using var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = _adminDbPath }.ToString());
             conn.Open();
-            ExecuteNonQuery(conn, """
-                INSERT INTO audit_events (ts, ip, name, api, status, q, dir, count, fallback)
-                VALUES ($ts, $ip, $nm, $api, $st, $q, $dir, $cnt, $fb)
-                """,
+            var columns = "ts, ip, name, api, status, q, dir, count, fallback";
+            var values = "$ts, $ip, $nm, $api, $st, $q, $dir, $cnt, $fb";
+            var args = new List<(string, object?)>
+            {
                 ("$ts", ts), ("$ip", ip), ("$nm", string.IsNullOrWhiteSpace(name) ? "-" : name),
                 ("$api", api), ("$st", status), ("$q", query ?? ""), ("$dir", dir ?? ""),
-                ("$cnt", count), ("$fb", fallback ? 1 : 0));
+                ("$cnt", count), ("$fb", fallback ? 1 : 0)
+            };
+            if (_hasAuditScopeColumn)
+            {
+                columns += ", scope";
+                values += ", $scp";
+                args.Add(("$scp", scope ?? ""));
+            }
+            ExecuteNonQuery(conn, $"INSERT INTO audit_events ({columns}) VALUES ({values})", [.. args]);
         }
         catch { }
 
@@ -2189,6 +2216,9 @@ public sealed class LibraryIndex : IDisposable
         Interlocked.Exchange(ref _lastAuditPruneTicks, Environment.TickCount64);
         return deletedRows;
     }
+
+    /// <summary>audit_events 是否已具备 scope 列（老库需迁移后才写）</summary>
+    private bool _hasAuditScopeColumn = true;
 
     public AuditQueryResult QueryAudit(AuditQueryFilter filter)
     {
@@ -2297,7 +2327,7 @@ public sealed class LibraryIndex : IDisposable
 
             using (var cmd = conn.CreateCommand())
             {
-                cmd.CommandText = $"SELECT id, ts, ip, name, api, status, q, dir, count, fallback FROM audit_events WHERE {whereSql} ORDER BY id DESC LIMIT $lim OFFSET $off";
+                cmd.CommandText = $"SELECT {AuditSelectColumns} FROM audit_events WHERE {whereSql} ORDER BY id DESC LIMIT $lim OFFSET $off";
                 foreach (var (pn, pv) in parameters) cmd.Parameters.AddWithValue(pn, pv);
                 cmd.Parameters.AddWithValue("$lim", pageSize);
                 cmd.Parameters.AddWithValue("$off", offset);
@@ -2314,7 +2344,8 @@ public sealed class LibraryIndex : IDisposable
                         r.GetString(6),
                         r.GetString(7),
                         r.GetInt32(8),
-                        r.GetInt32(9) != 0));
+                        r.GetInt32(9) != 0,
+                        ReadAuditScope(r, filter.IncludeDenied)));
                 }
             }
 
@@ -2329,11 +2360,11 @@ public sealed class LibraryIndex : IDisposable
             if (filter.IncludeDenied)
             {
                 using var dCmd = conn.CreateCommand();
-                dCmd.CommandText = "SELECT id, ts, ip, name, api, status, q, dir, count, fallback FROM audit_events WHERE ts >= $earliestTs AND status IN (401, 403, 429) ORDER BY id DESC LIMIT 40";
+                dCmd.CommandText = $"SELECT {AuditSelectColumns} FROM audit_events WHERE ts >= $earliestTs AND status IN (401, 403, 429) ORDER BY id DESC LIMIT 40";
                 dCmd.Parameters.AddWithValue("$earliestTs", earliestTs);
                 using var r = dCmd.ExecuteReader();
                 while (r.Read())
-                    denied.Add(new AuditEventDto(r.GetInt64(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetInt32(5), r.GetString(6), r.GetString(7), r.GetInt32(8), r.GetInt32(9) != 0));
+                    denied.Add(new AuditEventDto(r.GetInt64(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetInt32(5), r.GetString(6), r.GetString(7), r.GetInt32(8), r.GetInt32(9) != 0, ReadAuditScope(r, true)));
             }
 
             using (var zCmd = conn.CreateCommand())
@@ -2362,6 +2393,15 @@ public sealed class LibraryIndex : IDisposable
     {
         var res = QueryAudit(new AuditQueryFilter(Range: "30d", Page: 1, PageSize: limit, IncludeDenied: true));
         return (res.Events, res.DeniedEvents, res.ZeroHitTerms);
+    }
+
+    private const string AuditSelectColumns = "id, ts, ip, name, api, status, q, dir, count, fallback, scope";
+
+    /// <summary>读 scope 列；老库还没迁移到这列时返回空串，不抛异常。</summary>
+    private static string ReadAuditScope(SqliteDataReader r, bool includeIp)
+    {
+        try { return r.IsDBNull(10) ? "" : r.GetString(10); }
+        catch { return ""; }
     }
 
     private static string EscapeLikePattern(string s)

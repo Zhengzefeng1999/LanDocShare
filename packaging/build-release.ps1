@@ -89,13 +89,15 @@ Compress-Archive -Path "$pubDir\*" -DestinationPath $zipPath -Force
 $sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
 $size = (Get-Item $zipPath).Length
 $manifest = @{
-    version = "1.2.20"
+    version = "1.2.21"
     file = "LanDocShare.zip"
     sha256 = $sha
     size = $size
     released_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
     # 面向普通用户的更新说明：只写「这次修了什么、要不要动」，历史流水在 CHANGELOG.md
     notes = @(
+        "审计隐私：普通用户只看得到「别人点名只搜我库」的记录，泛搜记录不显示访问人和查询词",
+        "访问人清单与零命中热词榜改为仅管理员可见",
         "更新校验预留两把钥匙：为本机自动升级到「发版专用签名」做准备（本版行为不变）",
         "AI Skill：检索结果里自己的库优先显示（同质量下排前面，别人库的精准命中仍可胜出）",
         "AI Skill：结果会标出「我自己的库」，跨库内容重合时互相提示",

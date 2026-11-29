@@ -291,7 +291,7 @@ public static class LibraryServerBuilder
             foreach (var item in scoredRows.OrderBy(x => x.Score).Take(limit))
                 combined.Add(item.Payload);
 
-            libs.FirstOrDefault().Index?.RecordAudit(ip, dec.AuditName, "/api/search", 200, queryText, dirFilter, combined.Count, anyFallback);
+            libs.FirstOrDefault().Index?.RecordAudit(ip, dec.AuditName, "/api/search", 200, queryText, dirFilter, combined.Count, anyFallback, libFilter);
             return Results.Json(new
             {
                 query = queryText,
@@ -627,6 +627,74 @@ public static class LibraryServerBuilder
             if (tables is not null) return (tables, index);
         }
         return (null, null);
+    }
+
+    /// <summary>
+    /// 审计响应的统一出口：先按查看者权限脱敏，再序列化。
+    ///
+    /// 脱敏规则（复审第九轮 #1，用户提出）：
+    ///   管理员 —— 保持原样，访问人、IP、查询词、缺口榜全都可见。
+    ///   普通用户 —— 只有「别人明确指定只搜我的库」（/api/search?...&amp;lib=我的库）的记录
+    ///             才显示访问人与查询词；泛搜记录一律显示「已保护隐私」并清空敏感字段。
+    ///             访问人清单与被拦截记录本身也是「谁来找过我」，非管理员一概不下发；
+    ///             缺口榜等价于「别人搜了什么」，同样不下发。
+    /// 目的：让被访问方能做审计，同时不把同事的检索行为随便暴露给任何登录用户。
+    /// </summary>
+    private static Dictionary<string, object?> BuildAuditPayload(
+        IReadOnlyList<AuditEventDto> events,
+        IReadOnlyList<AuditEventDto> denied,
+        IReadOnlyList<ZeroHitTermDto> zero,
+        IReadOnlyList<string> visitors,
+        int totalCount,
+        int page,
+        int pageSize,
+        bool includeDenied,
+        Func<AuditEventDto, bool> canShowDetail,
+        Dictionary<string, object?>? extra = null)
+    {
+        int masked = 0;
+        var safeEvents = new List<AuditEventDto>(events.Count);
+        foreach (var ev in events)
+        {
+            if (canShowDetail(ev))
+            {
+                safeEvents.Add(ev);
+                continue;
+            }
+            masked++;
+            safeEvents.Add(ev with { Name = "已保护隐私", Ip = "", Query = "", Dir = "", Scope = "" });
+        }
+
+        var payload = new Dictionary<string, object?>
+        {
+            ["recentEvents"] = safeEvents,
+            ["totalCount"] = totalCount,
+            ["page"] = page,
+            ["pageSize"] = pageSize,
+            ["distinctVisitors"] = includeDenied ? visitors : [],
+            ["deniedEvents"] = includeDenied ? denied : [],
+            ["zeroHitTerms"] = includeDenied ? zero : [],
+            ["includeDenied"] = includeDenied,
+            ["maskedCount"] = masked
+        };
+        if (extra is not null)
+        {
+            foreach (var kv in extra) payload[kv.Key] = kv.Value;
+        }
+        return payload;
+    }
+
+    /// <summary>scope 是否点名了本机的某个库（= 调用方明确只搜这个库）。</summary>
+    private static bool IsScopeTargetingMyLibrary(LanDocRuntimeHost host, string? scope)
+    {
+        var s = (scope ?? "").Trim();
+        if (s.Length == 0) return false;
+        foreach (var (profile, _, _) in host.Coordinator.GetAllLibraryStates())
+        {
+            if (profile.Id.Equals(s, StringComparison.OrdinalIgnoreCase)) return true;
+            if (profile.Name.Equals(s, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
     }
 
     private static void MapAdminRoutes(WebApplication app, LanDocRuntimeHost host, Func<HttpContext, bool> isAdmin)
@@ -1300,6 +1368,11 @@ public static class LibraryServerBuilder
         {
             if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
             bool includeDenied = host.IsCurrentUserAdmin;
+            // 非管理员（普通用户）只能看到「别人明确指定只搜我的库」的记录详情，
+            // 泛搜记录的访问人/IP/查询词一律不展示 —— 保护搜索人的检索隐私。
+            Func<AuditEventDto, bool> canShowDetail = includeDenied
+                ? _ => true
+                : ev => IsScopeTargetingMyLibrary(host, ev.Scope);
             var q = NetworkUtils.ParseQueryCompat(ctx.Request.QueryString.Value);
             var filter = new AuditQueryFilter(
                 Range: q.GetValueOrDefault("range", "7d"),
@@ -1333,17 +1406,10 @@ public static class LibraryServerBuilder
             if (allStates.Count == 1)
             {
                 var res = allStates[0].Index.QueryAudit(filter);
-                return Results.Json(new
-                {
-                    recentEvents = res.Events,
-                    totalCount = res.TotalCount,
-                    page = Math.Max(1, filter.Page),
-                    pageSize = Math.Clamp(filter.PageSize, 10, 200),
-                    distinctVisitors = res.DistinctVisitors,
-                    deniedEvents = res.DeniedEvents,
-                    zeroHitTerms = res.ZeroHitTerms,
-                    includeDenied
-                });
+                return Results.Json(BuildAuditPayload(
+                    res.Events, res.DeniedEvents, res.ZeroHitTerms, res.DistinctVisitors,
+                    res.TotalCount, Math.Max(1, filter.Page), Math.Clamp(filter.PageSize, 10, 200),
+                    includeDenied, canShowDetail, null));
             }
 
             // 多库聚合审计结果
@@ -1398,21 +1464,17 @@ public static class LibraryServerBuilder
                 .Take(25)
                 .ToList();
 
-            return Results.Json(new
-            {
-                recentEvents = pagedEvents,
-                totalCount = pageableTotal,
-                recordedTotal = totalSum,   // 各库真实总量（可能与可分页总数不同，界面可提示「仅显示最近 N 条」）
-                pageableLimitReached = pageableTotal >= 1000,
-                // 明确的「还有下一页」信号：比让前端用总数估算更可靠（复审第八轮 #3）
-                hasMore = page * pageSize < pageableTotal,
-                page,
-                pageSize,
-                distinctVisitors = visitorSet.OrderBy(v => v, StringComparer.OrdinalIgnoreCase).ToList(),
-                deniedEvents = mergedDenied,
-                zeroHitTerms = mergedZero,
-                includeDenied
-            });
+            return Results.Json(BuildAuditPayload(
+                pagedEvents, mergedDenied, mergedZero,
+                visitorSet.OrderBy(v => v, StringComparer.OrdinalIgnoreCase).ToList(),
+                pageableTotal, page, pageSize, includeDenied, canShowDetail,
+                new Dictionary<string, object?>
+                {
+                    ["recordedTotal"] = totalSum,   // 各库真实总量（可能与可分页总数不同，界面可提示「仅显示最近 N 条」）
+                    ["pageableLimitReached"] = pageableTotal >= 1000,
+                    // 明确的「还有下一页」信号：比让前端用总数估算更可靠（复审第八轮 #3）
+                    ["hasMore"] = page * pageSize < pageableTotal
+                }));
         });
 
         app.MapGet("/api/v2/admin/skill-package", async (HttpContext ctx) =>

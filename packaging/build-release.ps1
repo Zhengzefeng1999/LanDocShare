@@ -5,7 +5,8 @@
     [string]$KeyFile = "",        # 离线签名：显式指定明文私钥 PEM（例如 U 盘上的文件），优先于 KeyDir
     [switch]$AllowPlain,          # 允许回退使用私钥目录里的明文备份（不建议）
     [string]$PublishStaged = "",  # 不重新构建：把指定暂存目录里【已签名】的包验签后发布
-    [string]$NotesFile = ""       # 可选：更新说明文本文件（每行一条，面向普通用户）
+    [string]$NotesFile = "",      # 可选：更新说明文本文件（每行一条，面向普通用户）
+    [switch]$WithFlavor           # 把发布形态 flavor 写进清单并签进签名。【等全员升到 ≥1.2.26 之后再开启】
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,6 +18,14 @@ $pubKeyPath = Join-Path $PSScriptRoot "release_public_key.pem"
 $distDir = Join-Path $root "distribution"
 $stagingRoot = Join-Path $distDir "staging"
 $localDefaultsPath = Join-Path $PSScriptRoot "site_defaults.local.json"
+
+# ---- 升级兼容性提醒（2026-11-30 出 v1.2.26 时差点踩到）----
+# ≤1.2.25 的老客户端验签时不带 flavor：清单一旦带 flavor，新工具会把 flavor 签进规范串，老客户端全部验不过 → 全员无法一键升级。
+# 所以 v1.2.26 不带 flavor（清单与签名都和以前一样）；1.2.26 起的客户端两种签名都认。等确认没有 ≤1.2.25 的机器在用之后，
+# 以后的版本再加 -WithFlavor（让便携版不会被依赖运行时的包覆盖）。
+if ($WithFlavor) {
+    Write-Host "!! -WithFlavor：清单会带发布形态并签进签名。≤1.2.25 的客户端将无法校验这个更新包，确认全员已 ≥1.2.26 再用。" -ForegroundColor Yellow
+}
 
 # ---- 版本号：三处必须一致（脚本字面量 / Directory.Build.props / AppConstants.Version）----
 # 踩过的坑（2026-11-29）：改完代码忘了升版本号，中心发布的版本号与已装机器相同，
@@ -184,12 +193,13 @@ $manifest = @{
     file = "LanDocShare.zip"
     sha256 = $sha
     size = $size
-    # 发布形态（第十轮 T9）：进签名串。依赖系统 .NET 的标准包是 fx-dependent；便携版不进更新通道
-    flavor = "fx-dependent"
     released_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
     notes = $notes
     platform = "windows-x64"
 } | ConvertTo-Json -Depth 4
+# 发布形态（第十轮 T9）：依赖系统 .NET 的标准包是 fx-dependent，便携版不进更新通道。
+# 只有 -WithFlavor 才写进清单——它会进签名串，老客户端验不过（见文件开头的说明）。
+if ($WithFlavor) { $manifest["flavor"] = "fx-dependent" }
 $manifestPath = Join-Path $outDir "latest.json"
 [System.IO.File]::WriteAllText($manifestPath, $manifest, (New-Object System.Text.UTF8Encoding($true)))
 

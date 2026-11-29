@@ -150,12 +150,6 @@ export const SearchWorkspace: React.FC<Props> = ({
     path: '',
   });
 
-  // 配对远端同事知识库弹窗（输入对方地址 + 6 位配对码，永久绑定本机设备公钥）
-  const [pairModalOpen, setPairModalOpen] = useState(false);
-  const [pairRemoteUrl, setPairRemoteUrl] = useState('');
-  const [pairCodeInput, setPairCodeInput] = useState('');
-  const [pairDeviceLabel, setPairDeviceLabel] = useState('我的办公笔记本');
-  const [pairBusy, setPairBusy] = useState(false);
 
   // 请求竞态防抖（快速切换目录或连续检索时取消旧请求，只允许最新请求更新状态）
   const localAbortRef = useRef<AbortController | null>(null);
@@ -246,38 +240,6 @@ export const SearchWorkspace: React.FC<Props> = ({
       onNotify?.(err.message || '下载 AI Skill 压缩包失败');
     } finally {
       setDownloadingSkill(false);
-    }
-  };
-
-  const submitPairRemote = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const raw = pairRemoteUrl.trim();
-    if (!raw || !pairCodeInput.trim()) return;
-    const normalizedInput = raw.includes('://') ? raw : `http://${raw}`;
-    const validUrl = directHttpUrl(normalizedInput);
-    if (!validUrl) {
-      onNotify?.('请输入库主提供的院内共享地址（如 http://10.91.1.206:8766 或 https://...）');
-      return;
-    }
-    setPairBusy(true);
-    try {
-      const res = await apiFetch<{ ok: boolean; message: string; remoteName?: string }>('/api/v2/admin/pair-remote', {
-        method: 'POST',
-        body: JSON.stringify({
-          remoteUrl: validUrl,
-          code: pairCodeInput.trim(),
-          deviceLabel: pairDeviceLabel.trim() || '我的办公笔记本',
-        }),
-      });
-      onNotify?.(res.message || '配对成功，现在可以直接联合检索对方知识库');
-      setPairModalOpen(false);
-      setPairCodeInput('');
-      setMode('federated');
-      refreshAccessibleLibs();
-    } catch (err: any) {
-      onNotify?.(err.message || '配对失败');
-    } finally {
-      setPairBusy(false);
     }
   };
 
@@ -1155,96 +1117,7 @@ export const SearchWorkspace: React.FC<Props> = ({
         onClose={() => setDrawer((d) => ({ ...d, open: false }))}
       />
 
-      {pairModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 text-base font-bold text-slate-900 dark:text-zinc-100">
-                <KeyRound className="h-5 w-5 text-blue-600" />
-                输入配对码连接远端知识库
-              </div>
-              <button
-                type="button"
-                onClick={() => setPairModalOpen(false)}
-                aria-label="关闭远端配对"
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-zinc-800"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <p className="mt-2 text-xs leading-relaxed text-slate-500 dark:text-zinc-400">
-              输入对方提供的院内共享地址（支持 http:// 或 https://）和 6 位配对码。绑定成功后，本机可以在办公 Wi-Fi 上查询对方允许共享的资料。
-            </p>
-            {pairRemoteUrl.trim() && (
-              <div className="mt-2 inline-flex rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-zinc-800 dark:text-zinc-300">
-                当前配对协议：{pairRemoteUrl.trim().toLowerCase().startsWith('https://') ? 'HTTPS 加密传输' : '院内 HTTP（10.91 网段）'}
-              </div>
-            )}
-            <form onSubmit={submitPairRemote} className="mt-4 space-y-3.5">
-              <div>
-                <label htmlFor="pair-remote-url" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
-                  对方知识库共享地址
-                </label>
-                <input
-                  id="pair-remote-url"
-                  type="text"
-                  required
-                  value={pairRemoteUrl}
-                  onChange={(e) => setPairRemoteUrl(e.target.value)}
-                  placeholder="http://10.91.1.206:8766 或 https://..."
-                  className="w-full rounded-xl border border-slate-200 px-3.5 py-2 font-mono text-xs focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
-                />
-              </div>
-              <div>
-                <label htmlFor="pair-remote-code" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
-                  6 位数字配对码
-                </label>
-                <input
-                  type="text"
-                  id="pair-remote-code"
-                  inputMode="numeric"
-                  pattern="[0-9]{6}"
-                  required
-                  maxLength={6}
-                  value={pairCodeInput}
-                  onChange={(e) => setPairCodeInput(e.target.value)}
-                  placeholder="输入对方生成的 6 位配对码"
-                  className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-center font-mono text-lg font-bold tracking-[0.35em] focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
-                />
-              </div>
-              <div>
-                <label htmlFor="pair-remote-label" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
-                  本机设备备注（对方列表可见）
-                </label>
-                <input
-                  type="text"
-                  id="pair-remote-label"
-                  value={pairDeviceLabel}
-                  onChange={(e) => setPairDeviceLabel(e.target.value)}
-                  placeholder="例如：我的办公笔记本"
-                  className="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-xs focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
-                />
-              </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setPairModalOpen(false)}
-                  className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-300"
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  disabled={pairBusy}
-                  className="rounded-xl bg-blue-600 px-5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
-                >
-                  {pairBusy ? '正在验证绑定…' : '立即配对并连接'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+
     </div>
   );
 };

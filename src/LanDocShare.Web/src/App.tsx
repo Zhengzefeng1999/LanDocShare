@@ -48,9 +48,6 @@ export const App: React.FC = () => {
   const [applyingUpdate, setApplyingUpdate] = useState(false);
 
   // 访客办公 Wi-Fi 配对码状态
-  const [pairCode, setPairCode] = useState('');
-  const [pairLabel, setPairLabel] = useState('办公Wi-Fi浏览器');
-  const [pairSubmitting, setPairSubmitting] = useState(false);
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -134,25 +131,6 @@ export const App: React.FC = () => {
     }
   };
 
-  const submitVisitorPairCode = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!pairCode.trim()) return;
-    setPairSubmitting(true);
-    try {
-      const res = await apiFetch<{ ok: boolean; message: string }>('/api/v2/auth/pair', {
-        method: 'POST',
-        body: JSON.stringify({ code: pairCode.trim(), deviceLabel: pairLabel.trim() || '办公Wi-Fi浏览器' }),
-      });
-      notify(res.message || '配对成功');
-      setPairCode('');
-      await loadSessionAndDashboard();
-    } catch (err: any) {
-      notify(err.message || '配对码无效');
-    } finally {
-      setPairSubmitting(false);
-    }
-  };
-
   if (!session) {
     return (
       <main className="flex min-h-screen items-center justify-center p-5">
@@ -175,10 +153,6 @@ export const App: React.FC = () => {
   // 访客端（同事浏览器打开）：已授权则展示清爽联合检索工作台，未授权则展示配对/提示页
   // ============================================================================
   if (!session.isOwnerWorkbench) {
-    const canPair = !session.strictStaticIpOnly &&
-      !['local only', 'sharing paused'].includes(session.denialReason) &&
-      !session.denialReason.includes('cidr') &&
-      !session.denialReason.includes('fence');
     return (
       <div className="min-h-screen bg-slate-50 dark:bg-zinc-950">
         <header className="sticky top-0 z-20 border-b border-slate-200/80 bg-white/95 backdrop-blur-xs dark:border-zinc-800 dark:bg-zinc-900/95">
@@ -222,57 +196,24 @@ export const App: React.FC = () => {
                 你当前的内网 IP 为 <code className="font-mono font-semibold text-slate-800 dark:text-zinc-200">{session.viewerIp}</code>（拦截原因：{session.denialReason}）。
               </p>
 
-              {canPair && !session.pairingRequiresHttps ? (
-                <form onSubmit={submitVisitorPairCode} className="mt-5 space-y-3 border-t border-slate-100 pt-5 dark:border-zinc-800">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-slate-800 dark:text-zinc-200">
-                    <span>如果你正在连接院内办公 Wi-Fi（动态 IP），请输入库主人发给你的 6 位配对码：</span>
-                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                      session.pairingProtocol === 'HTTPS'
-                        ? 'bg-emerald-100 text-emerald-700'
-                        : 'bg-amber-100 text-amber-800'
-                    }`}>
-                      当前传输：{session.pairingProtocol === 'HTTPS' ? 'HTTPS 加密' : '院内 HTTP（10.91 网段）'}
-                    </span>
-                  </div>
-                  <div className="flex flex-col gap-2 sm:flex-row">
-                    <input
-                      type="text"
-                      maxLength={6}
-                      aria-label="6 位数字配对码"
-                      inputMode="numeric"
-                      pattern="[0-9]{6}"
-                      required
-                      value={pairCode}
-                      onChange={(e) => setPairCode(e.target.value)}
-                      placeholder="6 位数字配对码"
-                      className="rounded-xl border border-slate-200 px-3.5 py-2 text-center font-mono text-base font-bold tracking-widest focus:border-blue-500 focus:outline-none sm:w-40 dark:border-zinc-700 dark:bg-zinc-800"
-                    />
-                    <input
-                      type="text"
-                      aria-label="设备备注"
-                      value={pairLabel}
-                      onChange={(e) => setPairLabel(e.target.value)}
-                      placeholder="设备备注（如：会议室笔记本）"
-                      className="flex-1 rounded-xl border border-slate-200 px-3 py-2 text-xs focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
-                    />
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={pairSubmitting}
-                    className="w-full rounded-xl bg-blue-600 py-2.5 text-xs font-semibold text-white hover:bg-blue-700"
-                  >
-                    {pairSubmitting ? '验证绑定中…' : '验证配对码并绑定当前浏览器'}
-                  </button>
-                </form>
-              ) : canPair && session.pairingRequiresHttps ? (
-                <p className="mt-4 rounded-xl bg-slate-50 p-3.5 text-sm text-slate-700 dark:bg-zinc-800 dark:text-zinc-300">
-                  浏览器配对需要 HTTPS。请向库主索取 HTTPS 共享地址，打开后再输入配对码。
-                </p>
-              ) : (
-                <div className="mt-4 rounded-xl bg-slate-50 p-3.5 text-xs text-slate-600 dark:bg-zinc-800 dark:text-zinc-300">
-                  请确认你已接入单位内部办公网络，并将你的固定内网 IP（<code>{session.viewerIp}</code>）发给库主人（{session.ownerName}）添加授权。
+              <div className="mt-4 space-y-3">
+                <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3.5 text-xs leading-relaxed text-blue-900 dark:border-blue-900 dark:bg-blue-950/40 dark:text-blue-200">
+                  <div className="font-semibold">① 你已开通院内账号（推荐）</div>
+                  <p className="mt-1">
+                    先打开<strong>你自己的 LanDocShare</strong>，在登录页输入本人姓名。若你在办公 Wi-Fi 下（动态 IP），
+                    会要求输入 <strong>「Wi-Fi 设备激活码」</strong>（管理员在「共享与成员管理」签发，6 位、10 分钟有效）。
+                    首次绑定设备后，再打开本页即可直接检索。
+                  </p>
                 </div>
-              )}
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs leading-relaxed text-slate-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
+                  <div className="font-semibold">② 让库主把你加进名单</div>
+                  <p className="mt-1">
+                    把你的内网 IP（<code className="font-mono font-semibold">{session.viewerIp}</code>）发给库主
+                    {session.ownerName ? `（${session.ownerName}）` : ''}，
+                    由他在「共享与成员管理 → 部门成员与角色」里登记。固定 IP 登记后访问即通。
+                  </p>
+                </div>
+              </div>
             </div>
           )}
         </main>

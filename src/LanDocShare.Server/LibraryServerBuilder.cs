@@ -476,7 +476,9 @@ public static class LibraryServerBuilder
                 primaryLibraryName = node.LibName,
                 totalDocs = node.DocCount,
                 building,
-                pairingRequiresHttps = (host.ShareUsesHttps || !host.Config.AllowIntranetHttpPairing) && !ctx.Request.IsHttps,
+                // 浏览器配对码机制已下线（2026-11-29），保留字段仅为兼容旧前端
+                pairingRetired = true,
+                pairingRequiresHttps = false,
                 pairingProtocol = ctx.Request.IsHttps ? "HTTPS" : "HTTP",
                 strictStaticIpOnly = host.Config.StrictStaticIpOnly,
                 account = dec.IsOwner ? BuildAccountState(host) : null,
@@ -489,39 +491,17 @@ public static class LibraryServerBuilder
             });
         });
 
-        app.MapPost("/api/v2/auth/pair", async (HttpContext ctx) =>
-        {
-            if ((host.ShareUsesHttps || !host.Config.AllowIntranetHttpPairing) && !ctx.Request.IsHttps)
-                return Results.Json(new { ok = false, message = "请通过库主人提供的 HTTPS 地址配对设备。" }, statusCode: 403);
-            var ip = NetworkUtils.NormalizeIp(ctx.Connection.RemoteIpAddress?.ToString() ?? "127.0.0.1");
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
-            var root = doc.RootElement;
-            var code = root.TryGetProperty("code", out var c) ? c.GetString() ?? "" : "";
-            var label = root.TryGetProperty("deviceLabel", out var l) ? l.GetString() ?? "院内漫游浏览器" : "院内漫游浏览器";
-            var devId = root.TryGetProperty("deviceId", out var d) ? d.GetString() ?? "" : "";
-            var pubKey = root.TryGetProperty("publicKeyPem", out var pk) ? pk.GetString() : null;
-
-            var (ok, msg, browserSecret) = host.Auth.RedeemPairingCode(ip, code, devId, label, pubKey);
-            if (!ok)
-                return Results.Json(new { ok = false, message = msg }, statusCode: 400);
-
-            if (!string.IsNullOrEmpty(browserSecret))
+        // 「浏览器配对码」机制已下线（复审第七轮起生成入口 410，但页面还在提示，误导用户
+        // 把「Wi-Fi 设备激活码」填进来 —— 见 2026-11-29 现场反馈）。
+        // 正确路径有两条：① 先在本人 LanDocShare 登录页用激活码绑定设备；② 让库主把 IP 登记进花名册。
+        app.MapPost("/api/v2/auth/pair", () =>
+            Results.Json(new
             {
-                var useSecureCookie = ctx.Request.IsHttps;
-                ctx.Response.Cookies.Append(
-                    useSecureCookie ? BrowserTokenCookieName : HttpBrowserTokenCookieName,
-                    browserSecret,
-                    new CookieOptions
-                    {
-                        HttpOnly = true,
-                        Secure = useSecureCookie,
-                        SameSite = SameSiteMode.Lax,
-                        MaxAge = AppConstants.BrowserPairingLifetime,
-                        Path = "/"
-                    });
-            }
-            return Results.Json(new { ok = true, message = msg });
-        });
+                ok = false,
+                message = "浏览器配对码已停用。请在本人 LanDocShare 登录页用「Wi-Fi 设备激活码」绑定设备，" +
+                          "或把你的内网 IP 发给库主登记进花名册。",
+                retired = true
+            }, statusCode: 410));
 
         app.MapGet("/api/v2/federated/libraries", async (HttpContext ctx) =>
         {
@@ -1229,24 +1209,14 @@ public static class LibraryServerBuilder
         app.MapPost("/api/v2/admin/peers/pair-code", (HttpContext ctx) => RetiredPeerEndpoint(ctx, isAdmin));
         app.MapPost("/api/v2/admin/peers/revoke-device", (HttpContext ctx) => RetiredPeerEndpoint(ctx, isAdmin));
 
-        app.MapPost("/api/v2/admin/pair-remote", async (HttpContext ctx) =>
-        {
-            if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
-            var r = doc.RootElement;
-            var remoteUrl = (r.TryGetProperty("remoteUrl", out var u) ? u.GetString() ?? "" : "").Trim().TrimEnd('/');
-            var code = (r.TryGetProperty("code", out var c) ? c.GetString() ?? "" : "").Trim();
-            if (string.IsNullOrEmpty(remoteUrl) || string.IsNullOrEmpty(code))
-                return Results.Json(new { error = "请填写同事地址和 6 位配对码" }, statusCode: 400);
-            if (!Uri.TryCreate(remoteUrl, UriKind.Absolute, out var uri) ||
-                (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
-                return Results.Json(new { error = "同事地址格式无效" }, statusCode: 400);
-            var targetHost = NetworkUtils.NormalizeIp(uri.Host);
-            if (!NetworkUtils.IpMatchesCidrs(targetHost, host.Config.Fence.AllowedIntranetCidrs) ||
-                NetworkUtils.IpMatchesCidrs(targetHost, host.Config.Fence.DeniedCidrs))
-                return Results.Json(new { error = "仅允许与单位内网网段内的同事节点配对" }, statusCode: 400);
-            return Results.Json(new { error = "已移除「仅指定同事」配对模式，请通过「部门成员与角色」使用 Wi-Fi 激活码完成设备绑定。" }, statusCode: 410);
-        });
+        // 「与同事节点配对」已移除（2026-11-29）：改用部门花名册 + Wi-Fi 激活码，
+        // 保留 410 让旧客户端拿到明确说明而不是 404。
+        app.MapPost("/api/v2/admin/pair-remote", () =>
+            Results.Json(new
+            {
+                error = "「与同事节点配对」已移除。请让同事通过「部门成员与角色」的 Wi-Fi 激活码完成设备绑定，或由管理员在其花名册登记固定 IP。",
+                retired = true
+            }, statusCode: 410));
 
         app.MapPost("/api/v2/admin/address-book/pull-hub", async (HttpContext ctx) =>
         {

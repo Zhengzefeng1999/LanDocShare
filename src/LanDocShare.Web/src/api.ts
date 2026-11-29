@@ -56,6 +56,8 @@ export interface SessionInfo {
   totalDocs: number;
   building: boolean;
   strictStaticIpOnly: boolean;
+  /** 浏览器配对码机制已下线（2026-11-29） */
+  pairingRetired?: boolean;
   pairingRequiresHttps: boolean;
   pairingProtocol?: string;
   account?: AccountState | null;

@@ -374,6 +374,10 @@ public sealed class IntranetFenceService : IDisposable
     private string _lastAnchorVerifiedIp = "";
     private DateTimeOffset _lastAnchorVerifiedUtc = DateTimeOffset.MinValue;
     private static readonly TimeSpan AnchorGraceWindow = TimeSpan.FromMinutes(5);
+    // 并发探测合并：NetworkAddressChanged 在唤醒/切网时会连发多次事件，
+    // 原来每次都 Task.Run(RefreshNow) 各自阻塞探测（HTTP 2s×候选 + TCP 1.2s×目标）。
+    private readonly SemaphoreSlim _refreshGate = new(1, 1);
+    private int _rerunRequested;
 
     public event Action<FenceStatus>? StatusChanged;
 
@@ -412,7 +416,34 @@ public sealed class IntranetFenceService : IDisposable
     private void OnNetworkChanged(object? sender, EventArgs e) => _ = Task.Run(RefreshNow);
     private void OnAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e) => _ = Task.Run(RefreshNow);
 
+    /// <summary>
+    /// 刷新围栏状态。同一时刻只允许一路探测：已在探测时，其它调用只登记「需要再探一次」并等待本轮结果，
+    /// 探测结束后最多补探一轮，把并发事件合并成 ≤2 次探测而不是 N 次。
+    /// </summary>
     public FenceStatus RefreshNow()
+    {
+        if (!_refreshGate.Wait(0))
+        {
+            Interlocked.Exchange(ref _rerunRequested, 1);
+            _refreshGate.Wait();
+            try { return Current; }
+            finally { _refreshGate.Release(); }
+        }
+
+        try
+        {
+            var status = RefreshCore();
+            if (Interlocked.Exchange(ref _rerunRequested, 0) == 1)
+                status = RefreshCore();
+            return status;
+        }
+        finally
+        {
+            _refreshGate.Release();
+        }
+    }
+
+    private FenceStatus RefreshCore()
     {
         var cfg = _getConfig();
         var fence = cfg.Fence;
@@ -596,12 +627,33 @@ public sealed class IntranetFenceService : IDisposable
     {
         try
         {
-            var parts = hostPort.Split(':');
-            var host = parts[0].Trim();
-            var port = parts.Length > 1 && int.TryParse(parts[1], out var p) ? p : 80;
+            var s = (hostPort ?? "").Trim();
+            string host;
+            int port = 80;
+            int bracketEnd = s.IndexOf(']');
+            if (s.StartsWith('[') && bracketEnd > 0)
+            {
+                // [::1]:80 / [fe80::1]:8767（复审 E-6(f)：原来按 ':' 切会把 IPv6 字面量切碎）
+                host = s[1..bracketEnd];
+                var rest = s[(bracketEnd + 1)..];
+                if (rest.StartsWith(':') && !int.TryParse(rest[1..], out port)) return false;
+            }
+            else
+            {
+                var parts = s.Split(':');
+                host = parts[0].Trim();
+                if (parts.Length > 1 && int.TryParse(parts[1], out var p)) port = p;
+            }
+            if (string.IsNullOrWhiteSpace(host) || port is <= 0 or >= 65536) return false;
+
             using var client = new TcpClient();
+            // 超时后必须关掉 socket：原来 BeginConnect 超时只是 return false，挂起的连接请求一直留着
+            //（每个探测目标泄露一个待连接 socket，直到对端 RST 或内核超时）。
             var ar = client.BeginConnect(host, port, null, null);
-            return ar.AsyncWaitHandle.WaitOne(TimeSpan.FromMilliseconds(1200)) && client.Connected;
+            if (!ar.AsyncWaitHandle.WaitOne(TimeSpan.FromMilliseconds(1200)))
+                return false;
+            client.EndConnect(ar);
+            return client.Connected;
         }
         catch
         {
@@ -614,6 +666,7 @@ public sealed class IntranetFenceService : IDisposable
         NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
         NetworkChange.NetworkAvailabilityChanged -= OnAvailabilityChanged;
         _http.Dispose();
+        _refreshGate.Dispose();
     }
 }
 
@@ -679,20 +732,49 @@ public sealed class SlidingWindowRateLimiter
         _windowSeconds = windowSeconds;
     }
 
+    private long _lastSweepTicks;
+    private const int SweepThreshold = 10_000;
+
     public bool Allow(string ip)
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
         var q = _hits.GetOrAdd(ip ?? "-", _ => new Queue<double>());
+        bool allowed;
         lock (q)
         {
             while (q.Count > 0 && now - q.Peek() > _windowSeconds)
                 q.Dequeue();
-            if (q.Count >= _maxPerWindow)
-                return false;
-            q.Enqueue(now);
-            return true;
+            allowed = q.Count < _maxPerWindow;
+            if (allowed) q.Enqueue(now);
         }
+
+        // 有界：Kestrel 监听 [::]，攻击者换一个 /64 的源地址就能拿到新桶；桶本身永不删除会让字典无限增长。
+        // 超过阈值时清理「窗口内已无命中」的空桶（每 2 秒最多扫一次）。
+        if (_hits.Count > SweepThreshold)
+        {
+            var nowTicks = DateTimeOffset.UtcNow.UtcTicks;
+            var last = Interlocked.Read(ref _lastSweepTicks);
+            if (last + TimeSpan.FromSeconds(2).Ticks <= nowTicks &&
+                Interlocked.CompareExchange(ref _lastSweepTicks, nowTicks, last) == last)
+            {
+                foreach (var kv in _hits)
+                {
+                    bool empty;
+                    lock (kv.Value)
+                    {
+                        while (kv.Value.Count > 0 && now - kv.Value.Peek() > _windowSeconds)
+                            kv.Value.Dequeue();
+                        empty = kv.Value.Count == 0;
+                    }
+                    if (empty) _hits.TryRemove(kv.Key, out _);
+                }
+            }
+        }
+        return allowed;
     }
+
+    /// <summary>当前桶数（诊断/测试用）。</summary>
+    public int BucketCount => _hits.Count;
 }
 
 public sealed record AuthDecision(
@@ -715,25 +797,48 @@ public sealed class PeerAuthService
 {
     private readonly Func<WorkspaceConfig> _getConfig;
     private readonly IntranetFenceService _fence;
+    private readonly NodeIdentityStore _identity;
     private readonly Func<bool> _isOwnerAdminSession;
     private readonly Func<bool> _isSessionRequiredAndMissing;
     private readonly Func<IReadOnlyList<AuthorizedPeer>> _getDepartmentPeers;
+    private readonly Func<string?>? _getSelfHostPort;
     private readonly ConcurrentDictionary<string, PendingPairingCode> _pairingCodes = new();
     private readonly SlidingWindowRateLimiter _pairRateLimiter = new(10, 300);
 
+    /// <param name="getSelfHostPort">
+    /// 本机对外 host:port（小写），用于校验 v2 请求签名里绑定的目标主机；返回 null 表示拿不到，跳过该项校验。
+    /// </param>
     public PeerAuthService(
         Func<WorkspaceConfig> getConfig,
         IntranetFenceService fence,
         NodeIdentityStore identity,
         Func<bool>? isOwnerAdminSession = null,
         Func<bool>? isSessionRequiredAndMissing = null,
-        Func<IReadOnlyList<AuthorizedPeer>>? getDepartmentPeers = null)
+        Func<IReadOnlyList<AuthorizedPeer>>? getDepartmentPeers = null,
+        Func<string?>? getSelfHostPort = null)
     {
         _getConfig = getConfig;
         _fence = fence;
+        _identity = identity;
         _isOwnerAdminSession = isOwnerAdminSession ?? (() => true);
         _isSessionRequiredAndMissing = isSessionRequiredAndMissing ?? (() => false);
         _getDepartmentPeers = getDepartmentPeers ?? (() => Array.Empty<AuthorizedPeer>());
+        _getSelfHostPort = getSelfHostPort;
+    }
+
+    /// <summary>常量时间比较两串令牌（长度先比，避免长度泄露）。</summary>
+    public static bool FixedTimeTokenEquals(string? presented, string? expected)
+    {
+        var a = Encoding.UTF8.GetBytes((presented ?? "").Trim());
+        var b = Encoding.UTF8.GetBytes((expected ?? "").Trim());
+        if (a.Length == 0 || b.Length == 0) return false;
+        if (a.Length != b.Length)
+        {
+            // 仍然跑一次比较，保持耗时与长度相同时一致
+            CryptographicOperations.FixedTimeEquals(a, b);
+            return false;
+        }
+        return CryptographicOperations.FixedTimeEquals(a, b);
     }
 
     public static string MakePublicLibKey(string rawKey)
@@ -774,7 +879,7 @@ public sealed class PeerAuthService
         if (!_fence.Current.IsAllowedToShare)
             return (false, "库主人当前不在单位内网，无法配对", null);
 
-        bool isLoopback = normIp is "127.0.0.1" or "::1";
+        bool isLoopback = NetworkUtils.IsLoopback(normIp);
         if ((!isLoopback && !NetworkUtils.IpMatchesCidrs(normIp, cfg.Fence.AllowedIntranetCidrs)) ||
             NetworkUtils.IpMatchesCidrs(normIp, cfg.Fence.DeniedCidrs))
             return (false, "当前来源 IP 不在单位允许的内网网段内", null);
@@ -819,31 +924,45 @@ public sealed class PeerAuthService
         if (NetworkUtils.IpMatchesCidrs(ip, cfg.Fence.DeniedCidrs))
             return new AuthDecision(false, 403, "cidr denied", claimedName ?? "-", false, "Denied");
 
-        // 管理凭据不能把远端访客提升为本机主人。
-        bool isLocal = NetworkUtils.IsLoopbackOrLocal(ip);
-        if (isLocal)
+        // 【第十轮 T1 / B-1 / E-1】回环不再自动等于库主：
+        // 原来只要是 127.0.0.1 或本机任一网卡 IP 就直接 Owner（排在围栏/暂停/LocalOnly 之前），
+        // 浏览器里的恶意页面经 DNS Rebinding（http://evil.com:8766 → 127.0.0.1）就能以库主身份读 LocalOnly 库；
+        // 本机网卡 IP 被当成 Owner 则让「经库主机上代理转发的请求」也变成 Owner。
+        // 现在只有「严格回环 ∧ 带正确本机管理令牌（常量时间比较）」才是 Owner，其它回环请求按普通访客走完整判定。
+        bool isLoopback = NetworkUtils.IsLoopback(ip);
+        // 令牌既可由调用方显式传入（LibraryServerBuilder 取 X-LanDoc-Admin / admin_token），也允许从请求头字典里取——
+        // 这样库端调用方未升级时，工作台带 X-LanDoc-Admin 的请求也已经是「回环 ∧ 正确令牌」才会成为 Owner。
+        if (isLoopback && string.IsNullOrWhiteSpace(localAdminHeader) &&
+            headers is not null && headers.TryGetValue("X-LanDoc-Admin", out var headerToken))
+            localAdminHeader = headerToken;
+        if (isLoopback && FixedTimeTokenEquals(localAdminHeader, _identity.LocalAdminToken))
             return new AuthDecision(true, 200, "", string.IsNullOrWhiteSpace(claimedName) ? "本机" : claimedName!, true, "Owner");
+
+        // 回环但没带/带错令牌：被拒时统一给这条文案，便于库端排查（真因仍走下面各分支）
+        AuthDecision Deny(int status, string reason) => isLoopback
+            ? new AuthDecision(false, 403, "local request requires admin token", claimedName ?? "-", false, "Denied")
+            : new AuthDecision(false, status, reason, claimedName ?? "-", false, "Denied");
 
         // 1) 强制单位内网运行围栏检查
         if (!_fence.Current.IsAllowedToShare)
-            return new AuthDecision(false, 403, "intranet fence locked", claimedName ?? "-", false, "Denied");
+            return Deny(403, "intranet fence locked");
 
         // 2) 全局暂停或单库禁用检查
         if (cfg.Paused || (targetLibrary is not null && !targetLibrary.Enabled))
-            return new AuthDecision(false, 403, "sharing paused", claimedName ?? "-", false, "Denied");
+            return Deny(403, "sharing paused");
 
         var scope = GetEffectiveScope(cfg, targetLibrary, forceLocalOnly: _isSessionRequiredAndMissing());
         if (scope != ShareScope.Department)
-            return new AuthDecision(false, 403, "local only", claimedName ?? "-", false, "Denied");
+            return Deny(403, "local only");
 
         // 3) 来源 IP 必须落在单位允许的内网有线/办公 Wi-Fi 网段内
         if (!NetworkUtils.IpMatchesCidrs(ip, cfg.Fence.AllowedIntranetCidrs))
-            return new AuthDecision(false, 403, "cidr not allowed", claimedName ?? "-", false, "Denied");
+            return Deny(403, "cidr not allowed");
 
         // 4) 部门共享（中心花名册全员，含各下属专业所）：严格按中心签名花名册放行，未在名单内的 IP 一律拦截
         var peers = _getDepartmentPeers() ?? [];
         if (peers.Count == 0)
-            return new AuthDecision(false, 401, "department roster empty", claimedName ?? "-", false, "Denied");
+            return Deny(401, "department roster empty");
 
         var asked = (claimedName ?? "").Trim();
 
@@ -853,7 +972,7 @@ public sealed class PeerAuthService
         {
             // 若对方显式报了另一个人的名字且与该 IP 登记人不一致，防冒名（允许忽略如“郑泽锋(办公台式)”的括号备注）
             if (!string.IsNullOrEmpty(asked) && !PeerNameMatches(asked, ipMatchedPeer.Name))
-                return new AuthDecision(false, 401, "ip mismatch for name", asked, false, "Denied");
+                return Deny(401, "ip mismatch for name");
 
             return new AuthDecision(true, 200, "", ipMatchedPeer.Name, false, "DeptStaticIp");
         }
@@ -868,14 +987,31 @@ public sealed class PeerAuthService
                 headers.TryGetValue("X-LanDoc-Sig", out var sig) &&
                 !string.IsNullOrWhiteSpace(devId))
             {
+                // 【第十轮 T2 / E-3 / A-3】v2 签名：带 X-LanDoc-Nonce（+ X-LanDoc-Target）时把「打给谁」也签进去，
+                // 同一组签名头搬到别的库就验不过；旧格式（无 nonce）照旧可验（老客户端兼容）。
+                // 两种格式都受重放缓存约束：同一 (设备, 签名) 在时间窗内只能用一次。
+                headers.TryGetValue("X-LanDoc-Nonce", out var nonce);
+                headers.TryGetValue("X-LanDoc-Target", out var declaredTarget);
                 foreach (var peer in peers)
                 {
                     var bound = peer.BoundDevices.FirstOrDefault(d =>
                         d.DeviceId.Equals(devId, StringComparison.OrdinalIgnoreCase) &&
                         !string.IsNullOrWhiteSpace(d.PublicKeyPem));
                     if (bound is null) continue;
-                    if (NodeIdentityStore.VerifyRequestSignature(bound.PublicKeyPem, httpMethod, pathAndQuery, devId, ts, sig))
-                        return new AuthDecision(true, 200, "", peer.Name, false, "DeptDeviceKey");
+                    if (!NodeIdentityStore.VerifyRequestSignature(bound.PublicKeyPem, httpMethod, pathAndQuery, devId, ts, sig,
+                            nonce: nonce, targetHost: declaredTarget))
+                        continue;
+
+                    // 验签通过：签名里声明的目标必须是本机（拿不到本机 host:port 就跳过）
+                    if (!string.IsNullOrWhiteSpace(nonce) && !IsSignatureTargetSelf(declaredTarget))
+                        return Deny(401, "signature target mismatch");
+
+                    if (!NodeIdentityStore.TryConsumeSeenRequest(devId, sig))
+                        return Deny(401, "replay detected");
+
+                    bound.LastIp = ip;
+                    bound.LastUsedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                    return new AuthDecision(true, 200, "", peer.Name, false, "DeptDeviceKey");
                 }
             }
 
@@ -901,13 +1037,49 @@ public sealed class PeerAuthService
         {
             var namedPeer = peers.FirstOrDefault(p => p.Name.Equals(asked, StringComparison.OrdinalIgnoreCase));
             if (namedPeer is null)
-                return new AuthDecision(false, 401, "name not registered", asked, false, "Denied");
+                return Deny(401, "name not registered");
             if (namedPeer.StaticIps.Count == 0 && namedPeer.BoundDevices.Count == 0)
-                return new AuthDecision(false, 401, "name has no IP registered", asked, false, "Denied");
-            return new AuthDecision(false, 401, "ip mismatch for name", asked, false, "Denied");
+                return Deny(401, "name has no IP registered");
+            return Deny(401, "ip mismatch for name");
         }
 
-        return new AuthDecision(false, 401, "ip not registered", "-", false, "Denied");
+        return Deny(401, "ip not registered");
+    }
+
+    /// <summary>
+    /// v2 签名里声明的目标（host:port）是否就是本机。拿不到本机 host:port → 跳过（返回 true）。
+    /// 端口必须一致；主机要么完全一致，要么是本机另一块网卡的地址（多网卡机器上对方可能从另一张网卡连进来）。
+    /// </summary>
+    private bool IsSignatureTargetSelf(string? declaredTarget)
+    {
+        var self = _getSelfHostPort?.Invoke();
+        if (string.IsNullOrWhiteSpace(self)) return true;
+        if (string.IsNullOrWhiteSpace(declaredTarget)) return false;
+        var decl = declaredTarget.Trim().ToLowerInvariant();
+        self = self.Trim().ToLowerInvariant();
+        if (string.Equals(decl, self, StringComparison.Ordinal)) return true;
+        if (!TrySplitHostPort(decl, out var declHost, out var declPort) || !TrySplitHostPort(self, out _, out var selfPort))
+            return false;
+        if (declPort != selfPort) return false;
+        return NetworkUtils.IsLoopbackOrLocal(declHost);
+    }
+
+    private static bool TrySplitHostPort(string? hostPort, out string host, out int port)
+    {
+        host = "";
+        port = 0;
+        var s = (hostPort ?? "").Trim();
+        if (s.StartsWith('['))
+        {
+            var end = s.IndexOf(']');
+            if (end < 0) return false;
+            host = s[1..end];
+            return end + 1 >= s.Length || (s[end + 1] == ':' && int.TryParse(s[(end + 2)..], out port));
+        }
+        var idx = s.LastIndexOf(':');
+        if (idx < 0) return false;
+        host = s[..idx];
+        return int.TryParse(s[(idx + 1)..], out port);
     }
 
     public static ShareScope GetEffectiveScope(
@@ -930,7 +1102,7 @@ public sealed class PeerAuthService
         return cfg.DefaultScope == ShareScope.Department ? ShareScope.Department : ShareScope.LocalOnly;
     }
 
-    private static bool PeerNameMatches(string claimed, string registered)
+    internal static bool PeerNameMatches(string claimed, string registered)
     {
         if (claimed.Equals(registered, StringComparison.OrdinalIgnoreCase))
             return true;
@@ -942,35 +1114,6 @@ public sealed class PeerAuthService
         var s = (name ?? "").Trim();
         int idx = s.IndexOfAny(['(', '（']);
         return idx > 0 ? s[..idx].Trim() : s;
-    }
-
-    private static void TryAutoEnrollDeviceOnStaticIp(
-        WorkspaceConfig cfg,
-        AuthorizedPeer peer,
-        string method,
-        string pathAndQuery,
-        IReadOnlyDictionary<string, string>? headers,
-        string ip)
-    {
-        if (headers is null) return;
-        if (!headers.TryGetValue("X-LanDoc-Device", out var devId) ||
-            !headers.TryGetValue("X-LanDoc-PubKey", out var pubKeyB64) ||
-            !headers.TryGetValue("X-LanDoc-Ts", out var ts) ||
-            !headers.TryGetValue("X-LanDoc-Sig", out var sig))
-            return;
-
-        if (peer.BoundDevices.Any(d => d.DeviceId.Equals(devId, StringComparison.OrdinalIgnoreCase)))
-            return;
-
-        try
-        {
-            var pubPem = Encoding.UTF8.GetString(Convert.FromBase64String(pubKeyB64));
-            if (!NodeIdentityStore.VerifyRequestSignature(pubPem, method, pathAndQuery, devId, ts, sig))
-                return;
-            BindOrUpdateDevice(peer, devId, "固定IP自动信任设备", pubPem, "", ip);
-            cfg.Save();
-        }
-        catch { }
     }
 
     private static AuthorizedPeer? FindPeerAcrossConfig(WorkspaceConfig cfg, string name)

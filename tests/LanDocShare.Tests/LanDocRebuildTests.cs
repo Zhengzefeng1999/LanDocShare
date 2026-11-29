@@ -306,6 +306,10 @@ public sealed class LanDocRebuildTests : IDisposable
 
         await using var runtime = new LanDocRuntimeHost(cfg, Path.Combine(_tempRoot, "ws.json"), Path.Combine(_tempRoot, "appdata"));
         await runtime.StartAsync(overridePort: 0);
+        // 第十轮 T1：回环不再自动等于库主。本机匿名客户端（如第 5 步的 Python Skill，不带管理令牌）
+        // 必须在中心花名册里登记为固定 IP 127.0.0.1 才能读——与真实部署里「Skill 从同事机器按固定 IP 访问」同一条路径。
+        Assert.True(runtime.HubStore.UpsertUser("本机Skill", "防洪减灾所", UserRole.Member, ["127.0.0.1"], actorRole: UserRole.SuperAdmin).Ok);
+        Assert.True(await runtime.SyncDepartmentRosterAsync(force: true));
         runtime.Coordinator.TriggerImmediateScanAll();
 
         for (int i = 0; i < 25; i++)
@@ -317,6 +321,8 @@ public sealed class LanDocRebuildTests : IDisposable
         await runtime.Federation.SendHeartbeatOnceAsync();
 
         using var http = new HttpClient();
+        // 第十轮 T1：回环不再自动等于库主，库主工作台的读取请求带 X-LanDoc-Admin（与 LibraryServerBuilder 的取值一致）
+        http.DefaultRequestHeaders.Add("X-LanDoc-Admin", runtime.Identity.LocalAdminToken);
         var baseUrl = $"http://127.0.0.1:{runtime.ListeningPort}";
 
         // 1) 验证 v0.2.x 兼容 /api/search 接口：同篇多处命中窗口均被捕获，且绝不含 source_path 或完整长正文！

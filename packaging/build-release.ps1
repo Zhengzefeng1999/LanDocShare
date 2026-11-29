@@ -6,6 +6,33 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
+# ---- 防呆检查：版本号必须递增 ----
+# 踩过的坑（2026-11-29）：改完代码忘了升版本号，中心发布的版本号与已装机器相同，
+# 结果「已装机器永远看不到更新」，只能手工换包。这里硬拦：同一版本号不允许重新打包。
+$newVersion = "1.2.22"
+$distDir = Join-Path $root "distribution"
+$prevManifestPath = Join-Path $distDir "latest.json"
+$prevVersion = ""
+if (Test-Path $prevManifestPath) {
+    try {
+        $prevJson = Get-Content -LiteralPath $prevManifestPath -Raw
+        $prevVersion = ([string]($prevJson | ConvertFrom-Json).version).Trim()
+    } catch {
+        Write-Host "（未能读取上一次的 latest.json，跳过版本号检查）" -ForegroundColor DarkGray
+        $prevVersion = ""
+    }
+}
+if ($prevVersion -and $prevVersion -eq $newVersion) {
+    Write-Host ""
+    Write-Host "!! 版本号未递增：distribution\latest.json 里已经是 v$prevVersion" -ForegroundColor Red
+    Write-Host "   改了代码就必须升版本号，否则已装好的机器永远看不到「有新版本」。" -ForegroundColor Yellow
+    Write-Host "   请同步修改这三处后重跑：" -ForegroundColor Yellow
+    Write-Host "     - Directory.Build.props (VersionPrefix / FileVersion / ProductVersion)" -ForegroundColor Yellow
+    Write-Host "     - src/LanDocShare.Core/Models/AppModels.cs (AppConstants.Version)" -ForegroundColor Yellow
+    Write-Host "     - packaging/build-release.ps1 里的 `$newVersion" -ForegroundColor Yellow
+    throw "版本号 $newVersion 与上一次发布相同，已中止打包。"
+}
+
 Write-Host "=== [1/4] 清理旧前端产物并构建 React + Tailwind 一体化工作台前端 ===" -ForegroundColor Cyan
 $wwwrootAssets = "$root\src\LanDocShare.Server\wwwroot\assets"
 if (Test-Path $wwwrootAssets) { Remove-Item $wwwrootAssets -Recurse -Force }
@@ -80,16 +107,17 @@ if (Test-Path $localDefaultsPath) {
     Set-Content -Path "$pubDir\site_defaults.json" -Value $siteDefaults -Encoding UTF8
 }
 
-$distDir = "$root\distribution"
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 $zipPath = "$distDir\LanDocShare.zip"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 Compress-Archive -Path "$pubDir\*" -DestinationPath $zipPath -Force
 
+$newVersion = "1.2.22"
+
 $sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
 $size = (Get-Item $zipPath).Length
 $manifest = @{
-    version = "1.2.21"
+    version = "1.2.22"
     file = "LanDocShare.zip"
     sha256 = $sha
     size = $size
@@ -97,16 +125,22 @@ $manifest = @{
     # 面向普通用户的更新说明：只写「这次修了什么、要不要动」，历史流水在 CHANGELOG.md
     notes = @(
         "审计页面按账号角色显示对应内容",
-        "更新校验预留两把钥匙：为本机自动升级到「发版专用签名」做准备（本版行为不变）",
-        "AI Skill：检索结果里自己的库优先显示（同质量下排前面，别人库的精准命中仍可胜出）",
-        "AI Skill：结果会标出「我自己的库」，跨库内容重合时互相提示",
-        "安装包不再带调试符号文件（PDB），反编译后变量名与行号信息明显减少",
-        "AI Skill 修复：安装配置里中心地址自动跟随 HTTPS 与证书指纹，查得到全院所有库（此前只查到部分库）",
-        "AI Skill 改进：同一份文档被多个库收录时，逐条列出每个来源库；不同库内容高度重合会互相提示",
-        "安装包精简：不再附带用不到的 skill 文件夹，需要的人从「下载 AI Skill」按需自取"
+        "AI 助手查询结果里自己的库优先显示",
+        "安装包精简并去除调试信息，体积更小"
     )
     platform = "windows-x64"
 } | ConvertTo-Json -Depth 4
 Set-Content -Path "$distDir\latest.json" -Value $manifest -Encoding UTF8
+
+# ---- 打包后自检：清单与实际 zip 必须一致 ----
+# 踩过的坑（2026-11-29）：脚本在「压缩完 zip 之后、写清单之前」抛异常，
+# 结果磁盘上留了一个「新 zip + 旧清单」，中心照旧对外发版，
+# 客户端下载后校验必然失败。这里做最后一道校验。
+$checkManifest = Get-Content -LiteralPath (Join-Path $distDir "latest.json") -Raw | ConvertFrom-Json
+$checkSha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+if ($checkManifest.sha256 -ne $checkSha -or [long]$checkManifest.size -ne (Get-Item $zipPath).Length) {
+    throw "打包后自检失败：latest.json 与 LanDocShare.zip 不一致（清单 $($checkManifest.sha256) / 实际 $checkSha）。"
+}
+Write-Host "自检通过：latest.json 与实际安装包一致" -ForegroundColor DarkGray
 
 Write-Host "发布完成: $zipPath ($([Math]::Round($size / 1MB, 2)) MB, sha256=$sha)" -ForegroundColor Green

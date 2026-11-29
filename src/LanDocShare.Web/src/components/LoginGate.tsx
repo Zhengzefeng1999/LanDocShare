@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ShieldCheck, KeyRound, Wifi, RefreshCw, AlertCircle } from 'lucide-react';
-import { apiFetch } from '../api';
+import { ApiError, apiFetch } from '../api';
 import { BrandLogo } from './BrandLogo';
 
 interface Props {
@@ -68,7 +68,12 @@ export const LoginGate: React.FC<Props> = ({ onLoggedIn, onNotify }) => {
     } catch (err: any) {
       const msg = err?.message || '登录校验失败';
       setErrorMsg(msg);
-      if (msg.includes('激活码') || msg.includes('不一致')) {
+      // 复审第十轮 F-13：优先用服务端结构化字段 needsActivationCode（LibraryServerBuilder 登录接口随 401 一起返回），
+      // 只有旧服务端没有该字段时才退回按错误文案关键字判断；服务端明确说 false 时不再靠文案猜。
+      const needsCode = err instanceof ApiError ? err.get<boolean>('needsActivationCode') : undefined;
+      if (needsCode === true) {
+        setShowActivation(true);
+      } else if (needsCode === undefined && (msg.includes('激活码') || msg.includes('不一致'))) {
         setShowActivation(true);
       }
     } finally {

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   Search,
@@ -24,6 +24,10 @@ export const HelpModal: React.FC<Props> = ({ open, isAdmin, isSuperAdmin, onClos
   const [tab, setTab] = useState<HelpCategory>('quickstart');
   const dialogRef = React.useRef<HTMLDivElement | null>(null);
   const restoreFocusRef = React.useRef<HTMLElement | null>(null);
+  // 复审第十轮 F-10：父组件每 3 秒轮询重渲染时传入的 onClose 是新函数，若把它放进 effect 依赖，
+  // 焦点陷阱会被反复卸载重挂（焦点每 3 秒被拽回第一个控件）。这里用 ref 持有最新回调，effect 只依赖 open。
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   // 打开时把焦点移进弹窗、关闭时还原到原来的元素；
   // 只处理 Escape 不够——键盘用户会 Tab 到背景页面里去（复审报告体验项 3）
@@ -32,7 +36,7 @@ export const HelpModal: React.FC<Props> = ({ open, isAdmin, isSuperAdmin, onClos
     restoreFocusRef.current = document.activeElement as HTMLElement | null;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (e.key !== 'Tab') return;
@@ -66,7 +70,7 @@ export const HelpModal: React.FC<Props> = ({ open, isAdmin, isSuperAdmin, onClos
       window.clearTimeout(timer);
       restoreFocusRef.current?.focus?.();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 

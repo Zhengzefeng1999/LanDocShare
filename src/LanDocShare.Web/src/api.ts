@@ -44,24 +44,40 @@ export interface PendingActivationSummary {
 }
 
 export interface SessionInfo {
-  version: string;
-  isOwnerWorkbench: boolean;
-  isAuthorized: boolean;
-  viewerName: string;
-  viewerIp: string;
-  authMethod: string;
-  denialReason: string;
-  ownerName: string;
-  primaryLibraryName: string;
-  totalDocs: number;
-  building: boolean;
-  strictStaticIpOnly: boolean;
+  /**
+   * 第十轮 B-5：匿名（非 Owner、未登录）访问 `/api/v2/session` 时服务端只保证返回
+   * `requiresLogin` / `viewerName` / `serverVersion` / `strictStaticIpOnly` 四个字段，
+   * 其余字段（ownerName / fence / libraries / account / viewerIp / denialReason …）可能缺失。
+   * 因此除下面四个字段外全部按可选处理，使用处必须给默认值。
+   */
+  serverVersion?: string;
+  requiresLogin?: boolean;
+  viewerName?: string;
+  strictStaticIpOnly?: boolean;
+  /** 旧字段名；新服务端用 serverVersion，两者取其一即可 */
+  version?: string;
+  isOwnerWorkbench?: boolean;
+  isAuthorized?: boolean;
+  viewerIp?: string;
+  authMethod?: string;
+  denialReason?: string;
+  ownerName?: string;
+  primaryLibraryName?: string;
+  totalDocs?: number;
+  building?: boolean;
   /** 浏览器配对码机制已下线（2026-11-29） */
   pairingRetired?: boolean;
-  pairingRequiresHttps: boolean;
+  pairingRequiresHttps?: boolean;
   pairingProtocol?: string;
   account?: AccountState | null;
-  fence: FenceStatus;
+  fence?: FenceStatus | null;
+  /** 新服务端可能随 session 下发库列表；前端目前只使用 /api/v2/admin/dashboard 的 libraries */
+  libraries?: unknown[] | null;
+}
+
+/** 从 session 取版本号的兼容写法：优先 serverVersion，其次旧字段 version。 */
+export function sessionVersion(sess: SessionInfo | null | undefined): string {
+  return sess?.serverVersion || sess?.version || '';
 }
 
 export interface BoundDevice {
@@ -240,8 +256,9 @@ export interface DiscoveredLib {
 }
 
 export function getEffectiveShareScope(profile: LibraryProfile, dashboard: AdminDashboard): 'Department' | 'LocalOnly' {
-  const { config, fence } = dashboard;
-  if (!profile.enabled || config.paused || !fence.isAllowedToShare ||
+  const { config } = dashboard;
+  const fence = dashboard.fence;
+  if (!profile.enabled || config.paused || !fence?.isAllowedToShare ||
       profile.scope === 'LocalOnly') return 'LocalOnly';
   return 'Department';
 }
@@ -264,8 +281,16 @@ function resolveAdminToken(): string {
 const ADMIN_TOKEN = resolveAdminToken();
 
 export class ApiError extends Error {
-  constructor(message: string, readonly field?: string) {
+  /**
+   * 服务端错误响应里的其它结构化字段（如登录接口的 `needsActivationCode`、`currentIp`），
+   * 供调用方按字段判断，而不是靠错误文案关键字。
+   */
+  constructor(message: string, readonly field?: string, readonly extra?: Record<string, unknown>) {
     super(message);
+  }
+
+  get<T = unknown>(key: string): T | undefined {
+    return this.extra?.[key] as T | undefined;
   }
 }
 
@@ -289,7 +314,11 @@ export async function apiFetch<T = any>(path: string, options?: RequestInit): Pr
     data = { error: text };
   }
   if (!resp.ok) {
-    throw new ApiError(data?.error || data?.message || `请求失败 (HTTP ${resp.status})`, data?.field);
+    throw new ApiError(
+      data?.error || data?.message || `请求失败 (HTTP ${resp.status})`,
+      data?.field,
+      data && typeof data === 'object' ? (data as Record<string, unknown>) : undefined,
+    );
   }
   return data as T;
 }
@@ -333,19 +362,26 @@ export async function pickNativePath(kind: 'folder' | 'db' | 'csv', title: strin
   }
 }
 
+/**
+ * 服务端在命中词两侧加 `<<` / `>>`（LibraryIndex.cs `hlRegex.Replace(slice, m => $"<<{m.Value}>>")`）。
+ * 复审第十轮 F-16：文档正文里偶然出现的 `<<` / `>>`（如 `vector<vector<int>>`、`a << b`、heredoc）
+ * 没有被转义。这里不再用「遇到 << 就开始高亮、遇到 >> 就结束」的开关式切分，而是只把
+ * **成对且形态像命中词** 的 `<<词>>` 当作高亮（同一行内、≤ 80 字、中间不含 `<`/`>`），其余分隔符
+ * 按字面原样输出。输出始终是纯文本节点（React 转义），不会把正文中任何内容渲染成高亮以外的东西。
+ * 彻底解决需要服务端把正文里的 `<<`/`>>` 转义或改用私有区字符做标记（见交接事项）。
+ */
+const SNIPPET_HL = /<<([^<>\r\n]{1,80})>>/g;
+
 export function renderSnippetParts(raw: string): { text: string; highlight: boolean }[] {
   const cleaned = String(raw || '').replace(/(^|\s)#{1,6}\s+/g, ' ').trim();
-  const tokens = cleaned.split(/(<<|>>)/);
   const out: { text: string; highlight: boolean }[] = [];
-  let inMark = false;
-  for (const tok of tokens) {
-    if (tok === '<<') {
-      inMark = true;
-    } else if (tok === '>>') {
-      inMark = false;
-    } else if (tok) {
-      out.push({ text: tok, highlight: inMark });
-    }
+  let last = 0;
+  for (const m of cleaned.matchAll(SNIPPET_HL)) {
+    const idx = m.index ?? 0;
+    if (idx > last) out.push({ text: cleaned.slice(last, idx), highlight: false });
+    out.push({ text: m[1], highlight: true });
+    last = idx + m[0].length;
   }
+  if (last < cleaned.length) out.push({ text: cleaned.slice(last), highlight: false });
   return out;
 }

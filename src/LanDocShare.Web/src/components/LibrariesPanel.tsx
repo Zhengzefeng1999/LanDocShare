@@ -34,6 +34,12 @@ const SCOPE_LABELS: Record<'Department' | 'LocalOnly', string> = {
   Department: '部门共享（中心名单全员可查）',
 };
 
+/** 复审第十轮 F-17：普通对象查找只认自有属性，`constructor` / `__proto__` 之类的键名不会命中原型成员。 */
+function lookupOwn<T>(map: Record<string, T>, key: string | null | undefined, fallback: T): T {
+  const k = String(key ?? '');
+  return Object.prototype.hasOwnProperty.call(map, k) ? map[k] : fallback;
+}
+
 export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify }) => {
   const [editing, setEditing] = useState<LibraryProfile | null>(null);
   const [folderInput, setFolderInput] = useState('');
@@ -214,16 +220,21 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     }
   };
 
+  // 复审第十轮 F-11：以下四处 apiFetch 之前没有 try/catch —— 服务端 4xx/5xx 时既无提示，又产生 unhandled rejection。
   const pruneGone = async (item: DashboardLibraryItem) => {
     if (!confirm(`确定要从库「${item.profile.name}」中清理 ${item.progress.goneDocs} 篇源文件已移除的索引副本吗？`)) {
       return;
     }
-    const res = await apiFetch<{ removed: number }>('/api/v2/admin/libraries/prune', {
-      method: 'POST',
-      body: JSON.stringify({ libId: item.profile.id }),
-    });
-    onNotify(`已清理 ${res.removed} 篇缺失源文件的记录`);
-    onRefresh();
+    try {
+      const res = await apiFetch<{ removed: number }>('/api/v2/admin/libraries/prune', {
+        method: 'POST',
+        body: JSON.stringify({ libId: item.profile.id }),
+      });
+      onNotify(`已清理 ${res.removed ?? 0} 篇缺失源文件的记录`);
+      onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '清理缺失源文件记录失败');
+    }
   };
 
   const removeLibrary = async (item: DashboardLibraryItem) => {
@@ -234,21 +245,42 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     ) {
       return;
     }
-    await apiFetch('/api/v2/admin/libraries/delete', {
-      method: 'POST',
-      body: JSON.stringify({ id: item.profile.id }),
-    });
-    onNotify('已移除知识库配置');
-    onRefresh();
+    try {
+      await apiFetch('/api/v2/admin/libraries/delete', {
+        method: 'POST',
+        body: JSON.stringify({ id: item.profile.id }),
+      });
+      onNotify('已移除知识库配置');
+      onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '移除知识库失败');
+    }
   };
 
   const handleFailureAction = async (libId: string, action: 'retry' | 'retry-all' | 'ignore', relPath?: string) => {
-    await apiFetch('/api/v2/admin/libraries/failures', {
-      method: 'POST',
-      body: JSON.stringify({ libId, action, relPath }),
-    });
-    onNotify(action === 'ignore' ? '已忽略该条异常文件' : '已重新加入转换队列');
-    onRefresh();
+    try {
+      await apiFetch('/api/v2/admin/libraries/failures', {
+        method: 'POST',
+        body: JSON.stringify({ libId, action, relPath }),
+      });
+      onNotify(action === 'ignore' ? '已忽略该条异常文件' : '已重新加入转换队列');
+      onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '操作失败');
+    }
+  };
+
+  // 「转换异常明细」里的「定位」：与 SearchWorkspace.revealLocalDoc 相同的错误提示
+  const revealFailureSource = async (fullPath: string) => {
+    try {
+      const res = await apiFetch<{ ok: boolean }>('/api/v2/admin/open-local', {
+        method: 'POST',
+        body: JSON.stringify({ fullPath, reveal: true }),
+      });
+      if (!res.ok) onNotify('原文件不在本机或无法定位');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '定位原文件失败');
+    }
   };
 
   return (
@@ -335,7 +367,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                       共 <strong className="text-slate-900 dark:text-zinc-100">{progress.visibleDocs}</strong> 篇可检索
                     </span>
                   </div>
-                  <p className="mt-1 text-xs font-medium text-slate-700 dark:text-zinc-300">{SCOPE_LABELS[getEffectiveShareScope(profile, dashboard)]}</p>
+                  <p className="mt-1 text-xs font-medium text-slate-700 dark:text-zinc-300">{lookupOwn(SCOPE_LABELS, getEffectiveShareScope(profile, dashboard), '仅本机自用')}</p>
                   <p className="mt-1 text-xs text-slate-500">{item.mountNote}</p>
                 </div>
 
@@ -451,19 +483,14 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                         <div className="min-w-0 flex-1">
                           <div className="truncate font-mono text-slate-800 dark:text-zinc-200">{f.relPath}</div>
                           <div className="text-amber-700 dark:text-amber-400">
-                            原因：{REASON_LABELS[f.reason] || f.reason}（已试 {f.attempts} 次 · {f.lastTry}）
+                            原因：{lookupOwn(REASON_LABELS, f.reason, f.reason)}（已试 {f.attempts} 次 · {f.lastTry}）
                           </div>
                         </div>
                         <div className="flex items-center gap-2">
                           {f.sourcePath && (
                             <button
                               type="button"
-                              onClick={() =>
-                                apiFetch('/api/v2/admin/open-local', {
-                                  method: 'POST',
-                                  body: JSON.stringify({ fullPath: f.sourcePath, reveal: true }),
-                                })
-                              }
+                              onClick={() => revealFailureSource(f.sourcePath)}
                               className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-slate-600 hover:bg-slate-50"
                             >
                               <FolderOpen className="h-3 w-3" />
@@ -690,7 +717,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                   <option value="LocalOnly">仅本机自用</option>
                 </select>
                 <p className="mt-2 text-xs text-slate-600 dark:text-zinc-400">
-                  按本库设置直接生效（受左上角暂停开关与单位内网围栏约束）。当前实际状态：{SCOPE_LABELS[getEffectiveShareScope(editing, dashboard)]}。
+                  按本库设置直接生效（受左上角暂停开关与单位内网围栏约束）。当前实际状态：{lookupOwn(SCOPE_LABELS, getEffectiveShareScope(editing, dashboard), '仅本机自用')}。
                 </p>
               </div>
             </div>

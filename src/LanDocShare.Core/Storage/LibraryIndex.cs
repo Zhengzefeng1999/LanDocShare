@@ -2267,11 +2267,11 @@ public sealed class LibraryIndex : IDisposable
 
             if (filter.IncludeDenied)
             {
-                clauses.Add("(api = '/api/search' OR status >= 400)");
+                clauses.Add($"({SearchApiInClause} OR status >= 400)");
             }
             else
             {
-                clauses.Add("api = '/api/search' AND status < 400");
+                clauses.Add($"{SearchApiInClause} AND status < 400");
             }
 
             if (!string.IsNullOrWhiteSpace(filter.Visitor))
@@ -2295,10 +2295,10 @@ public sealed class LibraryIndex : IDisposable
             switch ((filter.HitFilter ?? "all").Trim().ToLowerInvariant())
             {
                 case "hits":
-                    clauses.Add("api = '/api/search' AND status < 400 AND count > 0");
+                    clauses.Add($"{SearchApiInClause} AND status < 400 AND count > 0");
                     break;
                 case "zero":
-                    clauses.Add("api = '/api/search' AND status < 400 AND count = 0");
+                    clauses.Add($"{SearchApiInClause} AND status < 400 AND count = 0");
                     break;
             }
 
@@ -2369,10 +2369,10 @@ public sealed class LibraryIndex : IDisposable
 
             using (var zCmd = conn.CreateCommand())
             {
-                zCmd.CommandText = """
+                zCmd.CommandText = $"""
                     SELECT q, COUNT(*) AS misses, MAX(ts) AS last_ts
                     FROM audit_events
-                    WHERE ts >= $fromTs AND ts <= $toTs AND api = '/api/search' AND status = 200 AND count = 0 AND q <> ''
+                    WHERE ts >= $fromTs AND ts <= $toTs AND {SearchApiInClause} AND status = 200 AND count = 0 AND q <> ''
                     GROUP BY q
                     ORDER BY misses DESC, last_ts DESC
                     LIMIT 25
@@ -2394,6 +2394,12 @@ public sealed class LibraryIndex : IDisposable
         var res = QueryAudit(new AuditQueryFilter(Range: "30d", Page: 1, PageSize: limit, IncludeDenied: true));
         return (res.Events, res.DeniedEvents, res.ZeroHitTerms);
     }
+
+    /// <summary>
+    /// 工作台「访问审计」页统计的检索类接口（复审第十轮 B-2）：v1 检索、MCP 检索工具、联合检索。
+    /// 这些接口的记录此前只写不显示（查询写死 api = '/api/search'），库主看不到别人经 MCP / 联合检索查了什么。
+    /// </summary>
+    private const string SearchApiInClause = "api IN ('/api/search', '/mcp search_lan_knowledge', '/api/v2/federated/search')";
 
     private const string AuditSelectColumns = "id, ts, ip, name, api, status, q, dir, count, fallback, scope";
 

@@ -397,8 +397,9 @@ public sealed class LanDocRebuildTests : IDisposable
             psi.Environment["PYTHONIOENCODING"] = "utf-8";
             using var proc = Process.Start(psi)!;
             var pyOut = await proc.StandardOutput.ReadToEndAsync();
+            var pyErr = await proc.StandardError.ReadToEndAsync();
             await proc.WaitForExitAsync();
-            Assert.Equal(0, proc.ExitCode);
+            Assert.True(proc.ExitCode == 0, $"Skill 退出码 {proc.ExitCode}：{pyErr} / stdout={pyOut}");
             Assert.Contains("鄱阳湖防洪调度", pyOut);
             Assert.DoesNotContain("PrivateSecret", pyOut);
         }

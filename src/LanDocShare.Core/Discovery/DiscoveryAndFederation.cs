@@ -165,8 +165,13 @@ public sealed class DiscoveryAndFederationService : IDisposable
 
     public string LastRegistryStatus { get; private set; } = "未配置";
     public string LatestPublishedVersion { get; private set; } = "";
+    /// <summary>最近一次心跳应答里中心自报的软件版本（老中心不报 → 空串）。</summary>
+    public string HubVersion { get; private set; } = "";
+    /// <summary>中心是否支持 v2 请求签名（绑定目标主机与请求体哈希）。版本未知（还没心跳过 / 老中心）→ false，用旧格式签名。</summary>
+    public bool HubSupportsV2Signature => SemVerHelper.Compare(HubVersion, "1.2.26") >= 0;
     public event Action<long>? HubRosterVersionObserved;
-    public event Action<string, string, long, IReadOnlyList<string>, string, string>? HubUpdateObserved;
+    /// <summary>(版本, sha256, 大小, 说明, 中心签名, 发版签名, 发布形态 flavor)</summary>
+    public event Action<string, string, long, IReadOnlyList<string>, string, string, string>? HubUpdateObserved;
 
     public DiscoveryAndFederationService(
         Func<WorkspaceConfig> getConfig,
@@ -333,8 +338,17 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 var regUrl = candidates[i];
                 try
                 {
-                    using var content = new StringContent(payloadJson, Encoding.UTF8, "application/json");
-                    using var resp = await GetHttp().PostAsync($"{regUrl}/register", content, ct);
+                    // 心跳本身带设备签名：中心据此把本库标成「已验证」（复审 A-6）。中心版本未知 / 过老时用旧格式签名（老中心忽略这些头）
+                    var heartbeatHeaders = HubSupportsV2Signature
+                        ? _identity.SignOutboundHeaders("POST", "/register", cfg.OwnerName ?? "", $"{new Uri(regUrl).Authority}".ToLowerInvariant(), NodeIdentityStore.Sha256Hex(payloadJson))
+                        : _identity.SignOutboundHeaders("POST", "/register", cfg.OwnerName ?? "");
+                    using var req = new HttpRequestMessage(HttpMethod.Post, $"{regUrl}/register")
+                    {
+                        Content = new StringContent(payloadJson, Encoding.UTF8, "application/json")
+                    };
+                    foreach (var (hk, hv) in heartbeatHeaders)
+                        req.Headers.TryAddWithoutValidation(hk, hv);
+                    using var resp = await GetHttp().SendAsync(req, ct);
                     if (!resp.IsSuccessStatusCode)
                     {
                         lastErr = $"登记中心返回 HTTP {(int)resp.StatusCode}";
@@ -343,6 +357,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
                     var body = await resp.Content.ReadAsStringAsync(ct);
                     using var doc = JsonDocument.Parse(body);
                     var serverTime = doc.RootElement.TryGetProperty("server_time", out var st) ? st.GetString() ?? "" : DateTime.Now.ToString("HH:mm:ss");
+                    if (doc.RootElement.TryGetProperty("hub_version", out var hvp) && hvp.ValueKind == JsonValueKind.String)
+                        HubVersion = hvp.GetString() ?? "";
                     if (doc.RootElement.TryGetProperty("latest_version", out var lv))
                     {
                         LatestPublishedVersion = lv.GetString() ?? "";
@@ -353,7 +369,9 @@ public sealed class DiscoveryAndFederationService : IDisposable
                         var updNotes = new List<string>();
                         if (doc.RootElement.TryGetProperty("update_notes", out var unP) && unP.ValueKind == JsonValueKind.Array)
                             updNotes.AddRange(unP.EnumerateArray().Select(x => x.GetString() ?? "").Where(s => !string.IsNullOrWhiteSpace(s)));
-                        HubUpdateObserved?.Invoke(LatestPublishedVersion, updSha, updSize, updNotes, updSig, updRelSig);
+                        // 发布形态（第十轮 T9）：老中心不带该字段 → 空串
+                        var updFlavor = doc.RootElement.TryGetProperty("update_flavor", out var ufp) && ufp.ValueKind == JsonValueKind.String ? ufp.GetString() ?? "" : "";
+                        HubUpdateObserved?.Invoke(LatestPublishedVersion, updSha, updSize, updNotes, updSig, updRelSig, updFlavor);
                     }
                     if (doc.RootElement.TryGetProperty("roster_version", out var rvP) && rvP.TryGetInt64(out var rv) && rv > 0)
                         HubRosterVersionObserved?.Invoke(rv);

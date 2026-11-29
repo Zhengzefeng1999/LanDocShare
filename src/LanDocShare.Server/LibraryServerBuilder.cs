@@ -1092,17 +1092,19 @@ public static class LibraryServerBuilder
                 try
                 {
                     const string loginPath = "/api/v2/auth/login";
-                    using var req = new HttpRequestMessage(HttpMethod.Post, $"{regUrl}{loginPath}");
-                    foreach (var (hk, hv) in host.Identity.SignOutboundHeaders("POST", loginPath, username))
-                        req.Headers.TryAddWithoutValidation(hk, hv);
-                    req.Content = new StringContent(JsonSerializer.Serialize(new
+                    var loginBody = JsonSerializer.Serialize(new
                     {
                         username,
                         deviceId = host.Identity.DeviceId,
                         publicKeyPem = host.Identity.PublicKeyPem,
                         deviceLabel,
                         activationCode
-                    }), Encoding.UTF8, "application/json");
+                    });
+                    using var req = new HttpRequestMessage(HttpMethod.Post, $"{regUrl}{loginPath}");
+                    // 复审第十轮 A-3：中心版本 ≥ 1.2.26 用 v2 签名（绑定目标主机与请求体哈希），老中心用旧格式
+                    foreach (var (hk, hv) in HubRequestSigning.Sign(host.Identity, host.Federation.HubSupportsV2Signature, "POST", loginPath, username, regUrl, loginBody))
+                        req.Headers.TryAddWithoutValidation(hk, hv);
+                    req.Content = new StringContent(loginBody, Encoding.UTF8, "application/json");
 
                     using var resp = await http.SendAsync(req, ctx.RequestAborted);
                     if ((int)resp.StatusCode == 404)
@@ -1594,9 +1596,9 @@ public static class LibraryServerBuilder
                 }
                 using var http = CreateHubHttp(host, TimeSpan.FromSeconds(5));
                 using var req = new HttpRequestMessage(HttpMethod.Post, $"{regUrl}/roster");
-                foreach (var (hk, hv) in host.Identity.SignOutboundHeaders("POST", "/roster", host.Config.OwnerName))
+                foreach (var (hk, hv) in HubRequestSigning.Sign(host.Identity, host.Federation.HubSupportsV2Signature, "POST", "/roster", host.Config.OwnerName, regUrl, csv))
                     req.Headers.TryAddWithoutValidation(hk, hv);
-                req.Content = new StringContent(csv, Encoding.UTF8, "text/csv");
+                req.Content = new StringContent(csv, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), "text/csv");
                 using var resp = await http.SendAsync(req, ctx.RequestAborted);
                 var body = await resp.Content.ReadAsStringAsync();
                 if (!resp.IsSuccessStatusCode)
@@ -1844,10 +1846,11 @@ public static class LibraryServerBuilder
                 try
                 {
                     using var req = new HttpRequestMessage(method, $"{regUrl}{hubPath}");
-                    foreach (var (hk, hv) in host.Identity.SignOutboundHeaders(method.Method, hubPath, host.Config.OwnerName))
+                    // 复审第十轮 A-3：管理类 POST 用 v2 签名把请求体也签进去（中心版本 ≥ 1.2.26），老中心用旧格式
+                    foreach (var (hk, hv) in HubRequestSigning.Sign(host.Identity, host.Federation.HubSupportsV2Signature, method.Method, hubPath, host.Config.OwnerName, regUrl, bodyJson))
                         req.Headers.TryAddWithoutValidation(hk, hv);
                     if (bodyJson is not null)
-                        req.Content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
+                        req.Content = new StringContent(bodyJson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), "application/json");
                     using var resp = await http.SendAsync(req, ctx.RequestAborted);
                     if ((int)resp.StatusCode == 404 && !host.Config.EnableHubServer)
                         continue;

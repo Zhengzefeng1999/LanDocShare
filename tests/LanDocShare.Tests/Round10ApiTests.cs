@@ -344,6 +344,15 @@ public sealed class Round10ApiTests
         Assert.Equal("libA", evs.First(e => e.GetProperty("api").GetString() == "/api/v2/federated/tables").GetProperty("scope").GetString());
         // MCP 调用方没点名 owner → scope 为空
         Assert.False(evs.First(e => e.GetProperty("api").GetString() == "/mcp search_lan_knowledge").TryGetProperty("scope", out _));
+
+        // 工作台审计页（/api/v2/admin/audit → LibraryIndex.QueryAudit）也必须能看到这些记录：
+        // 集成时发现 QueryAudit 写死 api = '/api/search'，MCP / 联合检索的记录只写不显示（B-2 只修了一半）
+        using var page = JsonDocument.Parse(await http.GetStringAsync("/api/v2/admin/audit?range=7d&page=1&pageSize=100"));
+        var shown = page.RootElement.GetProperty("recentEvents").EnumerateArray().ToList();
+        Assert.Contains(shown, e => e.GetProperty("api").GetString() == "/mcp search_lan_knowledge" && e.GetProperty("query").GetString() == "CHARLIE003");
+        Assert.Contains(shown, e => e.GetProperty("api").GetString() == "/api/v2/federated/search" && e.GetProperty("query").GetString() == "ALPHA001");
+        // 取表记录（/api/tables、/api/v2/federated/tables）与此前一样只入库留痕，不进「检索记录」列表
+        Assert.DoesNotContain(shown, e => e.GetProperty("api").GetString() == "/api/v2/federated/tables");
     }
 
     // ------------------------------------------------------------------ T3：审计投毒 + 拒绝洪水

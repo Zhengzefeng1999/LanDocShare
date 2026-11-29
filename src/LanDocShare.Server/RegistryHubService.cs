@@ -302,14 +302,18 @@ public sealed class RegistryHubStore
             }
         }
         var key = $"{normIp}:{port}";
-        // 复审 A-6：name 属于花名册账号时，只有带该账号已绑定设备的有效签名才算「已验证」；旧客户端不签 /register → verified=false（仅标记，其它行为不变）
+        // 复审 A-6：name 属于花名册账号时，「已验证」= 来源 IP 就是该账号登记的固定 IP（台式机的常规身份），
+        // 或带了该账号已绑定设备的有效签名。固定 IP 登录不再绑定设备钥匙（复审 A-1），所以不能只认签名。
+        // 不在花名册里的名字维持原样（verified=true，兼容老客户端与未入册人员）。
         bool verified = true;
-        if (headers is not null)
         {
             HubUserAccount? namedUser;
             lock (_usersLock) namedUser = FindUserByNameUnsafe(name);
             if (namedUser is not null)
-                verified = VerifyUserDeviceHeadersUnsafe(namedUser, method, pathAndQuery, headers, out _);
+            {
+                verified = namedUser.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normIp) ||
+                           (headers is not null && VerifyUserDeviceHeadersUnsafe(namedUser, method, pathAndQuery, headers, out _));
+            }
         }
         var entry = new RegisteredLibraryEntry
         {
@@ -647,8 +651,11 @@ public sealed class RegistryHubStore
                 existing.UpdatedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             }
 
+            // 把中心机的活动网卡 IP 登记为库主的固定 IP（台式机身份）。
+            // 原条件写的是 !IsLoopbackOrLocal(activeIp) —— 本机网卡 IP 永远是「本机」，所以从来没登记成功过；
+            // 以前靠「本机 IP = 库主」的旧逻辑兜着，第十轮把回环/本机 IP 不再当库主后就会变成 ip not registered。回环地址才不该登记。
             if (!string.IsNullOrWhiteSpace(activeIp) &&
-                !NetworkUtils.IsLoopbackOrLocal(activeIp) &&
+                !NetworkUtils.IsLoopback(activeIp) &&
                 !existing.StaticIps.Contains(activeIp.Trim(), StringComparer.OrdinalIgnoreCase))
             {
                 existing.StaticIps.Add(activeIp.Trim());
@@ -1755,8 +1762,9 @@ public sealed class RegistryHubStore
             // v2 签名（第十轮基础契约）：签名里绑定了 nonce、「打给谁」（主机:端口）与请求体哈希（复审 A-3）。
             // 目标主机必须就是本请求的 Host，否则签名搬到别的主机也能用；旧格式签名（无 nonce）照常可验。
             headers.TryGetValue("X-LanDoc-Target", out var target);
-            if (!string.IsNullOrWhiteSpace(target) && headers.TryGetValue("Host", out var host) &&
-                !SameAuthority(target, host))
+            // 目标必须就是「本连接的本地终点」（服务端自己的地址），而不是请求头里发送方可以随意填的 Host——
+            // 否则把抓到的签名连同 Host 头一起发给另一台中心也能过。声明的主机是域名时无从比对，跳过（签名本身仍要验）。
+            if (!string.IsNullOrWhiteSpace(target) && !IsSignatureTargetLocal(target, headers))
                 return false;
             verified = NodeIdentityStore.VerifyRequestSignature(bound.PublicKeyPem, method, pathAndQuery, devId, ts, sig, 300, nonce, target, null);
             if (!verified && !string.IsNullOrWhiteSpace(bodySha256))
@@ -1773,6 +1781,9 @@ public sealed class RegistryHubStore
         return true;
     }
 
+    /// <summary>请求头字典里由端点层写入的「本连接本地终点」（ip:port）。请求头里的同名项一律被覆盖，发送方伪造不了。</summary>
+    public const string LocalAuthorityKey = "__landoc_local_authority";
+
     private static string NormalizeAuthority(string? s)
     {
         var t = (s ?? "").Trim().ToLowerInvariant();
@@ -1781,7 +1792,44 @@ public sealed class RegistryHubStore
         return t;
     }
 
-    private static bool SameAuthority(string a, string b) => NormalizeAuthority(a) == NormalizeAuthority(b);
+    private static bool TrySplitHostPort(string? authority, out string host, out int port)
+    {
+        host = "";
+        port = -1;
+        var t = (authority ?? "").Trim();
+        if (t.StartsWith('['))
+        {
+            var end = t.IndexOf(']');
+            if (end < 0) return false;
+            host = t[1..end];
+            return end + 2 >= t.Length || (t[end + 1] == ':' && int.TryParse(t[(end + 2)..], out port));
+        }
+        var idx = t.LastIndexOf(':');
+        if (idx < 0)
+        {
+            host = t;
+            return true;
+        }
+        host = t[..idx];
+        return int.TryParse(t[(idx + 1)..], out port);
+    }
+
+    /// <summary>
+    /// v2 签名里声明的目标（host:port）是否就是本机：与本连接的本地终点完全一致，或端口一致且主机是本机另一块网卡的地址。
+    /// 拿不到本地终点（非 HTTP 调用，如单元测试）→ 跳过；声明的是域名 → 跳过。
+    /// </summary>
+    private static bool IsSignatureTargetLocal(string target, IReadOnlyDictionary<string, string> headers)
+    {
+        if (!headers.TryGetValue(LocalAuthorityKey, out var local) || string.IsNullOrWhiteSpace(local))
+            return true;
+        var decl = NormalizeAuthority(target);
+        var self = NormalizeAuthority(local);
+        if (string.Equals(decl, self, StringComparison.Ordinal)) return true;
+        if (!TrySplitHostPort(decl, out var declHost, out var declPort) || !TrySplitHostPort(self, out _, out var selfPort))
+            return false;
+        if (declPort != selfPort) return false;
+        return NetworkUtils.IsLoopbackOrLocal(declHost);
+    }
 }
 
 public static class RegistryHubServerHost
@@ -1986,6 +2034,8 @@ public static class RegistryHubServerHost
                     update_release_key_fingerprint = release.Available ? release.ReleaseKeyFingerprint : "",
                     update_flavor = release.Available ? flavor : "",
                     verified = entry.Verified,
+                    // 中心自己的软件版本：客户端据此决定后续请求用 v2 签名还是旧格式（老中心不认识 v2 签名）
+                    hub_version = AppConstants.Version,
                     roster_version = store.RosterVersion
                 });
             }
@@ -2010,7 +2060,22 @@ public static class RegistryHubServerHost
         {
             var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var h in ctx.Request.Headers) dict[h.Key] = h.Value.ToString();
+            // 本连接的本地终点（服务端自己的地址），供 v2 请求签名核对「打给谁」；请求头里的同名项一律被覆盖
+            dict[RegistryHubStore.LocalAuthorityKey] = ConnectionLocalAuthority(ctx);
             return dict;
+        }
+
+        static string ConnectionLocalAuthority(HttpContext ctx)
+        {
+            try
+            {
+                var ip = NetworkUtils.NormalizeIp(ctx.Connection.LocalIpAddress?.ToString() ?? "");
+                return string.IsNullOrWhiteSpace(ip) ? "" : $"{ip}:{ctx.Connection.LocalPort}";
+            }
+            catch
+            {
+                return "";
+            }
         }
 
         app.MapGet("/api/v2/auth/directory-names", (HttpContext ctx) =>

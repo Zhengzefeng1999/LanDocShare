@@ -157,6 +157,24 @@ public sealed class Round10HubTests : IDisposable
         Assert.Equal(HttpStatusCode.Forbidden, (await http.SendAsync(list)).StatusCode);
     }
 
+    // ------------------------------------------------------------------ 集成粘合：中心机库主的固定 IP 必须进花名册
+
+    [Fact]
+    public void Bootstrap_Admin_Gets_The_Hub_Machines_Nic_Ip_But_Never_Loopback()
+    {
+        var hubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "hub_id"));
+        var store = new RegistryHubStore(Path.Combine(_root, "hub"), hubId);
+        // 中心机的活动 IP 是本机网卡地址：必须登记为库主的固定 IP，否则本机没带令牌的客户端（如本机 AI Skill）按成员路径访问时是 ip not registered
+        store.EnsureBootstrapAdmin("管理员甲", "规划院", "10.91.1.50", hubId);
+        Assert.Contains("10.91.1.50", store.ListUsers().First(u => u.Username == "管理员甲").StaticIps);
+        // 重复调用不重复登记
+        store.EnsureBootstrapAdmin("管理员甲", "规划院", "10.91.1.50", hubId);
+        Assert.Single(store.ListUsers().First(u => u.Username == "管理员甲").StaticIps);
+        // 回环地址不登记
+        store.EnsureBootstrapAdmin("管理员甲", "规划院", "127.0.0.1", hubId);
+        Assert.DoesNotContain("127.0.0.1", store.ListUsers().First(u => u.Username == "管理员甲").StaticIps);
+    }
+
     // ------------------------------------------------------------------ A-4
 
     [Fact]

@@ -237,7 +237,9 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             Identity,
             () => IsCurrentUserAdmin,
             () => RequiresAccountLogin,
-            GetDepartmentAuthorizedPeers);
+            GetDepartmentAuthorizedPeers,
+            // 第十轮：v2 请求签名里「打给谁」要等于本机对外地址（拿不到就返回 null，跳过该项校验）
+            () => string.IsNullOrWhiteSpace(Fence.Current.ActiveIp) ? null : $"{Fence.Current.ActiveIp}:{ListeningPort}");
         Coordinator = new LibraryIndexingCoordinator(() => Config);
         Federation = new DiscoveryAndFederationService(
             () => Config,
@@ -264,9 +266,9 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             if (ver > GetDepartmentRosterSnapshot().RosterVersion)
                 _ = SyncDepartmentRosterAsync(force: true);
         };
-        Federation.HubUpdateObserved += (ver, sha, size, notes, sig, relSig) =>
+        Federation.HubUpdateObserved += (ver, sha, size, notes, sig, relSig, flavor) =>
         {
-            Updater.ObserveFromHeartbeat(ver, sha, size, notes, sig, relSig);
+            Updater.ObserveFromHeartbeat(ver, sha, size, notes, sig, relSig, flavor);
         };
 
         Fence.StatusChanged += _ => RuntimeStatusChanged?.Invoke();
@@ -383,7 +385,7 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                     using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     cts.CancelAfter(TimeSpan.FromSeconds(3));
                     using var req = new HttpRequestMessage(HttpMethod.Get, $"{regUrl}{path}");
-                    foreach (var (hk, hv) in Identity.SignOutboundHeaders("GET", path, Config.OwnerName))
+                    foreach (var (hk, hv) in HubRequestSigning.Sign(Identity, Federation.HubSupportsV2Signature, "GET", path, Config.OwnerName, regUrl))
                         req.Headers.TryAddWithoutValidation(hk, hv);
                     using var resp = await HubSyncHttp().SendAsync(req, cts.Token);
                     if (!resp.IsSuccessStatusCode) continue;
@@ -1023,12 +1025,11 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
         try
         {
             const string refreshPath = "/api/v2/auth/refresh";
+            var refreshBody = System.Text.Json.JsonSerializer.Serialize(new { username = cur.Username, deviceId = Identity.DeviceId });
             using var req = new HttpRequestMessage(HttpMethod.Post, $"{hubUrl}{refreshPath}");
-            foreach (var (hk, hv) in Identity.SignOutboundHeaders("POST", refreshPath, cur.Username))
+            foreach (var (hk, hv) in HubRequestSigning.Sign(Identity, Federation.HubSupportsV2Signature, "POST", refreshPath, cur.Username, hubUrl, refreshBody))
                 req.Headers.TryAddWithoutValidation(hk, hv);
-            req.Content = new StringContent(
-                System.Text.Json.JsonSerializer.Serialize(new { username = cur.Username, deviceId = Identity.DeviceId }),
-                System.Text.Encoding.UTF8, "application/json");
+            req.Content = new StringContent(refreshBody, System.Text.Encoding.UTF8, "application/json");
 
             using var resp = await HubSyncHttp().SendAsync(req, ct);
             var body = await resp.Content.ReadAsStringAsync(ct);

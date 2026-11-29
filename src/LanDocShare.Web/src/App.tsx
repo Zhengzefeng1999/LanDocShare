@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Search,
   Database,
@@ -18,7 +18,7 @@ import {
   RefreshCw,
   X
 } from 'lucide-react';
-import { AdminDashboard, apiFetch, getEffectiveShareScope, SessionInfo, UpdateStatusInfo } from './api';
+import { AdminDashboard, apiFetch, getEffectiveShareScope, SessionInfo, sessionVersion, UpdateStatusInfo } from './api';
 import { BrandLogo } from './components/BrandLogo';
 import { SearchWorkspace } from './components/SearchWorkspace';
 import { LibrariesPanel } from './components/LibrariesPanel';
@@ -40,6 +40,19 @@ export const App: React.FC = () => {
   const [toast, setToast] = useState('');
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [changingShare, setChangingShare] = useState(false);
+  // 零库用户「切到联合检索后被刷新弹回我的知识库」：只在首次拿到 dashboard 时引导一次（复审第十轮 F-14）
+  const zeroLibraryGuidedRef = useRef(false);
+  // 3 秒轮询的 dashboard 序列化快照：内容没变就不 setDashboard，避免全树无谓重渲染（F-10）
+  const dashboardJsonRef = useRef('');
+  const applyDashboard = (dash: AdminDashboard, { allowGuide = false }: { allowGuide?: boolean } = {}) => {
+    dashboardJsonRef.current = JSON.stringify(dash);
+    setDashboard(dash);
+    setDashboardStale(false);
+    if (allowGuide && !zeroLibraryGuidedRef.current) {
+      zeroLibraryGuidedRef.current = true;
+      if ((dash.libraries ?? []).length === 0 && nav === 'search') setNav('libraries');
+    }
+  };
 
   // 软件内自更新状态
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
@@ -56,18 +69,19 @@ export const App: React.FC = () => {
     setTimeout(() => setToast((cur) => (cur === msg ? '' : cur)), 3400);
   };
 
+  // 稳定引用：HelpModal 的焦点陷阱 effect 不再因为父组件重渲染而重跑（复审第十轮 F-10）。
+  // 必须放在所有条件 return 之前，保证 hooks 顺序稳定。
+  const closeHelp = useCallback(() => setHelpOpen(false), []);
+
   const loadSessionAndDashboard = async () => {
     setLoadingError('');
     try {
       const sess = await apiFetch<SessionInfo>('/api/v2/session');
-      if (sess.isOwnerWorkbench) {
+      // 第十轮 B-5：匿名访问时 session 可能只有最小字段，isOwnerWorkbench 缺失按「访客」处理
+      if (sess.isOwnerWorkbench === true) {
         if (!sess.account?.requiresLogin) {
           const dash = await apiFetch<AdminDashboard>('/api/v2/admin/dashboard');
-          setDashboard(dash);
-          setDashboardStale(false);
-          if (dash.libraries.length === 0 && nav === 'search') {
-            setNav('libraries');
-          }
+          applyDashboard(dash, { allowGuide: true });
           // 旧配置迁移的一次性提示（如「仅指定同事」库被收紧为仅本机自用）
           const migNotice = (dash as any).migrationNotice as string | undefined;
           if (migNotice) notify(migNotice);
@@ -81,8 +95,14 @@ export const App: React.FC = () => {
     } catch (err) {
       const message = err instanceof Error ? err.message : '连接知识库服务失败';
       setLoadingError(message);
-      if (session?.isOwnerWorkbench) setDashboardStale(true);
-      if (session && !session.isOwnerWorkbench) notify(message);
+      if (session?.isOwnerWorkbench) {
+        // 库主侧：dashboard 刷新失败时工作台视图没有任何位置渲染 loadingError，
+        // 这里同样 toast 提示（否则侧栏只显示「待确认」，用户不知道刷新失败了）（F-14）
+        setDashboardStale(true);
+        notify(message);
+      } else if (session) {
+        notify(message);
+      }
     }
   };
 
@@ -95,7 +115,12 @@ export const App: React.FC = () => {
     const timer = setInterval(() => {
       apiFetch<AdminDashboard>('/api/v2/admin/dashboard')
         .then((dash) => {
-          setDashboard(dash);
+          // 内容没变就不触发重渲染：否则帮助弹窗等依赖父组件渲染的 effect 会被每 3 秒打断一次（F-10）
+          const json = JSON.stringify(dash);
+          if (json !== dashboardJsonRef.current) {
+            dashboardJsonRef.current = json;
+            setDashboard(dash);
+          }
           setDashboardStale(false);
         })
         .catch(() => setDashboardStale(true));
@@ -154,6 +179,12 @@ export const App: React.FC = () => {
   // ============================================================================
   // 访客端（同事浏览器打开）：已授权则展示清爽联合检索工作台，未授权则展示配对/提示页
   // ============================================================================
+  // 第十轮 B-5 兼容：匿名 session 可能缺少 isAuthorized / viewerIp / denialReason / ownerName / totalDocs 等字段
+  const viewerIp = session.viewerIp || '未知';
+  const denialReason = session.denialReason || '当前来源未取得访问授权';
+  const totalDocs = typeof session.totalDocs === 'number' ? session.totalDocs : 0;
+  const appVersion = sessionVersion(session);
+
   if (!session.isOwnerWorkbench) {
     return (
       <div className="min-h-screen bg-slate-50 dark:bg-zinc-950">
@@ -167,14 +198,14 @@ export const App: React.FC = () => {
                 </div>
                 <div className="text-xs text-slate-500">
                   {session.ownerName ? `库主 ${session.ownerName}` : '内网知识库'}
-                  {session.isAuthorized && ` · ${session.totalDocs} 篇可检索文档`}
+                  {session.isAuthorized === true && ` · ${totalDocs} 篇可检索文档`}
                 </div>
               </div>
             </div>
 
             <div className="text-xs text-slate-500">
-              当前来源：<code className="rounded bg-slate-100 px-1.5 py-0.5 dark:bg-zinc-800">{session.viewerIp}</code>
-              {session.isAuthorized && (
+              当前来源：<code className="rounded bg-slate-100 px-1.5 py-0.5 dark:bg-zinc-800">{viewerIp}</code>
+              {session.isAuthorized === true && (
                 <span className="ml-2 font-medium text-emerald-700 dark:text-emerald-400">
                   {session.authMethod === 'LanOpen' || !session.viewerName || session.viewerName === '-' ? '已取得访问权限' : `已授权（${session.viewerName}）`}
                 </span>
@@ -184,7 +215,7 @@ export const App: React.FC = () => {
         </header>
 
         <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6">
-          {session.isAuthorized ? (
+          {session.isAuthorized === true ? (
             <SearchWorkspace isOwnerWorkbench={false} onNotify={notify} />
           ) : (
             <div className="mx-auto mt-12 max-w-lg rounded-2xl border border-slate-200 bg-white p-7 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
@@ -195,7 +226,7 @@ export const App: React.FC = () => {
                 需要库主人授权后方可检索该知识库
               </h2>
               <p className="mt-1.5 text-xs leading-relaxed text-slate-500">
-                你当前的内网 IP 为 <code className="font-mono font-semibold text-slate-800 dark:text-zinc-200">{session.viewerIp}</code>（拦截原因：{session.denialReason}）。
+                你当前的内网 IP 为 <code className="font-mono font-semibold text-slate-800 dark:text-zinc-200">{viewerIp}</code>（拦截原因：{denialReason}）。
               </p>
 
               <div className="mt-4 space-y-3">
@@ -210,7 +241,7 @@ export const App: React.FC = () => {
                 <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs leading-relaxed text-slate-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
                   <div className="font-semibold">② 让库主把你加进名单</div>
                   <p className="mt-1">
-                    把你的内网 IP（<code className="font-mono font-semibold">{session.viewerIp}</code>）发给库主
+                    把你的内网 IP（<code className="font-mono font-semibold">{viewerIp}</code>）发给库主
                     {session.ownerName ? `（${session.ownerName}）` : ''}，
                     由他在「共享与成员管理 → 部门成员与角色」里登记。固定 IP 登记后访问即通。
                   </p>
@@ -236,7 +267,7 @@ export const App: React.FC = () => {
   // ============================================================================
   // 主人桌面/本地一体化管理工作台（未登录院内账号时先进入极简登录门禁）
   // ============================================================================
-  if (session.account?.requiresLogin) {
+  if (session.account?.requiresLogin === true) {
     return <LoginGate onLoggedIn={loadSessionAndDashboard} onNotify={notify} />;
   }
 
@@ -247,9 +278,9 @@ export const App: React.FC = () => {
   const hasUpdate = !!updateInfo?.hasUpdate;
   const totalVisible = dashboard?.libraries.reduce((s, x) => s + x.progress.visibleDocs, 0) ?? 0;
   const totalFailed = dashboard?.libraries.reduce((s, x) => s + x.progress.failedDocs, 0) ?? 0;
-  const fenceOk = dashboard?.fence.isAllowedToShare ?? false;
+  const fenceOk = dashboard?.fence?.isAllowedToShare ?? false;
   const paused = dashboard?.config.paused ?? false;
-  const librarySharing = dashboard?.libraries.map(({ profile }) => ({ profile, scope: getEffectiveShareScope(profile, dashboard) })) ?? [];
+  const librarySharing = dashboard?.libraries?.map(({ profile }) => ({ profile, scope: getEffectiveShareScope(profile, dashboard) })) ?? [];
   const deptLibraries = librarySharing.filter(({ scope }) => scope === 'Department');
   const deptCount = dashboard?.departmentSync?.memberCount ?? 0;
   const subOfficeName = dashboard?.departmentSync?.department || dashboard?.config.department || account?.department || '';
@@ -335,7 +366,7 @@ export const App: React.FC = () => {
           <div className="min-w-0 flex-1">
             <div className="text-sm font-bold tracking-tight">LanDocShare</div>
             <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
-              <span>内网个人知识库 · v{session.version}</span>
+              <span>内网个人知识库{appVersion ? ` · v${appVersion}` : ''}</span>
               {hasUpdate && (
                 <button
                   type="button"
@@ -570,7 +601,7 @@ export const App: React.FC = () => {
             <div className="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-200">
               <span>
                 <strong>内网围栏 · </strong>
-                {dashboard.fence.reason}
+                {dashboard.fence?.reason || '围栏状态未知'}
               </span>
               {isSuperAdminRole && (
                 <button
@@ -722,7 +753,7 @@ export const App: React.FC = () => {
         open={helpOpen}
         isAdmin={isAdminRole}
         isSuperAdmin={isSuperAdminRole}
-        onClose={() => setHelpOpen(false)}
+        onClose={closeHelp}
       />
 
       {toast && (

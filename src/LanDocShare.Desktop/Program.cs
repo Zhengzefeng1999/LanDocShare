@@ -27,6 +27,10 @@ internal static class Program
             return 0;
         }
 
+        // 未处理异常兜底：UI 线程 / 线程池 / Task 的异常写 desktop-error.log，不让 Kestrel 服务被连带带走
+        // （复审第十轮 E-6(j)）。进程级部分对所有模式生效；UI 线程部分只在桌面模式安装。
+        DesktopCrashGuard.InstallProcessWide();
+
         // 3) 桌面单实例互斥 + 重复双击唤醒已运行主窗口
         using var mutex = new Mutex(initiallyOwned: true, MutexName, out bool createdNew);
         using var activateSignal = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateEventName);
@@ -36,6 +40,7 @@ internal static class Program
             return 0;
         }
 
+        DesktopCrashGuard.InstallUiThread();
         ApplicationConfiguration.Initialize();
         bool isAutostart = args.Contains("--autostart", StringComparer.OrdinalIgnoreCase);
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ShieldAlert,
   ShieldCheck,
@@ -67,10 +67,14 @@ export const AuditPanel: React.FC<{
     q: '',
   });
 
-  const load = (
-    targetPage = page,
-    cond: typeof applied = applied
-  ) => {
+  // 复审第十轮 F-8：请求序号 + AbortController。只有最新一次请求可以写状态，组件卸载时中止在途请求。
+  // load 只由下方 effect 调用（单一触发源）：表单操作只改 applied / page / reloadKey，不再手动 load，
+  // 否则「筛选 / 重置」会双发请求，快速切换时旧响应还会覆盖新响应。
+  const seqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+
+  const load = (targetPage: number, cond: typeof applied) => {
     const params = new URLSearchParams({
       range: cond.range,
       page: String(targetPage),
@@ -86,17 +90,32 @@ export const AuditPanel: React.FC<{
     if (cond.q.trim()) params.set('q', cond.q.trim());
     if (isAdmin && cond.statusFilter !== 'all') params.set('status', cond.statusFilter);
 
-    apiFetch(`/api/v2/admin/audit?${params.toString()}`)
-      .then((res) => setData(res))
-      .catch((e) => onNotify(e.message));
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++seqRef.current;
+
+    apiFetch(`/api/v2/admin/audit?${params.toString()}`, { signal: controller.signal })
+      .then((res) => {
+        if (seq !== seqRef.current || controller.signal.aborted) return;
+        setData(res);
+      })
+      .catch((e) => {
+        if (seq !== seqRef.current || controller.signal.aborted) return;
+        onNotify(e?.message || '读取审计记录失败');
+      });
   };
 
   useEffect(() => {
     load(page, applied);
-  }, [applied, page, isAdmin]);
+  }, [applied, page, isAdmin, reloadKey]);
 
-  const applyFilters = (targetPage = 1) => {
-    const next = {
+  useEffect(() => () => abortRef.current?.abort(), []);
+
+  // 把表单条件应用为「已应用条件」并回到第 1 页；overrides 用于快捷按钮（如只换时间范围）。
+  // 只改状态，由上面的 effect 统一发一次请求。
+  const applyFilters = (targetPage = 1, overrides: Partial<typeof applied> = {}) => {
+    const next: typeof applied = {
       range,
       hitFilter,
       statusFilter,
@@ -105,10 +124,12 @@ export const AuditPanel: React.FC<{
       visitor: visitorFilter,
       ip: ipFilter,
       q: queryFilter,
+      ...overrides,
     };
     setPage(targetPage);
     setApplied(next);
-    load(targetPage, next);
+    // 条件完全相同时也重新请求（用户明确点了「筛选」）
+    setReloadKey((k) => k + 1);
   };
 
   const resetFilters = () => {
@@ -124,7 +145,7 @@ export const AuditPanel: React.FC<{
     // 关键：一并重置「已应用条件」，否则表单清了但请求仍用旧条件
     const cleared = { range: '7d', hitFilter: 'all', statusFilter: 'all', fromDate: '', toDate: '', visitor: '', ip: '', q: '' };
     setApplied(cleared);
-    load(1, cleared);
+    setReloadKey((k) => k + 1);
   };
 
   const quickAuthorizeIp = async (ip: string, suggestedName: string) => {
@@ -137,15 +158,21 @@ export const AuditPanel: React.FC<{
       });
       onNotify(`已将 ${name.trim()} (${ip}) 加入授权名单`);
       onRefreshDashboard();
-      load();
+      setReloadKey((k) => k + 1);
     } catch (err: any) {
       onNotify(err.message);
     }
   };
 
-  // 复审第八轮 #3：不再用 totalCount 估页数（后端按需取数，总数会随页变化），
-  // 改用后端明确给出的 hasMore。
-  const canGoNext = data.hasMore ?? (page * pageSize < (data.totalCount || 0));
+  // 复审第八轮 #3 / 第九轮 #2（第十轮 T4）：翻页以服务端 hasMore 为准，不再附加本地禁用条件；
+  // 只有旧服务端（单库路径不下发 hasMore）才回退到按 totalCount 估算。
+  const hasMoreFromServer = typeof data.hasMore === 'boolean' ? data.hasMore : null;
+  const canGoNext = hasMoreFromServer ?? (page * pageSize < (data.totalCount || 0));
+  // 「另有 N 条较早记录未参与分页」只在服务端明确表示已到取数上限（pageableLimitReached）
+  // 或已翻到底（hasMore=false）却仍有未取到的记录时提示；还能翻页时不能把这些行说成「未参与分页」。
+  const unpageableCount = Math.max(0, (data.recordedTotal ?? 0) - (data.totalCount ?? 0));
+  const showUnpageableNote =
+    unpageableCount > 0 && (data.pageableLimitReached === true || hasMoreFromServer === false);
 
   return (
     <div className="space-y-5">
@@ -231,9 +258,10 @@ export const AuditPanel: React.FC<{
               <button
                 key={k}
                 type="button"
+                // 复审第十轮 F-7：快捷范围按钮要立即以新范围重新请求（之前只改高亮、不刷新）
                 onClick={() => {
                   setRange(k);
-                  setPage(1);
+                  applyFilters(1, { range: k });
                 }}
                 className={`rounded-lg px-2.5 py-1 font-semibold transition ${
                   range === k
@@ -319,7 +347,7 @@ export const AuditPanel: React.FC<{
             value={hitFilter}
             onChange={(e) => {
               setHitFilter(e.target.value as any);
-              setPage(1);
+              applyFilters(1, { hitFilter: e.target.value as typeof hitFilter });
             }}
             className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 dark:border-zinc-700 dark:bg-zinc-900"
           >
@@ -334,7 +362,7 @@ export const AuditPanel: React.FC<{
               value={statusFilter}
               onChange={(e) => {
                 setStatusFilter(e.target.value as any);
-                setPage(1);
+                applyFilters(1, { statusFilter: e.target.value as typeof statusFilter });
               }}
               className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 dark:border-zinc-700 dark:bg-zinc-900"
             >
@@ -368,9 +396,10 @@ export const AuditPanel: React.FC<{
             <thead>
               <tr className="border-b border-slate-200 text-slate-500 dark:border-zinc-800">
                 <th className="py-2 pr-3">时间</th>
-                {isAdmin && <th className="px-3 py-2">访问人</th>}
+                {/* 第九轮 #7b / 第十轮 T2：普通库主也显示访问人与查询词——按行判断服务端是否允许展示 */}
+                <th className="px-3 py-2">访问人</th>
                 {isAdmin && <th className="px-3 py-2">来源 IP</th>}
-                {isAdmin && <th className="px-3 py-2">接口 / 查询词</th>}
+                <th className="px-3 py-2">接口 / 查询词</th>
                 <th className="px-3 py-2">命中数</th>
                 <th className="py-2 pl-3">状态</th>
               </tr>
@@ -378,30 +407,51 @@ export const AuditPanel: React.FC<{
             <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
               {data.recentEvents.length === 0 && (
                 <tr>
-                  <td colSpan={isAdmin ? 6 : 3} className="py-8 text-center text-slate-400">
+                  <td colSpan={isAdmin ? 6 : 4} className="py-8 text-center text-slate-400">
                     当前筛选条件下暂无访问记录
                   </td>
                 </tr>
               )}
-              {data.recentEvents.map((ev) => (
+              {data.recentEvents.map((ev) => {
+                // 服务端 BuildAuditPayload 对普通用户的泛搜记录返回 name="已保护隐私" 且 query/dir/ip 为空；
+                // 点名只搜本机某个库的记录保留 name/query/dir（这是产品允许展示的）。
+                const rowHidden = !isAdmin && (!ev.name || ev.name === '已保护隐私');
+                return (
                 <tr key={ev.id}>
                   <td className="py-2 pr-3 font-mono whitespace-nowrap text-slate-400">{ev.ts}</td>
-                  {isAdmin && (
-                    <td className="px-3 py-2 font-medium text-slate-800 dark:text-zinc-200">{ev.name}</td>
-                  )}
+                  <td className="px-3 py-2 font-medium text-slate-800 dark:text-zinc-200">
+                    {rowHidden ? (
+                      <span className="font-normal text-slate-400" title="泛搜记录不向库主展示访问人">
+                        （已隐藏）
+                      </span>
+                    ) : (
+                      ev.name || '—'
+                    )}
+                  </td>
                   {isAdmin && <td className="px-3 py-2 font-mono text-slate-500">{ev.ip}</td>}
-                  {isAdmin && (
-                    <td className="px-3 py-2">
-                      {ev.query ? (
+                  <td className="px-3 py-2">
+                    {rowHidden ? (
+                      <span className="text-slate-400">（已隐藏）</span>
+                    ) : ev.query ? (
+                      isAdmin ? (
                         <span>
                           搜 <strong className="text-blue-600 dark:text-blue-400">“{ev.query}”</strong>
                           {ev.dir ? ` (目录: ${ev.dir})` : ''}
                         </span>
                       ) : (
-                        <span className="font-mono text-slate-500">{ev.api}</span>
-                      )}
-                    </td>
-                  )}
+                        // 普通库主：默认收起，点开看查询词，保持列表简洁
+                        <details className="text-slate-600 dark:text-zinc-300">
+                          <summary className="cursor-pointer text-blue-600 hover:underline dark:text-blue-400">查询详情</summary>
+                          <div className="mt-1 rounded-lg bg-slate-50 px-2 py-1 dark:bg-zinc-800/60">
+                            搜 <strong className="text-blue-600 dark:text-blue-400">“{ev.query}”</strong>
+                            {ev.dir ? <span className="text-slate-500">（目录: {ev.dir}）</span> : null}
+                          </div>
+                        </details>
+                      )
+                    ) : (
+                      <span className="font-mono text-slate-500">{ev.api || '—'}</span>
+                    )}
+                  </td>
                   <td className="px-3 py-2 font-mono">{ev.count}</td>
                   <td className="py-2 pl-3">
                     <span className={ev.status < 400 ? 'text-emerald-600' : 'font-semibold text-rose-600'}>
@@ -409,7 +459,8 @@ export const AuditPanel: React.FC<{
                     </span>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -417,10 +468,8 @@ export const AuditPanel: React.FC<{
         {/* 分页 */}
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500 dark:border-zinc-800">
           <span>
-            第 {page} 页（每页 {pageSize} 条，本次范围 {data.totalCount} 条
-            {data.recordedTotal && data.recordedTotal > data.totalCount
-              ? `，另有 ${data.recordedTotal - data.totalCount} 条较早记录未参与分页`
-              : ''}
+            第 {page} 页（每页 {pageSize} 条，本次范围 {data.totalCount ?? 0} 条
+            {showUnpageableNote ? `，另有 ${unpageableCount} 条较早记录未参与分页（服务端最多取最近 1000 条）` : ''}
             ）
           </span>
           <div className="flex items-center gap-1.5">
@@ -461,10 +510,10 @@ export const SettingsAndFencePanel: React.FC<{
   const [department, setDepartment] = useState(cfg.department || '');
   const [registryUrl, setRegistryUrl] = useState(cfg.registryUrl || '');
   const [backupRegistryUrls, setBackupRegistryUrls] = useState((cfg.backupRegistryUrls || []).join(', '));
-  const [enforceIntranet, setEnforceIntranet] = useState(cfg.fence.enforceIntranetOnly);
-  const [requireAnchor, setRequireAnchor] = useState(cfg.fence.requireAnchorProbe);
-  const [allowedCidrs, setAllowedCidrs] = useState(cfg.fence.allowedIntranetCidrs.join(', '));
-  const [deniedCidrs, setDeniedCidrs] = useState(cfg.fence.deniedCidrs.join(', '));
+  const [enforceIntranet, setEnforceIntranet] = useState(cfg.fence?.enforceIntranetOnly ?? false);
+  const [requireAnchor, setRequireAnchor] = useState(cfg.fence?.requireAnchorProbe ?? false);
+  const [allowedCidrs, setAllowedCidrs] = useState((cfg.fence?.allowedIntranetCidrs ?? []).join(', '));
+  const [deniedCidrs, setDeniedCidrs] = useState((cfg.fence?.deniedCidrs ?? []).join(', '));
   const [ocrScanned, setOcrScanned] = useState(cfg.ocrScannedPdfs);
   const [idleOnly, setIdleOnly] = useState(cfg.idleOnlyHeavyConversion);
   const [autostart, setAutostart] = useState(dashboard.autostartEnabled);
@@ -481,6 +530,82 @@ export const SettingsAndFencePanel: React.FC<{
   const [saveError, setSaveError] = useState<ApiError | null>(null);
   const [saveWarnings, setSaveWarnings] = useState<string[]>([]);
 
+  // 复审第十轮 F-9：只提交用户真正改过的字段。
+  // 之前「base 取实时 props、cur 取挂载时的表单」→ 3 秒轮询把托盘里改的开机自启刷进 props 后，
+  // 旧表单值就被当成「用户改动」提交回去，外部改动被回滚。
+  // 现在：用户没碰过的字段始终跟随最新 props（下方 effect 同步），提交时「实时 props vs 表单」的差集就正好是用户改动。
+  const snapshotOf = (d: AdminDashboard) => ({
+    ownerName: d.config.ownerName || '',
+    department: d.config.department || '',
+    registryUrl: d.config.registryUrl || '',
+    backupRegistryUrlsText: (d.config.backupRegistryUrls || []).join(', '),
+    ocrScannedPdfs: d.config.ocrScannedPdfs,
+    idleOnlyHeavyConversion: d.config.idleOnlyHeavyConversion,
+    autostart: d.autostartEnabled,
+    enableHubServer: d.config.enableHubServer,
+    hubPort: String(d.config.hubPort),
+    hubRosterPublic: d.config.hubRosterPublic,
+    allowIntranetHttpPairing: !!d.config.allowIntranetHttpPairing,
+    enforceIntranetOnly: d.config.fence?.enforceIntranetOnly ?? false,
+    requireAnchorProbe: d.config.fence?.requireAnchorProbe ?? false,
+    allowedCidrsText: (d.config.fence?.allowedIntranetCidrs ?? []).join(', '),
+    deniedCidrsText: (d.config.fence?.deniedCidrs ?? []).join(', '),
+    hubCertPath: d.config.hubCertPath || '',
+    hubCertPassword: '',
+  });
+  type SettingsSnapshot = ReturnType<typeof snapshotOf>;
+  const formGetters: Record<keyof SettingsSnapshot, () => unknown> = {
+    ownerName: () => ownerName,
+    department: () => department,
+    registryUrl: () => registryUrl,
+    backupRegistryUrlsText: () => backupRegistryUrls,
+    ocrScannedPdfs: () => ocrScanned,
+    idleOnlyHeavyConversion: () => idleOnly,
+    autostart: () => autostart,
+    enableHubServer: () => enableHub,
+    hubPort: () => String(hubPort),
+    hubRosterPublic: () => hubRosterPublic,
+    allowIntranetHttpPairing: () => allowHttpPairing,
+    enforceIntranetOnly: () => enforceIntranet,
+    requireAnchorProbe: () => requireAnchor,
+    allowedCidrsText: () => allowedCidrs,
+    deniedCidrsText: () => deniedCidrs,
+    hubCertPath: () => hubCertPath,
+    hubCertPassword: () => hubCertPassword,
+  };
+  // 各字段类型不同（string/boolean），按快照值统一写入
+  const formSetters: Record<keyof SettingsSnapshot, (v: any) => void> = {
+    ownerName: setOwnerName,
+    department: setDepartment,
+    registryUrl: setRegistryUrl,
+    backupRegistryUrlsText: setBackupRegistryUrls,
+    ocrScannedPdfs: setOcrScanned,
+    idleOnlyHeavyConversion: setIdleOnly,
+    autostart: setAutostart,
+    enableHubServer: setEnableHub,
+    hubPort: setHubPort,
+    hubRosterPublic: setHubRosterPublic,
+    allowIntranetHttpPairing: setAllowHttpPairing,
+    enforceIntranetOnly: setEnforceIntranet,
+    requireAnchorProbe: setRequireAnchor,
+    allowedCidrsText: setAllowedCidrs,
+    deniedCidrsText: setDeniedCidrs,
+    hubCertPath: setHubCertPath,
+    hubCertPassword: setHubCertPassword,
+  };
+  const lastSnapshotRef = useRef(snapshotOf(dashboard));
+  useEffect(() => {
+    const next = snapshotOf(dashboard);
+    const prev = lastSnapshotRef.current;
+    (Object.keys(next) as (keyof SettingsSnapshot)[]).forEach((key) => {
+      if (key === 'hubCertPassword') return; // 口令不回传，永不同步
+      if (prev[key] === next[key]) return;
+      // 表单值仍等于「上一次展示给用户的值」= 用户没改过 → 跟随最新 props；改过则保留用户输入
+      if (formGetters[key]() === prev[key]) formSetters[key](next[key]);
+    });
+    lastSnapshotRef.current = next;
+  }, [dashboard]);
+
   const saveAll = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
@@ -490,26 +615,9 @@ export const SettingsAndFencePanel: React.FC<{
       // 只提交与本页初始值不同的字段。
       // 整份提交会覆盖掉「系统托盘里刚改的开机自启」等外部改动（复审报告体验项 2）。
       const patch: Record<string, unknown> = {};
-      const base = {
-        ownerName: cfg.ownerName || '',
-        department: cfg.department || '',
-        registryUrl: cfg.registryUrl || '',
-        backupRegistryUrlsText: (cfg.backupRegistryUrls || []).join(', '),
-        ocrScannedPdfs: cfg.ocrScannedPdfs,
-        idleOnlyHeavyConversion: cfg.idleOnlyHeavyConversion,
-        autostart: dashboard.autostartEnabled,
-        enableHubServer: cfg.enableHubServer,
-        hubPort: String(cfg.hubPort),
-        hubRosterPublic: cfg.hubRosterPublic,
-        allowIntranetHttpPairing: !!cfg.allowIntranetHttpPairing,
-        enforceIntranetOnly: cfg.fence.enforceIntranetOnly,
-        requireAnchorProbe: cfg.fence.requireAnchorProbe,
-        allowedCidrsText: cfg.fence.allowedIntranetCidrs.join(', '),
-        deniedCidrsText: cfg.fence.deniedCidrs.join(', '),
-        hubCertPath: cfg.hubCertPath || '',
-        hubCertPassword: '',
-      };
-      const cur = {
+      // 提交时的实时 props（未改动的字段已由上方 effect 同步成同样的值）
+      const base = snapshotOf(dashboard);
+      const cur: SettingsSnapshot = {
         ownerName, department, registryUrl,
         backupRegistryUrlsText: backupRegistryUrls,
         ocrScannedPdfs: ocrScanned,
@@ -581,7 +689,7 @@ export const SettingsAndFencePanel: React.FC<{
       <div className="rounded-2xl border border-slate-200/90 bg-white p-6 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            {dashboard.fence.isAllowedToShare ? (
+            {dashboard.fence?.isAllowedToShare ? (
               <ShieldCheck className="h-5 w-5 text-emerald-600" />
             ) : (
               <ShieldAlert className="h-5 w-5 text-amber-600" />
@@ -590,18 +698,18 @@ export const SettingsAndFencePanel: React.FC<{
               <h3 className="text-base font-semibold text-slate-900 dark:text-zinc-100">
                 强制单位内网运行围栏（家庭网 / 公共热点自动熔断锁死）
               </h3>
-              <p className="text-xs text-slate-500">{dashboard.fence.reason}</p>
+              <p className="text-xs text-slate-500">{dashboard.fence?.reason || '围栏状态未知'}</p>
             </div>
           </div>
 
           <span
             className={`rounded-full px-3 py-1 text-xs font-semibold ${
-              dashboard.fence.isAllowedToShare
+              dashboard.fence?.isAllowedToShare
                 ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
                 : 'bg-amber-100 text-amber-800'
             }`}
           >
-            {dashboard.fence.isAllowedToShare ? '内网围栏已通过' : '离网熔断保护中'}
+            {dashboard.fence?.isAllowedToShare ? '内网围栏已通过' : '离网熔断保护中'}
           </span>
         </div>
 
@@ -884,7 +992,7 @@ export const SettingsAndFencePanel: React.FC<{
 
             {dashboard.activeHubPort && (
               <div className="rounded-xl bg-emerald-50 p-3 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300">
-                ● 登记中心正在运行：<code>http://{dashboard.fence.activeIp}:{dashboard.activeHubPort}/</code>
+                ● 登记中心正在运行：<code>http://{dashboard.fence?.activeIp || '本机'}:{dashboard.activeHubPort}/</code>
               </div>
             )}
             {dashboard.hubError && (

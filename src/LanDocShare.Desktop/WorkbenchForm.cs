@@ -147,12 +147,69 @@ public sealed class WorkbenchForm : Form
     {
         try
         {
+            var workbenchUri = new Uri(_runtime.GetWorkbenchUrl());
+            var workbenchPort = workbenchUri.Port;
             var userDataFolder = Path.Combine(WorkspaceConfig.DefaultAppDataDir(), "webview2");
             var env = await CoreWebView2Environment.CreateAsync(null, userDataFolder);
             await _webView.EnsureCoreWebView2Async(env);
-            _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
-            _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
-            _webView.Source = new Uri(_runtime.GetWorkbenchUrl());
+
+            // 复审第十轮 E-5：WebView2 零加固。工作台只承载本机管理页，一律按最小权限收紧：
+            // 关闭开发者工具 / 右键菜单 / 脚本对话框 / 缩放 / 浏览器快捷键 / 内置错误页 / 状态栏。
+            var settings = _webView.CoreWebView2.Settings;
+            settings.AreDevToolsEnabled = false;
+            settings.AreDefaultContextMenusEnabled = false;
+            settings.AreDefaultScriptDialogsEnabled = false;
+            settings.IsZoomControlEnabled = false;
+            settings.AreBrowserAcceleratorKeysEnabled = false;
+            settings.IsBuiltInErrorPageEnabled = false;
+            settings.IsStatusBarEnabled = false;
+
+            var core = _webView.CoreWebView2;
+            // 1) 页面只允许停在本机工作台自身（http://127.0.0.1:{port} / http://localhost:{port}）；
+            //    即便前端出现 XSS，也不能把带 admin_token 的页面导航到外部站点。
+            core.NavigationStarting += (_, e) =>
+            {
+                if (Uri.TryCreate(e.Uri, UriKind.Absolute, out var target) &&
+                    WorkbenchNavigationPolicy.IsAllowedWorkbenchUri(target, workbenchPort))
+                    return;
+                e.Cancel = true;
+            };
+            // 2) target="_blank" / window.open 不再弹 WebView2 无地址栏新窗口：
+            //    仅 http(s) + IP 字面量 / localhost 的地址交给系统默认浏览器（带地址栏），其余忽略。
+            core.NewWindowRequested += (_, e) =>
+            {
+                e.Handled = true;
+                if (WorkbenchNavigationPolicy.TryParseAllowedExternalUri(e.Uri, out var external) && external is not null)
+                    OpenInBrowser(external.AbsoluteUri);
+            };
+            // 3) 页面不得向用户索要摄像头 / 麦克风 / 定位 / 通知等权限
+            core.PermissionRequested += (_, e) =>
+            {
+                e.State = CoreWebView2PermissionState.Deny;
+            };
+
+            // 4) 内置错误页已关闭：若工作台服务尚未就绪导致首次导航失败（ConnectionRefused 等），
+            //    不让用户停在空白页——最多重试 3 次，每次间隔 1 秒。
+            var navAttempts = 0;
+            core.NavigationCompleted += (_, e) =>
+            {
+                // 只对「连不上服务」重试；被取消的导航（OperationCanceled）与 HTTP 错误码不重试，避免形成循环
+                var status = e.WebErrorStatus;
+                var connectFailure = status == CoreWebView2WebErrorStatus.ConnectionAborted ||
+                                     status == CoreWebView2WebErrorStatus.CannotConnect ||
+                                     status == CoreWebView2WebErrorStatus.ConnectionReset ||
+                                     status == CoreWebView2WebErrorStatus.Timeout ||
+                                     status == CoreWebView2WebErrorStatus.ServerUnreachable ||
+                                     status == CoreWebView2WebErrorStatus.HostNameNotResolved;
+                if (e.IsSuccess || !connectFailure || navAttempts >= 3) return;
+                navAttempts++;
+                _ = Task.Delay(1000).ContinueWith(_ =>
+                {
+                    if (!_webView.IsDisposed && !_webView.Disposing) core.Navigate(workbenchUri.AbsoluteUri);
+                }, TaskScheduler.FromCurrentSynchronizationContext());
+            };
+
+            core.Navigate(workbenchUri.AbsoluteUri);
         }
         catch
         {

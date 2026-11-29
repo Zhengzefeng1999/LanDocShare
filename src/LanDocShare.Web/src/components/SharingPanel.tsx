@@ -25,6 +25,11 @@ export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, 
   const [discovered, setDiscovered] = useState<DiscoveredLib[]>([]);
   const [loadingDisc, setLoadingDisc] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  // 复审第十轮 F-15：首载期间不再闪现「暂无在线」空态；连点「刷新列表」时只认最新一次响应
+  const [discState, setDiscState] = useState<'idle' | 'loading' | 'done' | 'error'>('idle');
+  const discSeqRef = React.useRef(0);
+  const discAbortRef = React.useRef<AbortController | null>(null);
+  useEffect(() => () => discAbortRef.current?.abort(), []);
 
   const cfg = dashboard.config;
   const deptLibCount = dashboard.libraries.filter((x) => x.profile.enabled && x.profile.scope === 'Department').length;
@@ -35,14 +40,23 @@ export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, 
   const syncedAt = dashboard.departmentSync?.syncedAt || '';
 
   const loadDiscovered = async () => {
+    const seq = ++discSeqRef.current;
+    discAbortRef.current?.abort();
+    const controller = new AbortController();
+    discAbortRef.current = controller;
     setLoadingDisc(true);
+    setDiscState('loading');
     try {
-      const res = await apiFetch<{ libraries: DiscoveredLib[] }>('/api/v2/federated/libraries');
+      const res = await apiFetch<{ libraries: DiscoveredLib[] }>('/api/v2/federated/libraries', { signal: controller.signal });
+      if (seq !== discSeqRef.current || controller.signal.aborted) return;
       setDiscovered(res.libraries || []);
+      setDiscState('done');
     } catch (err: any) {
-      onNotify(err.message);
+      if (controller.signal.aborted || seq !== discSeqRef.current) return;
+      setDiscState('error');
+      onNotify(err?.message || '获取部门共享知识库列表失败');
     } finally {
-      setLoadingDisc(false);
+      if (seq === discSeqRef.current) setLoadingDisc(false);
     }
   };
 
@@ -242,7 +256,22 @@ export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, 
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
-                {discovered.length === 0 && (
+                {discovered.length === 0 && discState === 'loading' && (
+                  <tr>
+                    <td colSpan={isAdmin ? 7 : 6} className="py-8 text-center text-slate-400" role="status">
+                      <RefreshCw className="mr-1.5 inline h-3.5 w-3.5 animate-spin align-middle" />
+                      正在获取部门已开放共享的知识库…
+                    </td>
+                  </tr>
+                )}
+                {discovered.length === 0 && discState === 'error' && (
+                  <tr>
+                    <td colSpan={isAdmin ? 7 : 6} className="py-8 text-center text-rose-600">
+                      获取共享知识库列表失败，请点击「刷新列表」重试
+                    </td>
+                  </tr>
+                )}
+                {discovered.length === 0 && discState !== 'loading' && discState !== 'error' && (
                   <tr>
                     <td colSpan={isAdmin ? 7 : 6} className="py-8 text-center text-slate-400">
                       当前暂无在线的部门共享知识库

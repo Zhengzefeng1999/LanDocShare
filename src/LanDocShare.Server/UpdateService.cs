@@ -72,12 +72,10 @@ public sealed class UpdateService
     {
         if (string.IsNullOrWhiteSpace(version)) return;
         var cfg = _getConfig();
-        var pinnedKey = ResolveTrustedHubKey(cfg);
-        bool validManifest = !string.IsNullOrWhiteSpace(pinnedKey) &&
-                             !string.IsNullOrWhiteSpace(sha256) &&
+        bool validManifest = !string.IsNullOrWhiteSpace(sha256) &&
                              size > 0 &&
                              !string.IsNullOrWhiteSpace(signature) &&
-                             NodeIdentityStore.VerifyReleaseManifest(pinnedKey, version, sha256, size, signature);
+                             VerifyReleaseSignature(cfg, version, sha256, size, signature);
         if (!validManifest) return;
 
         bool hasUpdate = SemVerHelper.Compare(version, AppConstants.Version) > 0;
@@ -107,7 +105,7 @@ public sealed class UpdateService
             return CurrentStatus;
         }
 
-        var pinnedKey = ResolveTrustedHubKey(cfg);
+        var trustedKeys = ResolveTrustedReleaseKeys(cfg);
         string lastErr = "";
         foreach (var regUrl in candidates)
         {
@@ -120,13 +118,13 @@ public sealed class UpdateService
                     continue;
                 }
 
-                if (string.IsNullOrWhiteSpace(pinnedKey))
+                if (trustedKeys.Count == 0)
                 {
                     lastErr = "客户端未锁定登记中心公钥，已跳过未验签更新清单";
                     continue;
                 }
 
-                if (!NodeIdentityStore.VerifyReleaseManifest(pinnedKey, manifest.Version, manifest.Sha256, manifest.Size, manifest.Signature))
+                if (!VerifyReleaseSignature(trustedKeys, manifest.Version, manifest.Sha256, manifest.Size, manifest.Signature))
                 {
                     lastErr = "登记中心更新清单签名校验失败";
                     continue;
@@ -171,8 +169,8 @@ public sealed class UpdateService
             if (cfg.EnableHubServer)
                 return (false, "当前电脑正在运行院内登记中心，请先通过发布包停机脚本升级中心主机。");
 
-            var pinnedKey = ResolveTrustedHubKey(cfg);
-            if (string.IsNullOrWhiteSpace(pinnedKey))
+            var trustedKeys = ResolveTrustedReleaseKeys(cfg);
+            if (trustedKeys.Count == 0)
                 return (false, "缺少已锁定的院内登记中心公钥，无法安全校验更新包。");
 
             var candidates = GetHubUrls(cfg);
@@ -194,7 +192,7 @@ public sealed class UpdateService
                 {
                     var m = await FetchManifestAsync(regUrl, ct);
                     if (m is not null && m.Available &&
-                        NodeIdentityStore.VerifyReleaseManifest(pinnedKey, m.Version, m.Sha256, m.Size, m.Signature))
+                        VerifyReleaseSignature(trustedKeys, m.Version, m.Sha256, m.Size, m.Signature))
                     {
                         chosenHub = regUrl;
                         manifest = m;
@@ -340,14 +338,45 @@ public sealed class UpdateService
         return JsonSerializer.Deserialize<ReleaseManifestDto>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
     }
 
-    private string ResolveTrustedHubKey(WorkspaceConfig cfg)
+    /// <summary>
+    /// 收集可用于校验「更新包清单」签名的公钥（去重，发版公钥优先）。
+    ///
+    /// 两把钥匙的分工：
+    ///   - 发版公钥（release_public_key_pem）：只用于签更新清单，私钥离线保管，中心拿不到。
+    ///   - 中心身份公钥（hub_public_key_pem）：中心日常签会话/花名册，中心机器上就有私钥。
+    /// 两者都列出来是为了兼容：老安装只有中心公钥；成为中心的机器用自己本地身份签。
+    /// </summary>
+    private List<string> ResolveTrustedReleaseKeys(WorkspaceConfig cfg)
     {
-        if (cfg.EnableHubServer && _getLocalHubIdentity() is { } localId && !string.IsNullOrWhiteSpace(localId.PublicKeyPem))
-            return localId.PublicKeyPem.Trim();
-        var pinned = (cfg.Fence.PinnedHubPublicKeyPem ?? "").Trim();
-        if (!string.IsNullOrEmpty(pinned)) return pinned;
-        return WorkspaceConfig.TryReadShippedHubPublicKeyPem().Trim();
+        var keys = new List<string>();
+        void Add(string? pem)
+        {
+            var v = (pem ?? "").Trim();
+            if (v.Length == 0) return;
+            if (!keys.Contains(v, StringComparer.Ordinal)) keys.Add(v);
+        }
+
+        Add(cfg.Fence.PinnedReleasePublicKeyPem);
+        if (cfg.EnableHubServer && _getLocalHubIdentity() is { } localId)
+            Add(localId.PublicKeyPem);
+        Add(cfg.Fence.PinnedHubPublicKeyPem);
+        Add(WorkspaceConfig.TryReadShippedReleasePublicKeyPem());
+        Add(WorkspaceConfig.TryReadShippedHubPublicKeyPem());
+        return keys;
     }
+
+    private static bool VerifyReleaseSignature(List<string> keys, string version, string sha256, long size, string signature)
+    {
+        foreach (var key in keys)
+        {
+            if (NodeIdentityStore.VerifyReleaseManifest(key, version, sha256, size, signature))
+                return true;
+        }
+        return false;
+    }
+
+    private bool VerifyReleaseSignature(WorkspaceConfig cfg, string version, string sha256, long size, string signature)
+        => VerifyReleaseSignature(ResolveTrustedReleaseKeys(cfg), version, sha256, size, signature);
 
     private static List<string> GetHubUrls(WorkspaceConfig cfg)
     {

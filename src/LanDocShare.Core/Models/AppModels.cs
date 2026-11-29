@@ -6,7 +6,7 @@ namespace LanDocShare.Core.Models;
 
 public static class AppConstants
 {
-    public const string Version = "1.2.19";
+    public const string Version = "1.2.20";
     public const int DefaultLibraryPort = 8766;
     public const int DefaultRegistryPort = 8767;
     public const int DefaultUdpDiscoveryPort = 48766;
@@ -269,6 +269,13 @@ public sealed class IntranetFenceConfig
     public string PinnedHubPublicKeyPem { get; set; } = "";
 
     /// <summary>
+    /// 更新包发版公钥（site_defaults.json 里的 release_public_key_pem）。
+    /// 与中心身份公钥分开：中心被攻破时，攻击者拿不到发版私钥，仍签不出合法更新包。
+    /// 为空表示该客户端还不认识发版密钥，此时回退用 PinnedHubPublicKeyPem 验签（兼容旧安装）。
+    /// </summary>
+    public string PinnedReleasePublicKeyPem { get; set; } = "";
+
+    /// <summary>
     /// 中心 HTTPS 证书的 SHA-256 指纹（十六进制，小写，无分隔符）。
     /// 院内部署用自签名证书，无法靠公共 CA 校验，改为校验固定指纹。
     /// 为空表示不校验证书链（沿用系统默认行为）。
@@ -512,6 +519,9 @@ public sealed class WorkspaceConfig
         var shippedHubPubKey = TryReadShippedHubPublicKeyPem();
         if (!string.IsNullOrWhiteSpace(shippedHubPubKey))
             fresh.Fence.PinnedHubPublicKeyPem = shippedHubPubKey;
+        var shippedReleasePubKey = TryReadShippedReleasePublicKeyPem();
+        if (!string.IsNullOrWhiteSpace(shippedReleasePubKey))
+            fresh.Fence.PinnedReleasePublicKeyPem = shippedReleasePubKey;
         var shippedHubCertSha = TryReadShippedHubCertSha256();
         if (!string.IsNullOrWhiteSpace(shippedHubCertSha))
             fresh.Fence.PinnedHubCertSha256 = shippedHubCertSha;
@@ -520,6 +530,9 @@ public sealed class WorkspaceConfig
 
     public static string TryReadShippedHubPublicKeyPem()
         => ReadShippedStringProperty("hub_public_key_pem");
+
+    public static string TryReadShippedReleasePublicKeyPem()
+        => ReadShippedStringProperty("release_public_key_pem");
 
     public static string TryReadShippedHubCertSha256()
         => ReadShippedStringProperty("hub_cert_sha256").Replace(":", "").Replace(" ", "").ToLowerInvariant();

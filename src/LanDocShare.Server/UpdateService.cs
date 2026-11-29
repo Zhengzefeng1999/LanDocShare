@@ -549,7 +549,11 @@ public sealed class UpdateService
                             $resp = Invoke-WebRequest -Uri "$($scheme)://127.0.0.1:$($p)/api/health" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
                             if ($resp.StatusCode -ne 200) { continue }
                             $j = $resp.Content | ConvertFrom-Json
-                            if ($j.service -eq 'landoc' -and $j.version -eq $expectedVersion) { $healthy = $true; break }
+                            # 必须确认「响应确实来自本次启动的进程」：
+                            # 只比 service+version 会被同版本的其它实例冒充（复审第八轮 #4）。
+                            if ($j.service -ne 'landoc' -or $j.version -ne $expectedVersion) { continue }
+                            if ($j.pid -and "$($j.pid)" -ne "$($script:startedPid)") { continue }
+                            $healthy = $true; break
                         } catch { }
                     }
                     if ($healthy) { break }

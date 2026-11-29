@@ -623,7 +623,7 @@ public static class LibraryServerBuilder
             var indexFile = Path.Combine(webRoot, "index.html");
             if (File.Exists(indexFile))
                 return Results.File(indexFile, "text/html; charset=utf-8");
-            return Results.Json(new { service = "landoc", status = "online", version = AppConstants.Version });
+            return Results.Json(new { service = "landoc", status = "online", version = AppConstants.Version, pid = Environment.ProcessId });
         });
 
         return app;
@@ -984,10 +984,21 @@ public static class LibraryServerBuilder
                     var (detMd, _, _, err) = LibraryIndex.InspectExistingIndexDb(dbPath);
                     if (err is not null)
                         return Results.Json(new { error = err }, statusCode: 400);
-                    // 目录为空，或来源未知（旧配置）时重新探测：
-                    // 复审第七轮 #5 —— 老配置的目录无法判断是自动还是手选，换库时若沿用会指错目录
-                    var sourceKnown = !string.IsNullOrWhiteSpace(incoming.MountedMarkdownDirSource);
-                    if ((string.IsNullOrEmpty(mdDir) || !sourceKnown) && !string.IsNullOrEmpty(detMd))
+                    // 重新探测的判定（复审第七轮 #5 + 第八轮 #2）：
+                    // - 目录为空：必须探测
+                    // - 来源是 Auto：允许刷新（本来就是探测来的）
+                    // - 来源未知：如果 DB 没变且已有目录，保留用户能用的旧目录，
+                    //   避免「只改库名」就把可读目录换掉（探测还可能退回到数据库父目录）
+                    var existing = host.Config.Libraries.FirstOrDefault(
+                        l => l.Id.Equals(incoming.Id, StringComparison.OrdinalIgnoreCase));
+                    var dbChanged = existing is null ||
+                        !string.Equals((existing.MountedIndexDbPath ?? "").Trim(),
+                                        (incoming.MountedIndexDbPath ?? "").Trim(),
+                                        StringComparison.OrdinalIgnoreCase);
+                    var sourceIsAuto = string.Equals(incoming.MountedMarkdownDirSource, "Auto", StringComparison.OrdinalIgnoreCase);
+                    var shouldProbe = string.IsNullOrEmpty(mdDir) || sourceIsAuto || (sourceIsAuto == false
+                        && string.IsNullOrWhiteSpace(incoming.MountedMarkdownDirSource) && dbChanged);
+                    if (shouldProbe && !string.IsNullOrEmpty(detMd))
                     {
                         incoming.MountedMarkdownDir = detMd!;
                         incoming.MountedMarkdownDirSource = "Auto";   // 服务端探测填入
@@ -1141,6 +1152,25 @@ public static class LibraryServerBuilder
                 {
                     int status = field is "role" || (!host.IsCurrentUserAdmin && field == "defaultScope") ? 403 : 400;
                     return Results.Json(new { error, field }, statusCode: status);
+                }
+
+                // 复审第八轮 #5：先把新证书验证一遍，再落盘。
+                // 否则无效配置会写进 workspace.json，下次重启没有旧监听可保底，中心直接起不来。
+                if (patch.HubCertPath is not null || patch.HubCertPassword is not null)
+                {
+                    try
+                    {
+                        var probe = WorkspaceConfig.TryLoadHubCertificate(cfg);
+                        probe?.Dispose();
+                    }
+                    catch (Exception ex)
+                    {
+                        return Results.Json(new
+                        {
+                            error = $"证书校验未通过，设置未保存：{ex.Message}",
+                            field = "hubCertPath"
+                        }, statusCode: 400);
+                    }
                 }
 
                 try
@@ -1349,7 +1379,10 @@ public static class LibraryServerBuilder
             // 多库聚合审计结果
             // 复审第六轮 #5：单库只取前 N 条，却用各库完整总数分页 → 后面的页会空白、总数也不对。
             // 这里按「实际取到的行数」作为可分页总数，宁可少报也不给出点不动的页码。
-            int fetchSize = Math.Clamp(filter.Page * filter.PageSize, 50, 200);
+            // 复审第八轮 #3：单库上限 200 会让忙碌库漏掉较新记录，也让「下一页」永远点不动。
+            // 这里把每库取数上限抬到 1000（审计是低频操作，可接受），
+            // 并额外返回 hasMore 由前端决定按钮状态。
+            int fetchSize = Math.Clamp(filter.Page * filter.PageSize, 50, 1000);
             var perLibFilter = filter with { Page = 1, PageSize = fetchSize };
             var allEvents = new List<AuditEventDto>();
             var allDenied = new List<AuditEventDto>();
@@ -1400,8 +1433,9 @@ public static class LibraryServerBuilder
                 recentEvents = pagedEvents,
                 totalCount = pageableTotal,
                 recordedTotal = totalSum,   // 各库真实总量（可能与可分页总数不同，界面可提示「仅显示最近 N 条」）
-                // 单库最多取 200 条，跨库合并后能翻到的范围受此限制（复审第七轮 #2）
-                pageableLimitReached = pageableTotal >= 200,
+                pageableLimitReached = pageableTotal >= 1000,
+                // 明确的「还有下一页」信号：比让前端用总数估算更可靠（复审第八轮 #3）
+                hasMore = page * pageSize < pageableTotal,
                 page,
                 pageSize,
                 distinctVisitors = visitorSet.OrderBy(v => v, StringComparer.OrdinalIgnoreCase).ToList(),
@@ -1439,7 +1473,7 @@ public static class LibraryServerBuilder
             }
 
             var fallbackReg = string.IsNullOrWhiteSpace(regUrl) ? host.GetShareUrl() : regUrl;
-            var localBytes = RegistryHubServerHost.BuildClientSkillZip(fallbackReg);
+            var localBytes = RegistryHubServerHost.BuildClientSkillZip(fallbackReg, host.Config.Fence.PinnedHubCertSha256);
             return Results.File(localBytes, "application/zip", "lan-lib-search.zip");
         });
 

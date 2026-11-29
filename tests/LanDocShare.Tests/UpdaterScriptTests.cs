@@ -132,4 +132,45 @@ public sealed class UpdaterScriptTests : IDisposable
             "回滚后 appDir 里必须仍有 LanDocShare.exe。输出：" + output);
         Assert.Equal(1, code);
     }
+
+    [Fact]
+    public void Startup_Failure_After_Copy_Restores_Old_Files()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Directory.CreateDirectory(_root);
+
+        var appDir = Path.Combine(_root, "app");
+        var backup = Path.Combine(_root, "backup");
+        var staging = Path.Combine(_root, "staging");
+        var zip = Path.Combine(_root, "pkg.zip");
+        var logPath = Path.Combine(_root, "update.log");
+
+        Directory.CreateDirectory(appDir);
+        // 注意：脚本会先删掉预置的 backup、再从 appDir 重新快照，
+        // 所以「旧版本」必须完整地放在 appDir 里（含 exe），不能只写进 backup。
+        File.WriteAllText(Path.Combine(appDir, "VERSION.txt"), "old-version");
+        File.WriteAllText(Path.Combine(appDir, "LanDocShare.exe"), "good-exe-placeholder");
+
+        Directory.CreateDirectory(staging);
+        File.WriteAllText(Path.Combine(staging, "VERSION.txt"), "new-version");
+        File.WriteAllText(Path.Combine(staging, "LanDocShare.exe"), "broken-not-an-exe");
+        if (File.Exists(zip)) File.Delete(zip);
+        System.IO.Compression.ZipFile.CreateFromDirectory(staging, zip);
+
+        var script = BuildScript(appDir, zip, staging, Path.Combine(appDir, "LanDocShare.exe"), logPath, backup);
+        var sp = Path.Combine(_root, "apply.ps1");
+        File.WriteAllText(sp, script, new UTF8Encoding(true));
+
+        var (code, output) = RunScript(sp);
+
+        var exePath2 = Path.Combine(appDir, "LanDocShare.exe");
+        var versionPath = Path.Combine(appDir, "VERSION.txt");
+
+        // 关键断言：覆盖后启动失败 → 必须回滚成旧内容
+        Assert.Equal("old-version", File.ReadAllText(versionPath));
+        Assert.Contains("good-exe-placeholder", File.ReadAllText(Path.Combine(appDir, "LanDocShare.exe")));
+        Assert.Equal(1, code);
+        // 日志里应能看到回滚记录
+        Assert.Contains("ROLLBACK", File.ReadAllText(logPath), StringComparison.OrdinalIgnoreCase);
+    }
 }

@@ -6,7 +6,7 @@ namespace LanDocShare.Core.Models;
 
 public static class AppConstants
 {
-    public const string Version = "1.2.12";
+    public const string Version = "1.2.13";
     public const int DefaultLibraryPort = 8766;
     public const int DefaultRegistryPort = 8767;
     public const int DefaultUdpDiscoveryPort = 48766;
@@ -368,9 +368,17 @@ public sealed class WorkspaceConfig
         if (string.IsNullOrWhiteSpace(path)) return null;
         if (!File.Exists(path))
             throw new FileNotFoundException($"登记中心证书不存在：{path}");
-        return new System.Security.Cryptography.X509Certificates.X509Certificate2(
+        var cert = new System.Security.Cryptography.X509Certificates.X509Certificate2(
             path, cfg.HubCertPassword ?? "",
             System.Security.Cryptography.X509Certificates.X509KeyStorageFlags.UserKeySet);
+        // 复审第八轮 #5：只有公钥的 PFX 能"导入成功"，但 Kestrel 启动会失败。
+        // 预检必须确认带私钥，否则保存后才在重启时炸。
+        if (!cert.HasPrivateKey)
+        {
+            cert.Dispose();
+            throw new InvalidDataException("证书不含私钥，无法用于 HTTPS 监听（请导出时勾选「导出私钥」）。");
+        }
+        return cert;
     }
 
     // 转换与 OCR 策略
@@ -463,9 +471,11 @@ public sealed class WorkspaceConfig
         {
             try
             {
-                var loaded = JsonSerializer.Deserialize<WorkspaceConfig>(File.ReadAllText(target), JsonOpts);
+                var rawJson = File.ReadAllText(target);
+                var loaded = JsonSerializer.Deserialize<WorkspaceConfig>(rawJson, JsonOpts);
                 if (loaded is not null)
                 {
+                    MigrateLegacyMarkdownDirSource(loaded, rawJson);
                     loaded.HubCertPassword = LocalSecretProtector.Unprotect(loaded.HubCertPassword);
                     loaded.LoadedFromPath = target;
                     // 升级迁移（复审第四轮 #1）：老工作区会在这里直接返回，
@@ -589,6 +599,33 @@ public sealed class WorkspaceConfig
         }
         catch { }
         return result;
+    }
+
+    /// <summary>
+    /// 老配置里只有布尔 mountedMarkdownDirAutoFilled（现已 [JsonIgnore] 不再参与反序列化）。
+    /// 复审第八轮 #2：忽略它会让「本来就是自动探测」的目录退化成「来源未知」，
+    /// 服务端重新探测可能换成别的目录（甚至退回到数据库父目录）。这里只补 true → "Auto"，
+    /// false 仍保持「未知」，交给用户动作去确认。
+    /// </summary>
+    private static void MigrateLegacyMarkdownDirSource(WorkspaceConfig cfg, string rawJson)
+    {
+        try
+        {
+            if (cfg.Libraries.Count == 0) return;
+            using var doc = JsonDocument.Parse(rawJson);
+            if (!doc.RootElement.TryGetProperty("libraries", out var arr) || arr.ValueKind != JsonValueKind.Array)
+                return;
+            int i = 0;
+            foreach (var el in arr.EnumerateArray())
+            {
+                if (i >= cfg.Libraries.Count) break;
+                var lib = cfg.Libraries[i++];
+                if (!string.IsNullOrWhiteSpace(lib.MountedMarkdownDirSource)) continue;
+                if (el.TryGetProperty("mountedMarkdownDirAutoFilled", out var flag) && flag.ValueKind == JsonValueKind.True)
+                    lib.MountedMarkdownDirSource = "Auto";
+            }
+        }
+        catch { }
     }
 
     /// <summary>

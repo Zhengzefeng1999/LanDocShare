@@ -333,6 +333,27 @@ public sealed class LibraryIndex : IDisposable
         }
     }
 
+    /// <summary>
+    /// 源数据库的「身份」：完整路径 + 文件创建时间。
+    /// 复审第八轮 #1：换挂载源时，两个库可能有完全相同的行元数据（路径/标题/大小/mtime），
+    /// 逐行 Diff 会全部判定「没变」而跳过，旧正文就留在旁路索引里，
+    /// 新词搜不到、旧词还能搜到。身份变化时必须整体重读，不能只比行元数据。
+    /// </summary>
+    private static string ComputeSourceDbIdentity(string extDbPath)
+    {
+        try
+        {
+            var full = Path.GetFullPath(extDbPath);
+            var fi = new FileInfo(full);
+            if (!fi.Exists) return "";
+            return $"{full}|{fi.CreationTimeUtc.Ticks}";
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
     private static string ComputeExternalDbSignature(string extDbPath, string mdDir)
     {
         var fullDb = Path.GetFullPath(extDbPath);
@@ -413,6 +434,13 @@ public sealed class LibraryIndex : IDisposable
             // 源 index.db 未变、但 markdown 正文被改过时，逐行的元数据 Diff（只比 db 里的 4 个字段）
             // 会认为「没变」而 skip，导致新正文永远搜不到（复审报告第 6 项）。
             // 这里单独记一份 md 目录签名，变化时强制重读正文，其余情况保持零磁盘读取的极速路径。
+            // 源库身份变化（换了 index.db，或同名文件被替换）→ 必须整体重读正文
+            var currentDbId = ComputeSourceDbIdentity(extDbPath);
+            var savedDbId = Convert.ToString(ExecuteScalar(dst, "SELECT value FROM meta WHERE key = 'mounted_src_db_id'")) ?? "";
+            bool sourceDbChanged = !string.IsNullOrEmpty(savedDbId)
+                                   && !string.IsNullOrEmpty(currentDbId)
+                                   && !string.Equals(savedDbId, currentDbId, StringComparison.OrdinalIgnoreCase);
+
             var savedMdSig = Convert.ToString(ExecuteScalar(dst, "SELECT value FROM meta WHERE key = 'mounted_md_sig'")) ?? "";
             // 首次升级到带 md 签名的版本时 savedMdSig 为空：此时只登记当前签名，不强制全量重读，
             // 否则每个老用户升级后都要把上万篇文档重读一遍（实测 14k 篇要跑十几分钟）。
@@ -479,7 +507,8 @@ public sealed class LibraryIndex : IDisposable
             }
             var obsolete = new HashSet<string>(existing.Keys, StringComparer.Ordinal);
 
-            bool bulkRebuildMode = existing.Count == 0 && srcTotal > 200;
+            // 源库换了：即便文档数量相同，也必须重建全文索引，否则旧正文的 trigram 会残留
+            bool bulkRebuildMode = (existing.Count == 0 && srcTotal > 200) || sourceDbChanged;
             if (bulkRebuildMode)
             {
                 ExecuteNonQuery(dst, "PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536; DROP TRIGGER IF EXISTS documents_ai;");
@@ -568,7 +597,7 @@ public sealed class LibraryIndex : IDisposable
                         // force=true（手动「立即刷新」）一律重读正文：
                         // 逐文件 path|size|mtime 签名抓不到「等长替换 + 保留旧时间戳」，
                         // 只有真读一遍才能保证手动刷新一定看到最新正文（复审第四轮 #6）。
-                        bool metaSame = !mdDirChanged && !force && cur.SourceMissing == 0
+                        bool metaSame = !mdDirChanged && !sourceDbChanged && !force && cur.SourceMissing == 0
                             && string.Equals(cur.Title, title, StringComparison.Ordinal)
                             && string.Equals(cur.Ext, ext, StringComparison.Ordinal)
                             && string.Equals(cur.SourcePath, srcPath, StringComparison.Ordinal)
@@ -679,6 +708,12 @@ public sealed class LibraryIndex : IDisposable
                     ExecuteNonQuery(dst,
                         "INSERT INTO meta (key, value) VALUES ('mounted_md_sig', $v) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                         ("$v", currentMdSig));
+                }
+                if (!string.IsNullOrEmpty(currentDbId))
+                {
+                    ExecuteNonQuery(dst,
+                        "INSERT INTO meta (key, value) VALUES ('mounted_src_db_id', $v) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        ("$v", currentDbId));
                 }
                 // 记录本次 FTS 已就绪的文档数，供下次热启动自愈比对
                 var finalCount = Convert.ToInt32(ExecuteScalar(dst, "SELECT COUNT(*) FROM documents") ?? 0);

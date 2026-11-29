@@ -40,6 +40,7 @@ export const AuditPanel: React.FC<{
     zeroHitTerms: { query: string; missCount: number; lastAskedAt: string }[];
     recordedTotal?: number;
     pageableLimitReached?: boolean;
+    hasMore?: boolean;
   }>({
     recentEvents: [],
     totalCount: 0,
@@ -141,7 +142,9 @@ export const AuditPanel: React.FC<{
     }
   };
 
-  const totalPages = Math.max(1, Math.ceil((data.totalCount || 0) / pageSize));
+  // 复审第八轮 #3：不再用 totalCount 估页数（后端按需取数，总数会随页变化），
+  // 改用后端明确给出的 hasMore。
+  const canGoNext = data.hasMore ?? (page * pageSize < (data.totalCount || 0));
 
   return (
     <div className="space-y-5">
@@ -399,7 +402,7 @@ export const AuditPanel: React.FC<{
         {/* 分页 */}
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500 dark:border-zinc-800">
           <span>
-            第 {page} / {totalPages} 页（每页 {pageSize} 条，当前范围 {data.totalCount} 条
+            第 {page} 页（每页 {pageSize} 条，本次范围 {data.totalCount} 条
             {data.recordedTotal && data.recordedTotal > data.totalCount
               ? `，另有 ${data.recordedTotal - data.totalCount} 条较早记录未参与分页`
               : ''}
@@ -417,8 +420,8 @@ export const AuditPanel: React.FC<{
             </button>
             <button
               type="button"
-              disabled={page >= totalPages}
-              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              disabled={!canGoNext}
+              onClick={() => setPage((p) => p + 1)}
               className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 font-medium hover:bg-slate-50 disabled:opacity-40 dark:border-zinc-700"
             >
               下一页

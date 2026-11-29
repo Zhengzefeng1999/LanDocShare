@@ -1858,7 +1858,7 @@ public static class RegistryHubServerHost
             // 跟随实际监听协议（复审第七轮 #4：原来写死 http://，中心上 HTTPS 后导出的 skill 连不上）
             var scheme = certificate is not null ? "https" : "http";
             var regUrl = string.IsNullOrWhiteSpace(host) ? $"{scheme}://127.0.0.1:{port}" : $"{scheme}://{host}";
-            var zipBytes = BuildClientSkillZip(regUrl);
+            var zipBytes = BuildClientSkillZip(regUrl, getConfig().Fence.PinnedHubCertSha256);
             return Results.File(zipBytes, "application/zip", "lan-lib-search.zip");
         });
 
@@ -1929,7 +1929,7 @@ public static class RegistryHubServerHost
         return app;
     }
 
-    public static byte[] BuildClientSkillZip(string registryUrl)
+    public static byte[] BuildClientSkillZip(string registryUrl, string? pinnedHubCertSha256 = null)
     {
         using var ms = new MemoryStream();
         using (var zf = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
@@ -1948,7 +1948,13 @@ public static class RegistryHubServerHost
                 }
             }
 
-            var cfgJson = JsonSerializer.Serialize(new { registry = registryUrl.TrimEnd('/') }, new JsonSerializerOptions { WriteIndented = true });
+            // 连带下发证书指纹，Python 客户端才能对自签名 HTTPS 中心做指纹校验（复审第八轮 #5）
+            var pinnedCert = NetworkUtils.NormalizeThumbprint(pinnedHubCertSha256);
+            var cfgJson = JsonSerializer.Serialize(new
+            {
+                registry = registryUrl.TrimEnd('/'),
+                hub_cert_sha256 = pinnedCert
+            }, new JsonSerializerOptions { WriteIndented = true });
             var cfgEntry = zf.CreateEntry("lan-lib-search/scripts/config.json");
             using (var cs = cfgEntry.Open())
             {

@@ -24,12 +24,14 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
 import re
 import sys
 import time
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -82,8 +84,49 @@ def registry_url(cfg: dict | None = None) -> str:
 
 
 # ---------------------------------------------------------------- HTTP
+def _ssl_context():
+    """按配置里的证书指纹校验自签名中心（复审第八轮 #5）。
+
+    院内部署用自签名证书，公共 CA 无法验证；直接用 CERT_NONE 等于不校验，
+    只依赖系统信任又要求每台机器都装根证书。这里优先用 config.json 的
+    hub_cert_sha256 做指纹固定，与主程序保持一致；未配置指纹时沿用系统默认校验。
+    """
+    cfg = load_config()
+    pinned = (cfg.get("hub_cert_sha256") or "").replace(":", "").replace(" ", "").lower()
+    if not pinned:
+        return None
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    # Python 的 ssl 没有 OpenSSL 那样的 verify callback，这里手工完成：
+    # 先不校验拿到对端证书，比对指纹，再自行判断。urllib 不做第二次握手，
+    # 所以这个 ctx 的校验结果就是最终结果。
+    der_holder: dict[str, bytes] = {"der": b""}
+
+    def _pin(host: str, der: bytes) -> bool:
+        return hashlib.sha256(der).hexdigest() == pinned
+
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.verify_flags = 0
+
+    # 把指纹校验挂到 socket 上：连接后立刻取证书指纹
+    original_wrap = ctx.wrap_socket
+
+    def wrap_socket(sock, *a, **kw):  # noqa: ANN001
+        ss = original_wrap(sock, *a, **kw)
+        der = ss.getpeercert(binary_form=True) or b""
+        if not _pin("", der):
+            ss.close()
+            raise ssl.SSLError("中心证书指纹不匹配（config.json 的 hub_cert_sha256）")
+        return ss
+
+    ctx.wrap_socket = wrap_socket  # type: ignore[assignment]
+    return ctx
+
 def _get_json(url: str, timeout: float = TIMEOUT) -> dict:
-    with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310 - 内网地址
+    ctx = _ssl_context() if url.lower().startswith("https://") else None
+    with urllib.request.urlopen(url, timeout=timeout, context=ctx) as resp:  # noqa: S310 - 内网地址
         return json.loads(resp.read().decode("utf-8") or "{}")
 
 

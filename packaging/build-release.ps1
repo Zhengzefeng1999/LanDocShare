@@ -58,12 +58,18 @@ Compress-Archive -Path "$pubDir\*" -DestinationPath $zipPath -Force
 $sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
 $size = (Get-Item $zipPath).Length
 $manifest = @{
-    version = "1.2.12"
+    version = "1.2.13"
     file = "LanDocShare.zip"
     sha256 = $sha
     size = $size
     released_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
     notes = @(
+        "修复：更换挂载源库后会整体重建旁路索引（此前等长文档会留在旧正文，新词搜不到）",
+        "修复：老配置的「自动探测目录」标记会正确迁移，只改库名不再把可读目录换掉",
+        "修复：审计分页改用 hasMore 信号、每库取数上限提到 1000，首页不再被禁用「下一页」",
+        "修复：更新脚本的备用端口探测也校验进程 PID，避免被同版本其它实例冒充",
+        "修复：证书预检要求带私钥，且保存前先验证——无效证书不会写进配置导致重启后中心起不来",
+        "修复：AI 助手安装包连自签名 HTTPS 中心时按指纹校验（config.json 带 hub_cert_sha256）",
         "修复：更新脚本的日志改为尽力记录，日志目录不可写不再打断升级与回滚；并加未捕获异常兜底恢复",
         "修复：就绪确认校验进程 PID，避免读到上一次残留的 .landoc-ready",
         "修复：审计多库分页按实际可取行数判断「下一页」，并显示该范围内还有多少条未参与分页",

@@ -411,10 +411,10 @@ public sealed class UpdateService
                         # 先删掉「备份里没有、但升级新增」的文件，避免新旧混装
                         $backupNames = @{}
                         Get-ChildItem -LiteralPath $backup -Recurse -File -ErrorAction SilentlyContinue |
-                            ForEach-Object { $backupNames[$_.FullName.Substring($backup.Length).TrimStart('')] = $true }
+                            ForEach-Object { $backupNames[$_.FullName.Substring($backup.Length).TrimStart([char]92)] = $true }
                         Get-ChildItem -LiteralPath $appDir -Recurse -File -ErrorAction SilentlyContinue |
                             ForEach-Object {
-                                $rel = $_.FullName.Substring($appDir.Length).TrimStart('')
+                                $rel = $_.FullName.Substring($appDir.Length).TrimStart([char]92)
                                 if (-not $backupNames.ContainsKey($rel)) {
                                     try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue } catch { }
                                 }
@@ -427,6 +427,8 @@ public sealed class UpdateService
                 } else {
                     Write-Log "No backup available, cannot rollback."
                 }
+                # 回滚后清理暂存目录：否则坏包回滚会在 updates 下留一份 14MB 残留（端到端测试发现）
+                try { if (Test-Path $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue } } catch { }
                 try { Start-Process -FilePath $exePath -WorkingDirectory $appDir } catch { }
                 exit 1
             }

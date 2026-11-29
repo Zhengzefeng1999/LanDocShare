@@ -32,6 +32,9 @@ public sealed record DiscoveredLibraryDto(
     string Department = "",
     string Scope = "");
 
+/// <summary>折叠后保留的单个来源，带自己的库标识与路径，便于逐个打开表格。</summary>
+public sealed record FederatedHitSource(string LibOwner, string LibName, string LibKey, string? LibId, string Path, string? RawPath, int TableCount);
+
 public sealed record FederatedHitDto(
     string LibOwner,
     string LibName,
@@ -49,7 +52,8 @@ public sealed record FederatedHitDto(
     string LibKey,
     string? LibId,
     string? RawPath,
-    bool IsSelf);
+    bool IsSelf,
+    IReadOnlyList<FederatedHitSource>? DuplicateSources = null);
 
 public sealed record FederatedSearchResponse(
     string Query,
@@ -919,23 +923,35 @@ public sealed class DiscoveryAndFederationService : IDisposable
         // 复审第四轮「挂载和联合检索界面」项：原来只比 标题+扩展名+文件名，
         // 会把不同项目里的同名文件（例如各项目都有的「第4章.md」）压成一条，丢掉来源。
         // 现在要求「相对路径（去掉库名前缀后）也一致」才算同一篇。
+        // 折叠键必须保留目录分隔符，否则 ab/c/draft.md 与 a/bc/draft.md 会被归一成同一个键
+        //（复审第五轮 #3：NormText 用 [\W_]+ 会把 / 一起删掉）。
+        // 这里改用「扩展名 + 原样相对路径（小写、仅统一分隔符）」，宁可少折叠也不合并错。
+        static string FoldKeyPath(string? raw)
+            => (raw ?? "").Replace(Path.DirectorySeparatorChar, '/').Replace('\\', '/').Trim().TrimStart('/').ToLowerInvariant();
+
         var deduped = new List<FederatedHitDto>();
         var seen = new Dictionary<string, (int Index, List<string> Locations)>(StringComparer.OrdinalIgnoreCase);
         foreach (var hit in allHits)
         {
-            var normalizedPath = NormText(hit.Path ?? "");
-            var docKey = normalizedPath.Length > 0
-                ? $"{NormText(hit.Ext)}|{normalizedPath}"
-                : $"{NormText(hit.Title)}|{NormText(hit.Ext)}|{NormText(Path.GetFileName(hit.Path ?? ""))}";
+            var foldedPath = FoldKeyPath(hit.Path);
+            var docKey = foldedPath.Length > 0
+                ? $"{NormText(hit.Ext)}|{foldedPath}"
+                : $"{NormText(hit.Title)}|{NormText(hit.Ext)}|{FoldKeyPath(Path.GetFileName(hit.Path ?? ""))}";
+            var src = new FederatedHitSource(hit.LibOwner, hit.LibName, hit.LibKey, hit.LibId, hit.Path, hit.RawPath, hit.TableCount);
             if (!seen.TryGetValue(docKey, out var entry))
             {
                 var locs = new List<string> { $"{hit.LibOwner}:{hit.Path}" };
                 seen[docKey] = (deduped.Count, locs);
-                deduped.Add(hit with { DuplicateLocations = locs });
+                deduped.Add(hit with { DuplicateLocations = locs, DuplicateSources = [src] });
             }
             else
             {
                 entry.Locations.Add($"{hit.LibOwner}:{hit.Path}");
+                var idx = entry.Index;
+                var existing = deduped[idx];
+                var sources = (existing.DuplicateSources ?? []).ToList();
+                sources.Add(src);
+                deduped[idx] = existing with { DuplicateLocations = entry.Locations.ToList(), DuplicateSources = sources };
             }
         }
 

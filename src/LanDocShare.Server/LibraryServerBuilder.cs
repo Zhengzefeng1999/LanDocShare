@@ -985,7 +985,10 @@ public static class LibraryServerBuilder
                     if (err is not null)
                         return Results.Json(new { error = err }, statusCode: 400);
                     if (string.IsNullOrEmpty(mdDir) && !string.IsNullOrEmpty(detMd))
+                    {
                         incoming.MountedMarkdownDir = detMd!;
+                        incoming.MountedMarkdownDirAutoFilled = true;   // 服务端探测填入
+                    }
                 }
                 if (!string.IsNullOrEmpty(incoming.MountedMarkdownDir) && !Directory.Exists(incoming.MountedMarkdownDir))
                     return Results.Json(new { error = $"指定的 Markdown 目录不存在：{incoming.MountedMarkdownDir}" }, statusCode: 400);
@@ -1137,7 +1140,13 @@ public static class LibraryServerBuilder
                     return Results.Json(new { error, field }, statusCode: status);
                 }
 
-                try { host.ApplySettings(cfg); }
+                try
+                {
+                    host.ApplySettings(cfg);
+                    // 证书路径/口令变了：立刻按新配置重建中心监听（复审第五轮 #6）
+                    if (host.Config.EnableHubServer && host.ActiveHubPort is { } hubPortNow)
+                        _ = host.EnsureHubStateAsync(true, hubPortNow, ctx.RequestAborted);
+                }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
                     return Results.Json(new { error = "工作区设置无法写入，请检查配置目录的权限与可用空间。" }, statusCode: 500);

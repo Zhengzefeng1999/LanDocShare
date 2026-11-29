@@ -521,12 +521,17 @@ export const SettingsAndFencePanel: React.FC<{
         setSaving(false);
         return;
       }
+      const certChanged = 'hubCertPath' in patch || 'hubCertPassword' in patch;
       const result = await apiFetch<{ warnings?: string[] }>('/api/v2/admin/settings', {
         method: 'POST',
         body: JSON.stringify(patch),
       });
       setSaveWarnings(result.warnings ?? []);
-      if (!result.warnings?.length) onNotify('设置已保存');
+      if (certChanged) {
+        onNotify('证书设置已保存，登记中心正在按新配置重启；如未生效请稍候查看状态');
+      } else if (!result.warnings?.length) {
+        onNotify('设置已保存');
+      }
       onRefresh();
     } catch (err) {
       const error = err instanceof ApiError ? err : new ApiError(err instanceof Error ? err.message : '保存设置失败');

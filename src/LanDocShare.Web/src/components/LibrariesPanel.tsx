@@ -39,10 +39,15 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
   const [folderInput, setFolderInput] = useState('');
   const [dbInspect, setDbInspect] = useState<{ count: number; hint: string; error: string } | null>(null);
   const [saving, setSaving] = useState(false);
+  // 「停止扫描」后要等当前批次真正退出，期间按钮显示「正在停止…」并禁用（复审第五轮 #5）
+  const [stoppingScan, setStoppingScan] = useState(false);
   const [expandedFailures, setExpandedFailures] = useState<Record<string, boolean>>({});
 
   const isAdmin = dashboard.account?.isAdmin ?? true;
   const anyBuilding = dashboard.libraries.some((l) => l.progress.phase === 'converting');
+  React.useEffect(() => {
+    if (!anyBuilding) setStoppingScan(false);
+  }, [anyBuilding]);
   const hasLibraries = dashboard.libraries.length > 0;
 
   const openNewModal = (mode: 'SourceFolders' | 'MountedIndex') => {
@@ -62,6 +67,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
       sourceFolders: [],
       mountedIndexDbPath: '',
       mountedMarkdownDir: '',
+      mountedMarkdownDirAutoFilled: false,
       enabled: true,
       scope: defaultScope,
       useCustomAccess: false,
@@ -72,6 +78,10 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
   // 记录「上一次自动探测填进来的 Markdown 路径」。
   // 换库时只有它还能被自动清掉；用户手工选的路径不动，避免误删。
   const autoFilledMdDirRef = React.useRef<string>('');
+  // 从已保存配置恢复「这个目录当初是自动探测填入的」这一事实（体现在结构体字段里）
+  const syncAutoFilledFromProfile = (profile: { mountedMarkdownDir?: string; mountedMarkdownDirAutoFilled?: boolean }) => {
+    autoFilledMdDirRef.current = profile.mountedMarkdownDirAutoFilled ? (profile.mountedMarkdownDir || '') : '';
+  };
 
   const inspectDbPath = async (dbPath: string, requestedFor?: string) => {
     if (!dbPath.trim()) {
@@ -106,7 +116,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
           const cur = prev.mountedMarkdownDir;
           if (cur && cur !== autoFilledMdDirRef.current) return prev;
           autoFilledMdDirRef.current = res.detectedMarkdownDir;
-          return { ...prev, mountedMarkdownDir: res.detectedMarkdownDir };
+          return { ...prev, mountedMarkdownDir: res.detectedMarkdownDir, mountedMarkdownDirAutoFilled: true };
         });
       }
     } catch (err: any) {
@@ -136,6 +146,9 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
               ...prev,
               mountedIndexDbPath: picked,
               mountedMarkdownDir: prev.mountedMarkdownDir && prev.mountedMarkdownDir !== prevAuto ? prev.mountedMarkdownDir : '',
+              mountedMarkdownDirAutoFilled: prev.mountedMarkdownDir && prev.mountedMarkdownDir !== prevAuto
+                ? !!prev.mountedMarkdownDirAutoFilled
+                : false,
             }
           : null
       );
@@ -147,7 +160,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     const picked = await pickNativePath('folder', '选择对应的 markdown 文件夹');
     if (picked && editing) {
       autoFilledMdDirRef.current = ''; // 用户手工指定，后续换库不再自动覆盖
-      setEditing({ ...editing, mountedMarkdownDir: picked });
+      setEditing({ ...editing, mountedMarkdownDir: picked, mountedMarkdownDirAutoFilled: false });
     }
   };
 
@@ -175,15 +188,17 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
   };
 
   const toggleScan = async (action: 'start' | 'stop') => {
+    if (action === 'stop') setStoppingScan(true);
     try {
       await apiFetch('/api/v2/admin/libraries/scan', {
         method: 'POST',
         body: JSON.stringify({ action }),
       });
-      onNotify(action === 'stop' ? '已请求停止扫描' : '已触发立即增量扫描');
+      onNotify(action === 'stop' ? '正在停止：当前批次结束后生效，已建好的索引不受影响' : '已触发立即增量扫描');
       onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '更改扫描状态失败');
+      setStoppingScan(false);
     }
   };
 
@@ -263,6 +278,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
           <button
             type="button"
             onClick={() => toggleScan(anyBuilding ? 'stop' : 'start')}
+            disabled={stoppingScan}
             className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition ${
               anyBuilding
                 ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
@@ -270,7 +286,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
             }`}
           >
             {anyBuilding ? <Square className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />}
-            {anyBuilding ? '停止扫描' : '立即扫描更新'}
+            {stoppingScan ? '正在停止…' : anyBuilding ? '停止扫描' : '立即扫描更新'}
           </button>
           )}
         </div>
@@ -325,6 +341,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                     type="button"
                     onClick={() => {
                       setDbInspect(null);
+                      syncAutoFilledFromProfile(profile);
                       setEditing({ ...profile });
                     }}
                     className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-200"
@@ -522,13 +539,12 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                           const nextDb = e.target.value;
                           const prevAuto = autoFilledMdDirRef.current;
                           if (nextDb !== editing.mountedIndexDbPath) autoFilledMdDirRef.current = '';
+                          const keepMd = editing.mountedMarkdownDir && editing.mountedMarkdownDir !== prevAuto;
                           setEditing({
                             ...editing,
                             mountedIndexDbPath: nextDb,
-                            mountedMarkdownDir:
-                              editing.mountedMarkdownDir && editing.mountedMarkdownDir !== prevAuto
-                                ? editing.mountedMarkdownDir
-                                : '',
+                            mountedMarkdownDir: keepMd ? editing.mountedMarkdownDir : '',
+                            mountedMarkdownDirAutoFilled: keepMd ? !!editing.mountedMarkdownDirAutoFilled : false,
                           });
                         }}
                         onBlur={(e) => inspectDbPath(e.target.value, e.target.value)}

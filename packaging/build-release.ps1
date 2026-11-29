@@ -58,12 +58,22 @@ Compress-Archive -Path "$pubDir\*" -DestinationPath $zipPath -Force
 $sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
 $size = (Get-Item $zipPath).Length
 $manifest = @{
-    version = "1.2.2"
+    version = "1.2.3"
     file = "LanDocShare.zip"
     sha256 = $sha
     size = $size
     released_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
     notes = @(
+        "修复：一键更新脚本的端口变量笔误（`$port` 未赋值）导致健康检查永远失败、正常启动也被回滚",
+        "修复：一键更新的目标版本改用发布清单里的版本，不再拿当前运行版本比对",
+        "修复：更新脚本统一恢复出口，解包/拷贝/启动/健康检查任一失败都会回滚并清理新增文件",
+        "修复：新进程启动后写 .landoc-ready（版本+实际监听地址），更新脚本据此确认就绪，不再猜端口",
+        "修复：纯 Markdown 挂载的「立即刷新」也会重读正文（等长替换+保留时间戳此前漏检）",
+        "修复：联合检索折叠键保留目录分隔符，不再把 ab/c/draft.md 与 a/bc/draft.md 误并为同一篇；折叠来源可逐个打开表格",
+        "修复：Markdown 目录「自动探测」来源随配置持久化，换库后不再保留旧目录",
+        "修复：「停止扫描」对进行中的大型挂载生效，界面显示「正在停止…」，且保留上一次完整索引",
+        "修复：同端口保存证书后会重建中心监听；独立 --registry 入口也按配置加载证书",
+        "修复：README 与 package.json 的 Node 版本要求改为 20+",
         "安全：中心证书口令改为 DPAPI 加密存盘（换机器/换用户解不开，不会再明文躺在 workspace.json）",
         "修复：主备中心花名册版本跨中心递增，不再出现「同版本不同内容」互相替换；快照超过 7 天自动拒收",
         "修复：联合检索不再按文件名把不同项目的同名文档压成一条，折叠时列出全部来源",

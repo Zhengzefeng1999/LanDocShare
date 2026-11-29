@@ -46,7 +46,7 @@ dotnet run --project src/LanDocShare.Desktop
 powershell -ExecutionPolicy Bypass -File packaging/build-release.ps1
 ```
 
-需要 .NET 8 SDK、Node 18+。
+需要 .NET 8 SDK、Node 20+（前端依赖 vite 6 / @tailwindcss/vite 4 要求 Node 20 及以上）。
 
 技术栈：ASP.NET Core + React/Vite + SQLite FTS5 + WebView2，Windows x64。
 

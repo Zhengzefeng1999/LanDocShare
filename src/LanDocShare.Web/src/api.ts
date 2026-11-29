@@ -115,6 +115,8 @@ export interface LibraryProfile {
   sourceFolders: string[];
   mountedIndexDbPath: string;
   mountedMarkdownDir: string;
+  /** 当前 Markdown 目录是否由系统探测自动填入（换库时允许被清空/重探） */
+  mountedMarkdownDirAutoFilled?: boolean;
   enabled: boolean;
   scope: 'Department' | 'LocalOnly';
   useCustomAccess: boolean;

@@ -248,7 +248,8 @@ public sealed class LibraryIndex : IDisposable
             Interlocked.Increment(ref _mountedSourceVersion);
     }
 
-    public int RefreshMountedLibrary(Action<int, int, string>? onProgress = null, bool force = true)
+    public int RefreshMountedLibrary(Action<int, int, string>? onProgress = null, bool force = true,
+        CancellationToken ct = default)
     {
         if (Profile.Mode != LibraryMode.MountedIndex || _disposed) return 0;
         if (IsReadOnlyDirectTrigramMount) return Stats(includeWithdrawn: true);
@@ -262,8 +263,8 @@ public sealed class LibraryIndex : IDisposable
             try
             {
                 var count = string.IsNullOrEmpty(extDb)
-                    ? SyncMarkdownDirectoryOnly(MarkdownRootDir)
-                    : SyncFromExternalDbAndMarkdown(extDb, MarkdownRootDir, onProgress, force);
+                    ? SyncMarkdownDirectoryOnly(MarkdownRootDir, force)
+                    : SyncFromExternalDbAndMarkdown(extDb, MarkdownRootDir, onProgress, force, ct);
                 Interlocked.Exchange(ref _validatedMountVersion, sourceVersion);
                 _lastMountedSyncTick = Environment.TickCount64;
                 _mountedSnapshotReady = true;
@@ -273,6 +274,17 @@ public sealed class LibraryIndex : IDisposable
                     ? $"Markdown 目录直挂（已索引 {count} 篇）"
                     : $"无损旁路挂载（已就绪 {count} 篇，原 index.db 保持只读）";
                 return count;
+            }
+            catch (OperationCanceledException)
+            {
+                // 用户主动「停止扫描」：事务已回滚，库内容仍是上一次完整结果。
+                // 这里把快照重新标为有效，避免界面把已建好的索引显示成 0 篇
+                //（复审第五轮 #5：取消不应让库变成「半成品」或不可读）。
+                Interlocked.Exchange(ref _validatedMountVersion, Interlocked.Read(ref _mountedSourceVersion));
+                _mountedSnapshotReady = true;
+                NeedsInitialMountSync = true;
+                MountStatusNote = "本次挂载同步已停止（保留上一次完整索引，可重新开始）";
+                throw;
             }
             catch (Exception ex) when (ex is IOException or SqliteException or InvalidDataException or UnauthorizedAccessException)
             {
@@ -384,7 +396,8 @@ public sealed class LibraryIndex : IDisposable
         catch { }
     }
 
-    private int SyncFromExternalDbAndMarkdown(string extDbPath, string mdDir, Action<int, int, string>? onProgress = null, bool force = false)
+    private int SyncFromExternalDbAndMarkdown(string extDbPath, string mdDir, Action<int, int, string>? onProgress = null,
+        bool force = false, CancellationToken ct = default)
     {
         lock (_writeLock)
         {
@@ -616,7 +629,12 @@ public sealed class LibraryIndex : IDisposable
                     insCmd.ExecuteNonQuery();
 
                     if (scanned % 400 == 0)
+                    {
+                        // 「停止扫描」要能在大型挂载进行中生效（复审第五轮 #5）。
+                        // 取消时抛出去，由上层保持上一次完整索引（事务未提交）。
+                        ct.ThrowIfCancellationRequested();
                         onProgress?.Invoke(scanned, srcTotal, rel);
+                    }
                 }
                 DeleteObsoleteMountedDocuments(dst, tx, obsolete);
                 // 关键（复审第四轮 #5）：事务提交前先把「FTS 未就绪」写进同一事务。
@@ -683,14 +701,17 @@ public sealed class LibraryIndex : IDisposable
         }
     }
 
-    private int SyncMarkdownDirectoryOnly(string mdDir)
+    private int SyncMarkdownDirectoryOnly(string mdDir, bool force = false)
     {
         if (string.IsNullOrWhiteSpace(mdDir) || !Directory.Exists(mdDir))
             throw new DirectoryNotFoundException("Markdown 目录不可访问。");
         lock (_writeLock)
         {
             using var dst = OpenPrimaryConnection(readOnly: false);
-            SyncMarkdownFiles(dst, mdDir, _mountedSnapshotReady);
+            // 手动「立即刷新」(force=true) 必须真正重读正文：
+            // 纯 Markdown 模式只比 大小 + 秒级 mtime，等长替换+保留时间戳会永久漏掉
+            // （复审第五轮 #2）。增量按 _mountedSnapshotReady && !force 才算数。
+            SyncMarkdownFiles(dst, mdDir, _mountedSnapshotReady && !force);
             return Convert.ToInt32(ExecuteScalar(dst, "SELECT COUNT(*) FROM documents") ?? 0);
         }
     }

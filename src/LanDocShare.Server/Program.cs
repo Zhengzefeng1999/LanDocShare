@@ -1,4 +1,4 @@
-using LanDocShare.Core.Models;
+﻿using LanDocShare.Core.Models;
 using LanDocShare.Core.Security;
 using LanDocShare.Server;
 
@@ -15,8 +15,10 @@ if (args.Contains("--registry", StringComparer.OrdinalIgnoreCase))
     var cfg = WorkspaceConfig.LoadOrCreate();
     var id = NodeIdentityStore.LoadOrCreate();
     var store = new RegistryHubStore(Path.Combine(WorkspaceConfig.DefaultAppDataDir(), "hub"), id);
-    var hubApp = RegistryHubServerHost.BuildHubApp(store, () => cfg, port);
-    Console.WriteLine($"[LanDocShare Hub] 院内登记中心运行于 http://0.0.0.0:{port}/ (Ctrl+C 退出)");
+    // 与内嵌中心共用同一套证书加载规则（复审第五轮 #6）
+    var hubCert = WorkspaceConfig.TryLoadHubCertificate(cfg);
+    var hubApp = RegistryHubServerHost.BuildHubApp(store, () => cfg, port, hubCert);
+    Console.WriteLine($"[LanDocShare Hub] 院内登记中心运行于 {(hubCert is null ? "http" : "https")}://0.0.0.0:{port}/ (Ctrl+C 退出)");
     await hubApp.RunAsync();
     return;
 }

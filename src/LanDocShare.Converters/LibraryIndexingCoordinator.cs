@@ -149,7 +149,11 @@ public sealed class LibraryIndexingCoordinator : IDisposable
     {
         _forceImmediateRun = false;
         _abortCurrentRun = true;
+        // 让正在跑的挂载同步立刻收到取消信号（复审第五轮 #5）
+        try { _abortCts?.Cancel(); } catch { }
     }
+
+    private CancellationTokenSource? _abortCts;
 
     public static (string? ConflictMessage, List<string> DuplicateNames) CheckDuplicateTopFolders(IEnumerable<string> folders)
     {
@@ -363,10 +367,15 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                 if (!cfg.Paused)
                 {
                     // 1) 挂载已有知识库（MountedIndex）无需启动 Office/OCR，不受“空闲转换”限制，启动后立即在后台增量同步
+                    _abortCts?.Dispose();
+                    _abortCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    var mountToken = _abortCts.Token;
                     foreach (var (_, idx) in _indices)
                     {
                         if (_abortCurrentRun || ct.IsCancellationRequested) break;
                         if (idx.Profile.Mode != LibraryMode.MountedIndex) continue;
+                        try
+                        {
                         idx.RefreshMountedLibrary((done, total, curRel) =>
                         {
                             _progress[idx.Profile.Id] = new LibraryRuntimeProgress(
@@ -384,7 +393,14 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                                 curRel,
                                 $"正在无损同步已有知识库索引（{done}/{total}，原 index.db 0 改动）…");
                             StateChanged?.Invoke();
-                        }, force: forced);
+                        }, force: forced, ct: mountToken);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            // 用户点了「停止扫描」：保留上一次完整索引，本轮结果整体丢弃
+                            LastScanError = "已停止本次挂载同步";
+                            break;
+                        }
                         RefreshSnapshotForLibrary(idx);
                         StateChanged?.Invoke();
                     }

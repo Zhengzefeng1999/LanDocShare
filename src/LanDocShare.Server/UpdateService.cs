@@ -280,7 +280,15 @@ public sealed class UpdateService
             // 升级前把当前目录整体快照到这个备份目录，失败可直接回滚
             var backupDir = Path.Combine(updatesDir, $"backup-{AppConstants.Version}-{DateTime.Now:yyyyMMddHHmmss}");
             var logPath = Path.Combine(updatesDir, "update.log");
-            var script = BuildUpdaterScript(Environment.ProcessId, zipPath, stagingDir, appDir, exePath, logPath, backupDir);
+            // 目标版本必须来自「已通过签名校验的发布清单」，不能用当前运行版本（复审第五轮 #1）
+            var targetVersion = manifest.Version;
+            // 端口从当前配置的实际监听推断，避免自定义端口被漏掉
+            var probeCfg = _getConfig();
+            var probePorts = new List<int> { probeCfg.Port };
+            if (probeCfg.HubPort > 0) probePorts.Add(probeCfg.HubPort);
+            foreach (var extra in new[] { 8766, 8767 }) if (!probePorts.Contains(extra)) probePorts.Add(extra);
+            var script = BuildUpdaterScript(Environment.ProcessId, zipPath, stagingDir, appDir, exePath, logPath, backupDir,
+                targetVersion, probePorts);
             await File.WriteAllTextAsync(scriptPath, script, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true), ct);
 
             var psi = new System.Diagnostics.ProcessStartInfo
@@ -355,9 +363,11 @@ public sealed class UpdateService
         return list;
     }
 
-    private static string BuildUpdaterScript(int pid, string zipPath, string stagingDir, string appDir, string exePath, string logPath, string backupDir)
+    private static string BuildUpdaterScript(int pid, string zipPath, string stagingDir, string appDir, string exePath,
+        string logPath, string backupDir, string targetVersion, IReadOnlyList<int> probePorts)
     {
         static string Esc(string s) => s.Replace("'", "''");
+        var portsLiteral = "@(" + string.Join(",", probePorts.Distinct()) + ")";
         return $$"""
             $ErrorActionPreference = 'Stop'
             $targetPid = {{pid}}
@@ -366,6 +376,8 @@ public sealed class UpdateService
             $appDir = '{{Esc(appDir)}}'
             $exePath = '{{Esc(exePath)}}'
             $logPath = '{{Esc(logPath)}}'
+            $targetVersion = '{{Esc(targetVersion)}}'
+            $probePorts = {{portsLiteral}}
 
             function Write-Log($msg) {
                 Add-Content -Path $logPath -Value ("[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] " + $msg) -Encoding UTF8
@@ -383,24 +395,57 @@ public sealed class UpdateService
                 Start-Sleep -Seconds 1
             }
 
-            if (Test-Path $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
-            Expand-Archive -LiteralPath $zipPath -DestinationPath $staging -Force
-            if (-not (Test-Path (Join-Path $staging 'LanDocShare.exe'))) {
-                Write-Log "Staging missing LanDocShare.exe, abort."
-                Start-Process -FilePath $exePath -WorkingDirectory $appDir
+            # 统一恢复出口：无论解包/复制/启动在哪一步失败，都回到旧版本
+            $backup = '{{Esc(backupDir)}}'
+            function Restore-Previous([string]$reason) {
+                Write-Log ("ROLLBACK: " + $reason)
+                try { Get-Process -Name LanDocShare -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue } catch {}
+                Start-Sleep -Seconds 2
+                if (Test-Path $backup) {
+                    try {
+                        # 先删掉「备份里没有、但升级新增」的文件，避免新旧混装
+                        $backupNames = @{}
+                        Get-ChildItem -LiteralPath $backup -Recurse -File -ErrorAction SilentlyContinue |
+                            ForEach-Object { $backupNames[$_.FullName.Substring($backup.Length).TrimStart('')] = $true }
+                        Get-ChildItem -LiteralPath $appDir -Recurse -File -ErrorAction SilentlyContinue |
+                            ForEach-Object {
+                                $rel = $_.FullName.Substring($appDir.Length).TrimStart('')
+                                if (-not $backupNames.ContainsKey($rel)) {
+                                    try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue } catch { }
+                                }
+                            }
+                        Copy-Item -Path (Join-Path $backup '*') -Destination $appDir -Recurse -Force
+                        Write-Log "Rollback done."
+                    } catch {
+                        Write-Log ("Rollback failed: " + $_.Exception.Message)
+                    }
+                } else {
+                    Write-Log "No backup available, cannot rollback."
+                }
+                try { Start-Process -FilePath $exePath -WorkingDirectory $appDir } catch { }
                 exit 1
             }
 
-            # 先整体快照当前版本，失败可回滚（复审报告发布项 1）
-            $backup = '{{Esc(backupDir)}}'
+            try {
+                if (Test-Path $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
+                Expand-Archive -LiteralPath $zipPath -DestinationPath $staging -Force
+            } catch {
+                Restore-Previous ("解包失败: " + $_.Exception.Message)
+            }
+            if (-not (Test-Path (Join-Path $staging 'LanDocShare.exe'))) {
+                Restore-Previous "解包结果缺少 LanDocShare.exe"
+            }
+
+            # 先整体快照当前版本，失败可回滚
             if (Test-Path $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
             New-Item -ItemType Directory -Force -Path $backup | Out-Null
             try {
                 Copy-Item -Path (Join-Path $appDir '*') -Destination $backup -Recurse -Force
                 Write-Log "Snapshot current version to $backup"
             } catch {
-                Write-Log "Snapshot failed: $($_.Exception.Message). Aborting update."
-                Start-Process -FilePath $exePath -WorkingDirectory $appDir
+                # 连快照都做不了：什么都没改，直接启动旧版本即可
+                Write-Log "Snapshot failed: $($_.Exception.Message). Aborting update (nothing changed)."
+                try { Start-Process -FilePath $exePath -WorkingDirectory $appDir } catch { }
                 exit 1
             }
 
@@ -418,30 +463,34 @@ public sealed class UpdateService
                 }
             }
             if ($copyFailed) {
-                Write-Log "Copy failed, rolling back from snapshot."
-                try {
-                    Copy-Item -Path (Join-Path $backup '*') -Destination $appDir -Recurse -Force
-                    Write-Log "Rollback done."
-                } catch {
-                    Write-Log "Rollback failed: $($_.Exception.Message)"
-                }
-                Start-Process -FilePath $exePath -WorkingDirectory $appDir
-                exit 1
+                Restore-Previous "拷贝新版本文件失败"
             }
 
             Write-Log "Files copied. Starting new version for health check..."
             $proc = Start-Process -FilePath $exePath -WorkingDirectory $appDir -PassThru
             $healthy = $false
-            # 健康判定只看「进程活着 + 端口上返回的是本产品的 /api/health 且版本号匹配」。
-            # 复审第四轮 #7：写死 8766 会在自定义端口 / 端口冲突后换端口 / HTTPS 单独回环端口时
-            # 把正常启动误判为失败，也可能被占用该端口的其它服务蒙混过关。
-            $expectedVersion = '{{Esc(AppConstants.Version)}}'
-            $probePorts = @()
-            if ($env:LANDOC_PROBE_PORTS) { $probePorts = $env:LANDOC_PROBE_PORTS.Split(',') }
-            if ($probePorts.Count -eq 0) { $probePorts = @(8766, 8767, 8768, 8769) }
+            # 健康判定优先读「新进程自己写的就绪文件」（含真实监听地址），
+            # 读不到再退回候选端口探测 —— 自定义端口/端口冲突换端口都能覆盖。
+            $expectedVersion = $targetVersion
+            $readyFile = Join-Path $appDir '.landoc-ready'
+            try { if (Test-Path $readyFile) { Remove-Item -LiteralPath $readyFile -Force } } catch { }
             for ($i = 0; $i -lt 40; $i++) {
                 Start-Sleep -Seconds 1
                 if ($proc.HasExited) { break }
+
+                if (Test-Path $readyFile) {
+                    try {
+                        $info = Get-Content -LiteralPath $readyFile -Raw | ConvertFrom-Json
+                        if ($info.version -eq $expectedVersion -and $info.url) {
+                            try {
+                                $rj = Invoke-WebRequest -Uri ($info.url.TrimEnd('/') + '/api/health') -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
+                                $jj = $rj.Content | ConvertFrom-Json
+                                if ($jj.service -eq 'landoc' -and $jj.version -eq $expectedVersion) { $healthy = $true; break }
+                            } catch { }
+                        }
+                    } catch { }
+                }
+
                 foreach ($p in $probePorts) {
                     foreach ($scheme in @('http','https')) {
                         try {
@@ -450,7 +499,7 @@ public sealed class UpdateService
                                 [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
                                 [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
                             }
-                            $resp = Invoke-WebRequest -Uri "$($scheme)://127.0.0.1:$($port)/api/health" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+                            $resp = Invoke-WebRequest -Uri "$($scheme)://127.0.0.1:$($p)/api/health" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
                             if ($resp.StatusCode -ne 200) { continue }
                             $j = $resp.Content | ConvertFrom-Json
                             if ($j.service -eq 'landoc' -and $j.version -eq $expectedVersion) { $healthy = $true; break }
@@ -462,29 +511,8 @@ public sealed class UpdateService
             }
 
             if (-not $healthy) {
-                Write-Log "Health check failed, rolling back to previous version."
                 try { if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } } catch {}
-                Start-Sleep -Seconds 2
-                try {
-                    # 先删掉「备份里没有、但升级新增」的文件，避免新旧混装
-                    $backupNames = @{}
-                    Get-ChildItem -LiteralPath $backup -Recurse -File -ErrorAction SilentlyContinue |
-                        ForEach-Object { $backupNames[$_.FullName.Substring($backup.Length).TrimStart('\')] = $true }
-                    Get-ChildItem -LiteralPath $appDir -Recurse -File -ErrorAction SilentlyContinue |
-                        ForEach-Object {
-                            $rel = $_.FullName.Substring($appDir.Length).TrimStart('\')
-                            if (-not $backupNames.ContainsKey($rel)) {
-                                try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue } catch { }
-                            }
-                        }
-                    Copy-Item -Path (Join-Path $backup '*') -Destination $appDir -Recurse -Force
-                    Write-Log "Rollback done, relaunching previous version."
-                } catch {
-                    Write-Log "Rollback failed: $($_.Exception.Message)"
-                }
-                Start-Process -FilePath $exePath -WorkingDirectory $appDir
-                try { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue } catch {}
-                exit 1
+                Restore-Previous "新版本健康检查未通过（目标 $expectedVersion）"
             }
 
             Write-Log "Update verified healthy. Snapshot kept at $backup"

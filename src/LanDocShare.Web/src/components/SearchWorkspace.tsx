@@ -69,6 +69,15 @@ interface FederatedHit {
   tableCount: number;
   normalizedRank: number;
   duplicateLocations: string[];
+  duplicateSources?: {
+    libOwner: string;
+    libName: string;
+    libKey: string;
+    libId?: string;
+    path: string;
+    rawPath?: string;
+    tableCount: number;
+  }[];
 }
 
 const EXT_COLORS: Record<string, string> = {
@@ -901,10 +910,31 @@ export const SearchWorkspace: React.FC<Props> = ({
                       <div className="mt-0.5 break-all font-mono text-xs text-slate-500 dark:text-zinc-400">
                         {hit.libName} · {hit.path}
                       </div>
-                      {hit.duplicateLocations && hit.duplicateLocations.length > 1 && (
-                        <ul className="mt-1 space-y-0.5 text-[11px] text-slate-400 dark:text-zinc-500">
-                          {hit.duplicateLocations.map((loc) => (
-                            <li key={loc} className="break-all">· {loc}</li>
+                      {hit.duplicateSources && hit.duplicateSources.length > 1 && (
+                        <ul className="mt-1.5 space-y-1 border-l-2 border-slate-200 pl-2.5 text-[11px] dark:border-zinc-700">
+                          {hit.duplicateSources.map((src) => (
+                            <li key={`${src.libKey}|${src.path}`} className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-slate-500 dark:text-zinc-400">{src.libOwner}</span>
+                              <span className="break-all font-mono text-slate-400 dark:text-zinc-500">{src.path}</span>
+                              {src.tableCount !== 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setDrawer({
+                                      open: true,
+                                      title: hit.title,
+                                      path: src.path,
+                                      rawPath: src.rawPath,
+                                      libId: src.libId,
+                                      libKey: src.libKey === hit.libKey && hit.isSelf ? undefined : src.libKey,
+                                    })
+                                  }
+                                  className="rounded border border-blue-200 px-1.5 py-0.5 text-blue-700 hover:bg-blue-50 dark:border-blue-900 dark:text-blue-300"
+                                >
+                                  表格
+                                </button>
+                              )}
+                            </li>
                           ))}
                         </ul>
                       )}

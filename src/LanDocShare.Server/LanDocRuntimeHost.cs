@@ -34,6 +34,13 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
     /// </summary>
     public X509Certificate2? HubCertificate { get; private set; }
     public bool HubUsesHttps => HubCertificate is not null;
+    /// <summary>当前中心监听协议是否与配置期望一致（配了证书就应该是 HTTPS）。</summary>
+    private bool HubHttpsMatchesConfig()
+    {
+        var wantHttps = !string.IsNullOrWhiteSpace(Config.HubCertPath);
+        return HubUsesHttps == wantHttps;
+    }
+
     /// <summary>登记中心证书加载失败的原因（界面可提示，避免「配了证书却还是 HTTP」无从排查）。</summary>
     public string HubCertError { get; private set; } = "";
 
@@ -478,6 +485,31 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
         }
 
         RuntimeStatusChanged?.Invoke();
+        WriteReadyMarker();
+    }
+
+    /// <summary>
+    /// 启动就绪后往安装目录写一份 .landoc-ready（版本 + 实际监听地址）。
+    /// 一键更新脚本据此判断「新版本是否真的起来了」，不必再猜端口
+    /// （复审第五轮 #1：固定候选端口会漏掉自定义端口）。
+    /// </summary>
+    private void WriteReadyMarker()
+    {
+        try
+        {
+            var url = GetShareUrl();
+            if (string.IsNullOrWhiteSpace(url)) return;
+            var path = Path.Combine(AppContext.BaseDirectory, ".landoc-ready");
+            var json = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                version = AppConstants.Version,
+                url,
+                hubUrl = ActiveHubPort is { } hp ? $"{(HubUsesHttps ? "https" : "http")}://127.0.0.1:{hp}" : "",
+                at = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
+            });
+            File.WriteAllText(path, json, new System.Text.UTF8Encoding(false));
+        }
+        catch { }
     }
 
     public async Task EnsureHubStateAsync(bool enable, int port, CancellationToken ct = default)
@@ -501,7 +533,9 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                 return;
             }
 
-            if (_hubApp is not null && ActiveHubPort == port)
+            // 复审第五轮 #6：配置里指定了证书但当前跑的还是 HTTP（或反过来），
+            // 不能因为端口没变就直接 return，否则「保存证书后不生效」。
+            if (_hubApp is not null && ActiveHubPort == port && HubHttpsMatchesConfig())
                 return;
 
             _hubSyncCts?.Cancel();
@@ -516,6 +550,10 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
 
             try
             {
+                // 配置里换了证书路径/口令 → 丢弃旧证书重新加载
+                if (HubCertificate is not null && !HubHttpsMatchesConfig())
+                    HubCertificate = null;
+
                 if (HubCertificate is null)
                 {
                     // 只读配置：开机自启由 Explorer 拉起时进程环境可能还没带上环境变量，

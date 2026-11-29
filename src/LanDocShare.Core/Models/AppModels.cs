@@ -6,7 +6,7 @@ namespace LanDocShare.Core.Models;
 
 public static class AppConstants
 {
-    public const string Version = "1.2.2";
+    public const string Version = "1.2.3";
     public const int DefaultLibraryPort = 8766;
     public const int DefaultRegistryPort = 8767;
     public const int DefaultUdpDiscoveryPort = 48766;
@@ -296,6 +296,13 @@ public sealed class LibraryProfile
     /// <summary>MountedIndex 模式下已有的 markdown / md 文件夹路径</summary>
     public string MountedMarkdownDir { get; set; } = "";
 
+    /// <summary>
+    /// 当前 MountedMarkdownDir 是否是系统「探测 index.db 自动填入」的（而不是用户手选）。
+    /// 换库时只有自动填入的才允许被清掉/重探；来源随配置持久化，
+    /// 否则重开应用后这条信息丢失，已保存挂载的自动目录会被误当成手动指定值（复审第五轮 #4）。
+    /// </summary>
+    public bool MountedMarkdownDirAutoFilled { get; set; } = false;
+
     public bool Enabled { get; set; } = true;
     public ShareScope Scope { get; set; } = ShareScope.Department;
 
@@ -336,6 +343,21 @@ public sealed class WorkspaceConfig
     /// </summary>
     public string HubCertPath { get; set; } = "";
     public string HubCertPassword { get; set; } = "";
+
+    /// <summary>
+    /// 按配置加载中心 HTTPS 证书；路径为空返回 null（走 HTTP）；路径存在但加载失败抛异常。
+    /// 独立 --registry 入口与内嵌中心共用这一份逻辑（复审第五轮 #6）。
+    /// </summary>
+    public static System.Security.Cryptography.X509Certificates.X509Certificate2? TryLoadHubCertificate(WorkspaceConfig cfg)
+    {
+        var path = (cfg.HubCertPath ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        if (!File.Exists(path))
+            throw new FileNotFoundException($"登记中心证书不存在：{path}");
+        return new System.Security.Cryptography.X509Certificates.X509Certificate2(
+            path, cfg.HubCertPassword ?? "",
+            System.Security.Cryptography.X509Certificates.X509KeyStorageFlags.UserKeySet);
+    }
 
     // 转换与 OCR 策略
     public bool OcrScannedPdfs { get; set; } = true;

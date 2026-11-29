@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Net;
+using System.Security.Cryptography;
+using System.Text;
 using System.Security.Cryptography.X509Certificates;
 using LanDocShare.Converters;
 using LanDocShare.Core.Discovery;
@@ -694,18 +696,21 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
     public static bool RevealOrOpenLocalPath(string fullPath, bool revealInExplorer)
     {
         if (string.IsNullOrWhiteSpace(fullPath)) return false;
+        // 复审第十轮 T12：路径里含引号/换行时 explorer 参数拼接会被拆开（参数注入），直接拒绝；
+        // 参数改走 ArgumentList，不再手工拼引号
+        if (fullPath.IndexOfAny(['"', '\r', '\n']) >= 0) return false;
         try
         {
             if (revealInExplorer)
             {
                 if (File.Exists(fullPath))
                 {
-                    Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{fullPath}\"") { UseShellExecute = true });
+                    using var _ = Process.Start(new ProcessStartInfo("explorer.exe") { UseShellExecute = true, ArgumentList = { "/select,", fullPath } });
                     return true;
                 }
                 if (Directory.Exists(fullPath))
                 {
-                    Process.Start(new ProcessStartInfo("explorer.exe", $"\"{fullPath}\"") { UseShellExecute = true });
+                    using var _ = Process.Start(new ProcessStartInfo("explorer.exe") { UseShellExecute = true, ArgumentList = { fullPath } });
                     return true;
                 }
                 return false;
@@ -748,16 +753,49 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             try
             {
                 // 1) 桥接另一个（协同/备用）中心的在线知识库目录，兼容 snake_case 与 camelCase
-                var rawLibs = await HubSyncHttp().GetStringAsync($"{peerUrl}/libraries", ct);
-                using var doc = System.Text.Json.JsonDocument.Parse(rawLibs);
-                if (doc.RootElement.TryGetProperty("libraries", out var arr) && arr.ValueKind == System.Text.Json.JsonValueKind.Array)
+                // 复审 A-2：对端响应带签名头（X-LanDoc-Device/Ts/Sig/Nonce）时必须用受信任的对端中心公钥验签，
+                // 验不过整批丢弃；老对端不带签名 → 保持现状合并，但记录「未签名桥接」并按允许网段过滤条目。
+                using var libReq = new HttpRequestMessage(HttpMethod.Get, $"{peerUrl}/libraries");
+                using var libResp = await HubSyncHttp().SendAsync(libReq, ct);
+                if (!libResp.IsSuccessStatusCode)
                 {
-                    var items = ParsePeerHubLibraries(arr);
-                    if (items.Count > 0)
-                        HubStore.MergePeerHubLibraries(items, selfIp, localPort);
+                    LastPeerBridgeNote = $"对端 {peerUrl} /libraries 返回 HTTP {(int)libResp.StatusCode}";
+                }
+                else
+                {
+                    var body = await libResp.Content.ReadAsByteArrayAsync(ct);
+                    var respHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var h in libResp.Headers) respHeaders[h.Key] = string.Join(",", h.Value);
+                    bool merged = false;
+                    if (respHeaders.ContainsKey("X-LanDoc-Sig"))
+                    {
+                        var trustedKeys = new List<string>();
+                        if (Config.TrustedPeerHubPublicKeys is { Count: > 0 })
+                            trustedKeys.AddRange(Config.TrustedPeerHubPublicKeys);
+                        if (!string.IsNullOrWhiteSpace(Config.Fence.PinnedHubPublicKeyPem))
+                            trustedKeys.Add(Config.Fence.PinnedHubPublicKeyPem);
+                        if (!VerifyPeerHubLibrariesSignature(respHeaders, body, trustedKeys))
+                        {
+                            LastPeerBridgeNote = $"已丢弃对端 {peerUrl} 的库目录：签名校验失败（{(respHeaders.GetValueOrDefault("X-LanDoc-Device") ?? "?")}）";
+                            libResp.Dispose();
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        LastPeerBridgeNote = $"未签名桥接：对端 {peerUrl} 的 /libraries 响应不带签名头（旧版对端），已按允许网段过滤后合并";
+                    }
+                    using var doc = System.Text.Json.JsonDocument.Parse(body);
+                    if (doc.RootElement.TryGetProperty("libraries", out var arr) && arr.ValueKind == System.Text.Json.JsonValueKind.Array)
+                    {
+                        var items = ParsePeerHubLibraries(arr);
+                        if (items.Count > 0)
+                            merged = HubStore.MergePeerHubLibraries(items, selfIp, localPort, Config.Fence.AllowedIntranetCidrs, Config.Fence.DeniedCidrs) > 0;
+                    }
+                    if (merged) RuntimeStatusChanged?.Invoke();
                 }
             }
-            catch { }
+            catch (Exception ex) { LastPeerBridgeNote = $"桥接 {peerUrl} 失败：{ex.Message}"; }
 
             try
             {
@@ -805,6 +843,41 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             }
             catch { }
         }
+    }
+
+    /// <summary>最近一次对端中心库目录桥接的结果说明（丢弃/未签名/失败），供界面与诊断查看。</summary>
+    public string LastPeerBridgeNote { get; private set; } = "";
+
+    /// <summary>
+    /// 验证对端中心 /libraries 响应签名（复审 A-2）：规范串 landoc-hub-libs|sha256(body)|dev|ts|nonce，
+    /// 只认 Config.TrustedPeerHubPublicKeys 与 Config.Fence.PinnedHubPublicKeyPem，绝不认管理员个人设备钥匙。
+    /// </summary>
+    public static bool VerifyPeerHubLibrariesSignature(IReadOnlyDictionary<string, string> headers, byte[] responseBody, IEnumerable<string>? trustedKeys)
+    {
+        if (headers is null || responseBody is null) return false;
+        if (!headers.TryGetValue("X-LanDoc-Device", out var dev) || !headers.TryGetValue("X-LanDoc-Ts", out var ts) ||
+            !headers.TryGetValue("X-LanDoc-Sig", out var sig) || !headers.TryGetValue("X-LanDoc-Nonce", out var nonce) ||
+            string.IsNullOrWhiteSpace(dev) || string.IsNullOrWhiteSpace(ts) || string.IsNullOrWhiteSpace(sig) || string.IsNullOrWhiteSpace(nonce))
+            return false;
+        if (!long.TryParse(ts.Trim(), out var tsSec) || Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - tsSec) > 300) return false;
+        try
+        {
+            var canonical = RegistryHubStore.HubLibrariesCanonical(Convert.ToHexString(SHA256.HashData(responseBody)).ToLowerInvariant(), dev, ts, nonce);
+            var sigBytes = Convert.FromBase64String(sig.Trim());
+            foreach (var pem in trustedKeys ?? [])
+            {
+                if (string.IsNullOrWhiteSpace(pem)) continue;
+                try
+                {
+                    using var ecdsa = ECDsa.Create();
+                    ecdsa.ImportFromPem(pem.Trim());
+                    if (ecdsa.VerifyData(Encoding.UTF8.GetBytes(canonical), sigBytes, HashAlgorithmName.SHA256)) return true;
+                }
+                catch { }
+            }
+        }
+        catch { }
+        return false;
     }
 
     public static List<RegisteredLibraryEntry> ParsePeerHubLibraries(System.Text.Json.JsonElement arr)

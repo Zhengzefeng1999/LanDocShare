@@ -99,7 +99,8 @@ public sealed class AccountAndRoleTests : IDisposable
             new RegisteredLibraryEntry { Key = "10.91.1.206:8766", Name = "旧数据不应覆盖", Ip = "10.91.1.206", Port = 8766, LibName = "旧名字", DocCount = 1 }
         ], selfActiveIp: "10.91.1.206", selfPort: 8766);
 
-        var visible = hubA.GetVisibleLibraries("10.91.43.154");
+        // 桥接条目 allow_cidrs 为空时，只对「中心允许内网网段内的来源」或花名册成员可见（复审 A-2）；调用方传网段，与生产 /libraries 路由一致
+        var visible = hubA.GetVisibleLibraries("10.91.43.154", allowedViewerCidrs: ["10.91.0.0/16"]);
         Assert.Contains(visible, x => (string)x["key"] == "10.91.1.197:8768" && (int)x["doc_count"] == 1093);
         Assert.Contains(visible, x => (string)x["key"] == "10.91.1.206:8766" && (int)x["doc_count"] == 14116);
 
@@ -347,8 +348,10 @@ public sealed class AccountAndRoleTests : IDisposable
         Assert.Contains(store.ListUsers(), u => u.Username == "新同事" && u.Role == UserRole.Member);
 
         // 2) 设备撤销墓碑 + 账号删除墓碑在 MergePeerUsers 时不会被旧副本复活
-        var devId = "dev-roaming-1234";
-        var devKey = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "wu_dev")).PublicKeyPem;
+        // 第十轮 A-7：设备标识必须由设备公钥推导（与 NodeIdentityStore.LoadOrCreate 同一规则），不再用随手编的 id
+        var wuDev = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "wu_dev"));
+        var devId = wuDev.DeviceId;
+        var devKey = wuDev.PublicKeyPem;
         var (_, _, wuCode) = store.CreateActivationCode("吴涛", UserRole.SuperAdmin);
         var wuAct = store.AuthenticateUser("10.91.43.88", "吴涛", devId, devKey, "吴涛笔记本", wuCode!.Code, null, "POST", "/api/v2/auth/login", "http://10.91.1.206:8769");
         Assert.True(wuAct.Ok);

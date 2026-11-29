@@ -30,6 +30,11 @@ public sealed class RegisteredLibraryEntry
     public Dictionary<string, string>? AllowPeople { get; set; }
     public double LastSeenUnix { get; set; }
     public bool BridgedFromPeer { get; set; }
+    /// <summary>
+    /// 登记时是否证明了身份（复审 A-6）：name 属于花名册账号时，必须带该账号已绑定设备的有效签名才为 true。
+    /// 旧数据没有这个字段 → 默认 true（兼容）。
+    /// </summary>
+    public bool Verified { get; set; } = true;
 }
 
 /// <summary>
@@ -48,6 +53,7 @@ public sealed class RegistryHubStore
     private readonly string _rosterFile;
     private readonly string _usersFile;
     private readonly string _rosterMetaFile;
+    private readonly string _auditFile;
     private readonly NodeIdentityStore _identity;
     private readonly ConcurrentDictionary<string, RegisteredLibraryEntry> _entries = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, HubUserAccount> _users = new(StringComparer.OrdinalIgnoreCase);
@@ -55,13 +61,14 @@ public sealed class RegistryHubStore
     private readonly ConcurrentDictionary<string, long> _syncNonces = new(StringComparer.Ordinal);
     private readonly SlidingWindowRateLimiter _loginRateLimiter = new(30, 300);
     private readonly object _saveLock = new();
+    private readonly object _auditLock = new();
     private readonly object _usersLock = new();
     private readonly object _releaseCacheLock = new();
     private long _rosterVersion;
     /// <summary>从对端中心同步时见过的最大花名册版本。保证本中心后续生成的版本严格高于它，
     /// 避免「两个中心各自计数、出现同版本不同内容」时客户端互相替换（复审第四轮「主备名单」项）。</summary>
     private long _peerRosterFloor;
-    private (string CacheKey, ReleaseManifestDto Manifest)? _releaseCache;
+    private (string CacheKey, ReleaseManifestDto Manifest, string Flavor)? _releaseCache;
 
     private static readonly JsonSerializerOptions HubJsonOpts = new()
     {
@@ -78,6 +85,7 @@ public sealed class RegistryHubStore
         _rosterFile = Path.Combine(_stateDir, "roster.csv");
         _usersFile = Path.Combine(_stateDir, "users.json");
         _rosterMetaFile = Path.Combine(_stateDir, "roster_meta.json");
+        _auditFile = Path.Combine(_stateDir, "hub-audit.log");
         _identity = identity;
         LoadRosterMeta();
         LoadFromDisk();
@@ -86,6 +94,99 @@ public sealed class RegistryHubStore
 
     public string RosterFilePath => _rosterFile;
     public string UsersFilePath => _usersFile;
+    /// <summary>中心审计日志（追加式，每行一个 JSON：ts/ip/device/user/action/result/detail）。复审 A-9。public 供端点层（RegistryHubServerHost）记录。</summary>
+    public string AuditLogPath => _auditFile;
+
+    public void Audit(string action, string? ip, string? user, string? device, string result, string? detail)
+    {
+        try
+        {
+            var d = detail ?? "";
+            if (d.Length > 300) d = d[..300];
+            var line = JsonSerializer.Serialize(new
+            {
+                ts = DateTimeOffset.Now.ToString("O"),
+                ip = ip ?? "",
+                device = device ?? "",
+                user = user ?? "",
+                action,
+                result,
+                detail = d
+            });
+            lock (_auditLock)
+                File.AppendAllText(_auditFile, line + Environment.NewLine, Encoding.UTF8);
+        }
+        catch { } // 审计写失败绝不影响主流程
+    }
+
+    public List<string> ReadAuditLines(int max = 500)
+    {
+        try
+        {
+            if (!File.Exists(_auditFile)) return [];
+            return File.ReadAllLines(_auditFile, Encoding.UTF8).Where(l => !string.IsNullOrWhiteSpace(l)).TakeLast(max).ToList();
+        }
+        catch { return []; }
+    }
+
+    /// <summary>对 /libraries 响应签名（供对端中心桥接时验签）。规范串：landoc-hub-libs|sha256(body)|dev|ts|nonce</summary>
+    public (string Ts, string Nonce, string Sig) SignHubLibrariesResponse(byte[] responseBody)
+    {
+        var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
+        var nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+        using var ecdsa = ECDsa.Create();
+        ecdsa.ImportFromPem(_identity.PrivateKeyPem);
+        var canonical = HubLibrariesCanonical(Convert.ToHexString(SHA256.HashData(responseBody)).ToLowerInvariant(), _identity.DeviceId, ts, nonce);
+        return (ts, nonce, Convert.ToBase64String(ecdsa.SignData(Encoding.UTF8.GetBytes(canonical), HashAlgorithmName.SHA256)));
+    }
+
+    public static string HubLibrariesCanonical(string bodySha256Lower, string dev, string ts, string nonce)
+        => $"landoc-hub-libs|{bodySha256Lower.Trim().ToLowerInvariant()}|{dev.Trim()}|{ts.Trim()}|{nonce.Trim()}";
+
+    /// <summary>激活码生成：6 位码碰撞时重新生成（最多 10 次），仍碰撞则返回空串（复审 A-7）。</summary>
+    public static string GenerateActivationCode(Func<string, bool> taken)
+    {
+        for (int attempt = 0; attempt < 10; attempt++)
+        {
+            var code = RandomNumberGenerator.GetInt32(100000, 999999).ToString();
+            if (!taken(code)) return code;
+        }
+        return "";
+    }
+
+    /// <summary>
+    /// 设备标识必须能由设备公钥推导出来（复审 A-7），否则「用别人的 deviceId 给自己的钥匙」无从辨别。
+    /// 与 NodeIdentityStore.LoadOrCreate 的规则一致："dev-" + SHA256(UTF-8(公钥 PEM)) 十六进制小写前 16 位；
+    /// 同时接受对 PEM 去空白后、以及对 SubjectPublicKeyInfo DER 求哈希的变体（都是公钥的确定函数，不放宽安全性）。
+    /// </summary>
+    public static bool DeviceIdMatchesKey(string? deviceId, string? publicKeyPem)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId) || string.IsNullOrWhiteSpace(publicKeyPem)) return false;
+        try
+        {
+            using var ecdsa = ECDsa.Create();
+            ecdsa.ImportFromPem(publicKeyPem);
+            static string Id(byte[] data) => "dev-" + Convert.ToHexString(SHA256.HashData(data))[..16].ToLowerInvariant();
+            var candidates = new List<string> { Id(Encoding.UTF8.GetBytes(publicKeyPem)) };
+            var trimmed = publicKeyPem.Trim();
+            if (!ReferenceEquals(trimmed, publicKeyPem) && trimmed != publicKeyPem) candidates.Add(Id(Encoding.UTF8.GetBytes(trimmed)));
+            candidates.Add(Id(ecdsa.ExportSubjectPublicKeyInfo()));
+            var want = deviceId.Trim();
+            return candidates.Any(c => c.Equals(want, StringComparison.OrdinalIgnoreCase));
+        }
+        catch { return false; }
+    }
+
+    /// <summary>把 /roster 发布的 CSV 原子落盘（tmp + Move），复审 A-9。</summary>
+    public void WriteRosterFileAtomic(string content)
+    {
+        lock (_saveLock)
+        {
+            var tmp = _rosterFile + ".tmp";
+            File.WriteAllText(tmp, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+            File.Move(tmp, _rosterFile, overwrite: true);
+        }
+    }
     public NodeIdentityStore Identity => _identity;
     public long RosterVersion => Interlocked.Read(ref _rosterVersion);
 
@@ -154,7 +255,8 @@ public sealed class RegistryHubStore
         }
     }
 
-    public RegisteredLibraryEntry Register(string peerIp, JsonElement payload)
+    public RegisteredLibraryEntry Register(string peerIp, JsonElement payload,
+        IReadOnlyDictionary<string, string>? headers = null, string method = "POST", string pathAndQuery = "/register")
     {
         int port = payload.TryGetProperty("port", out var pProp) && pProp.TryGetInt32(out var pv) ? pv : 0;
         if (port <= 0 || port >= 65536)
@@ -200,6 +302,15 @@ public sealed class RegistryHubStore
             }
         }
         var key = $"{normIp}:{port}";
+        // 复审 A-6：name 属于花名册账号时，只有带该账号已绑定设备的有效签名才算「已验证」；旧客户端不签 /register → verified=false（仅标记，其它行为不变）
+        bool verified = true;
+        if (headers is not null)
+        {
+            HubUserAccount? namedUser;
+            lock (_usersLock) namedUser = FindUserByNameUnsafe(name);
+            if (namedUser is not null)
+                verified = VerifyUserDeviceHeadersUnsafe(namedUser, method, pathAndQuery, headers, out _);
+        }
         var entry = new RegisteredLibraryEntry
         {
             Key = key,
@@ -216,7 +327,8 @@ public sealed class RegistryHubStore
             DenyCidrs = denyCidrs,
             AllowPeople = allowPeople,
             LastSeenUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
-            BridgedFromPeer = false
+            BridgedFromPeer = false,
+            Verified = verified
         };
 
         _entries[key] = entry;
@@ -230,13 +342,16 @@ public sealed class RegistryHubStore
         string viewerName = "",
         IReadOnlyDictionary<string, string>? headers = null,
         string method = "GET",
-        string pathAndQuery = "/libraries")
+        string pathAndQuery = "/libraries",
+        IReadOnlyList<string>? allowedViewerCidrs = null)
     {
         if (PruneExpired() > 0) SaveToDisk();
         double now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var normViewer = viewerIp is not null ? NetworkUtils.NormalizeIp(viewerIp) : null;
         bool viewerInRoster = false;
-        string resolvedViewerName = viewerName;
+        // 身份由「设备签名」或「固定 IP」证明，而不是 URL 里自报的姓名（复审 A-4）
+        bool viewerProven = false;
+        string resolvedViewerName = (viewerName ?? "").Trim();
 
         if (normViewer is not null)
         {
@@ -252,20 +367,25 @@ public sealed class RegistryHubStore
                 viewerAccount ??= _users.Values.FirstOrDefault(u =>
                     u.DeletedAtUnix == 0 && u.Enabled &&
                     u.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normViewer));
-                viewerAccount ??= FindUserByNameUnsafe(viewerName);
+                viewerProven = viewerAccount is not null;
+                viewerAccount ??= FindUserByNameUnsafe(resolvedViewerName);
                 if (viewerAccount is not null)
                 {
                     viewerInRoster = true;
-                    if (string.IsNullOrWhiteSpace(resolvedViewerName))
+                    if (viewerProven)
+                        resolvedViewerName = viewerAccount.Username; // 已证明的身份优先于自报姓名
+                    else if (string.IsNullOrWhiteSpace(resolvedViewerName))
                         resolvedViewerName = viewerAccount.Username;
                 }
+                if (!viewerProven && !string.IsNullOrWhiteSpace(resolvedViewerName) && FindUserByNameUnsafe(resolvedViewerName) is not null)
+                    Audit("libraries.name-unverified", normViewer, resolvedViewerName, ExtractDevice(headers), "seen", $"未验证来源按姓名查询 name={resolvedViewerName}");
             }
         }
 
         var list = new List<Dictionary<string, object>>();
         foreach (var e in _entries.Values)
         {
-            if (normViewer is not null && !AudienceAllows(e, normViewer, resolvedViewerName, viewerInRoster))
+            if (normViewer is not null && !AudienceAllows(e, normViewer, resolvedViewerName, viewerInRoster, viewerProven, allowedViewerCidrs))
                 continue;
 
             double age = Math.Max(0, now - e.LastSeenUnix);
@@ -285,6 +405,7 @@ public sealed class RegistryHubStore
                 ["age_seconds"] = Math.Round(age, 1),
                 ["online"] = age <= OnlineTtlSeconds,
                 ["https"] = e.Https,
+                ["verified"] = e.Verified,
                 ["url"] = new UriBuilder(e.Https ? "https" : "http", e.Ip, e.Port).Uri.AbsoluteUri
             });
         }
@@ -295,13 +416,18 @@ public sealed class RegistryHubStore
             .ToList();
     }
 
-    private static bool AudienceAllows(RegisteredLibraryEntry entry, string viewerIp, string viewerName, bool viewerInRoster = false)
+    private static string ExtractDevice(IReadOnlyDictionary<string, string>? headers)
+        => headers is not null && headers.TryGetValue("X-LanDoc-Device", out var d) ? d : "";
+
+    private static bool AudienceAllows(RegisteredLibraryEntry entry, string viewerIp, string viewerName,
+        bool viewerInRoster = false, bool viewerProven = false, IReadOnlyList<string>? allowedViewerCidrs = null)
     {
         if (entry.Ip == viewerIp || viewerIp is "127.0.0.1" or "::1")
             return true;
-        // 协同中心/兼容旧中心桥接过来的在线库：允许内网用户发现入口，具体资料访问仍由目标节点自己验权
+        // 协同中心/兼容旧中心桥接过来的在线库（复审 A-2）：allow_cidrs 为空时不再对所有人无条件放行，
+        // 只给花名册成员（签名/固定 IP 证明）或中心允许内网网段内的来源；带 allow_cidrs 的按普通条目规则判定。
         if (entry.BridgedFromPeer && (entry.AllowCidrs is null || entry.AllowCidrs.Count == 0))
-            return true;
+            return viewerInRoster || NetworkUtils.IpMatchesCidrs(viewerIp, allowedViewerCidrs);
         if (entry.AllowCidrs is null || entry.AllowCidrs.Count == 0)
             return false;
         if (entry.DenyCidrs is { Count: > 0 } && NetworkUtils.IpMatchesCidrs(viewerIp, entry.DenyCidrs))
@@ -314,27 +440,52 @@ public sealed class RegistryHubStore
 
         if (entry.AllowPeople is { Count: > 0 })
         {
-            // 在登记中心侧：如果命中登记 IP 则可见；或者如果处于允许的办公 Wi-Fi 网段且报了名单内姓名，也允许发现库地址（具体内容鉴权由库端验签决定！）
+            // 「仅指定同事」受限条目（复审 A-4）：自报姓名不再算数——
+            // 要么请求带有效设备签名且签名者就在名单里，要么来源 IP 就是名单里登记的 IP（具体内容鉴权仍由库端验签决定）
             bool ipHit = entry.AllowPeople.Values.Any(v => !string.IsNullOrWhiteSpace(v) && NetworkUtils.NormalizeIp(v) == viewerIp);
             if (ipHit) return true;
-            if (!string.IsNullOrWhiteSpace(viewerName) && entry.AllowPeople.ContainsKey(viewerName.Trim()))
-                return true;
-            return false;
+            return viewerProven && !string.IsNullOrWhiteSpace(viewerName) && entry.AllowPeople.ContainsKey(viewerName.Trim());
         }
 
         return true;
     }
 
-    public int MergePeerHubLibraries(IEnumerable<RegisteredLibraryEntry> peerLibs, string? selfActiveIp = null, int selfPort = 0)
+    /// <summary>单批桥接条目上限（复审 A-2）。</summary>
+    public const int MaxPeerBatchEntries = 2000;
+
+    private static string Truncate(string? s, int max)
+    {
+        var t = (s ?? "").Trim();
+        return t.Length > max ? t[..max] : t;
+    }
+
+    public int MergePeerHubLibraries(IEnumerable<RegisteredLibraryEntry> peerLibs, string? selfActiveIp = null, int selfPort = 0,
+        IReadOnlyList<string>? allowedCidrs = null, IReadOnlyList<string>? deniedCidrs = null)
     {
         double now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        int merged = 0;
+        int merged = 0, rejected = 0;
         var normSelfIp = string.IsNullOrWhiteSpace(selfActiveIp) ? "" : NetworkUtils.NormalizeIp(selfActiveIp);
 
-        foreach (var item in peerLibs ?? [])
+        foreach (var item in (peerLibs ?? []).Take(MaxPeerBatchEntries))
         {
-            if (string.IsNullOrWhiteSpace(item.Key) || string.IsNullOrWhiteSpace(item.Ip) || item.Port <= 0)
+            if (string.IsNullOrWhiteSpace(item.Key) || string.IsNullOrWhiteSpace(item.Ip))
                 continue;
+            // 复审 A-2：对端中心下发的条目必须有合法 IP、落在允许内网段、不在拒绝段，端口与字段长度也要有界
+            if (item.Port is <= 0 or > 65535 || !System.Net.IPAddress.TryParse(item.Ip, out _))
+            {
+                rejected++;
+                continue;
+            }
+            if (allowedCidrs is { Count: > 0 } && !NetworkUtils.IpMatchesCidrs(item.Ip, allowedCidrs))
+            {
+                rejected++;
+                continue;
+            }
+            if (deniedCidrs is { Count: > 0 } && NetworkUtils.IpMatchesCidrs(item.Ip, deniedCidrs))
+            {
+                rejected++;
+                continue;
+            }
             var normIp = NetworkUtils.NormalizeIp(item.Ip);
             var key = $"{normIp}:{item.Port}";
             if (!string.IsNullOrEmpty(normSelfIp) && normIp == normSelfIp && item.Port == selfPort)
@@ -354,24 +505,27 @@ public sealed class RegistryHubStore
             _entries[key] = new RegisteredLibraryEntry
             {
                 Key = key,
-                Name = item.Name,
+                Name = Truncate(item.Name, 40),
                 Ip = normIp,
                 Port = item.Port,
                 Https = item.Https,
-                LibName = string.IsNullOrWhiteSpace(item.LibName) ? fallbackLibName : item.LibName,
-                DocCount = item.DocCount,
-                Version = item.Version,
-                Department = item.Department ?? "",
-                Scope = item.Scope ?? "",
+                LibName = Truncate(string.IsNullOrWhiteSpace(item.LibName) ? fallbackLibName : item.LibName, 60),
+                DocCount = Math.Max(0, item.DocCount),
+                Version = Truncate(item.Version, 40),
+                Department = Truncate(item.Department, 40),
+                Scope = Truncate(item.Scope, 40),
                 AllowCidrs = item.AllowCidrs,
                 DenyCidrs = item.DenyCidrs,
                 AllowPeople = item.AllowPeople,
                 LastSeenUnix = now,
-                BridgedFromPeer = true
+                BridgedFromPeer = true,
+                Verified = item.Verified
             };
             merged++;
         }
 
+        if (rejected > 0)
+            Audit("libraries.peer-merge", "", "", "", "rejected", $"{rejected} 条对端中心条目不在允许内网段/端口或 IP 不合法，已丢弃");
         if (merged > 0) SaveToDisk();
         return merged;
     }
@@ -504,7 +658,7 @@ public sealed class RegistryHubStore
             if (!string.IsNullOrWhiteSpace(localIdentity.DeviceId) &&
                 !string.IsNullOrWhiteSpace(localIdentity.PublicKeyPem))
             {
-                BindDeviceToUserUnsafe(existing, localIdentity.DeviceId, $"{name}的登记中心主机", localIdentity.PublicKeyPem, activeIp ?? "127.0.0.1");
+                BindDeviceToUserUnsafe(existing, localIdentity.DeviceId, $"{name}的登记中心主机", localIdentity.PublicKeyPem, activeIp ?? "127.0.0.1", "Admin", allowKeyReplacement: true);
             }
             SaveUsersToDisk();
         }
@@ -615,6 +769,7 @@ public sealed class RegistryHubStore
                 existing.DeletedAtUnix = 0;
                 existing.UpdatedAtUnix = Math.Max(nowUnix, existing.UpdatedAtUnix + 1);
                 SaveUsersToDisk();
+                Audit("users.upsert", "", existing.Username, "", "ok", $"修改 role={normalizedRole} enabled={enabled} ips={string.Join(",", cleanIps)} by={actorRole}");
                 return (true, "", existing);
             }
 
@@ -631,6 +786,7 @@ public sealed class RegistryHubStore
             };
             _users[cleanName] = created;
             SaveUsersToDisk();
+            Audit("users.upsert", "", cleanName, "", "ok", $"新建 role={normalizedRole} enabled={enabled} ips={string.Join(",", cleanIps)} by={actorRole}");
             return (true, "", created);
         }
     }
@@ -664,6 +820,7 @@ public sealed class RegistryHubStore
                     u.Enabled = false;
                     u.StaticIps.Clear();
                     u.BoundDevices.Clear();
+                    Audit("users.delete", "", u.Username, "", "ok", $"by={actorRole}");
                     removed++;
                 }
             }
@@ -831,7 +988,11 @@ public sealed class RegistryHubStore
                 }
                 imported++;
             }
-            if (imported > 0) SaveUsersToDisk();
+            if (imported > 0)
+            {
+                SaveUsersToDisk();
+                Audit("users.import-csv", "", "", "", "ok", $"imported={imported} by={actorRole}");
+            }
             return (imported, _users.Values.Count(u => u.DeletedAtUnix == 0), warnings);
         }
     }
@@ -853,9 +1014,13 @@ public sealed class RegistryHubStore
                     _activationCodes.TryRemove(kv.Key, out _);
             }
 
-            var code = RandomNumberGenerator.GetInt32(100000, 999999).ToString();
+            // 复审 A-7：6 位码碰撞时重新生成（最多 10 次），绝不静默覆盖别人的待用码
+            var code = GenerateActivationCode(c => _activationCodes.ContainsKey(c));
+            if (string.IsNullOrWhiteSpace(code))
+                return (false, "激活码生成冲突，请稍后重试", null);
             var pending = new PendingActivationCode(code, user.Username, DateTime.UtcNow.AddMinutes(10));
             _activationCodes[code] = pending;
+            Audit("activation-code.issue", "", user.Username, "", "ok", $"by={actorRole}");
             return (true, "", pending);
         }
     }
@@ -894,6 +1059,7 @@ public sealed class RegistryHubStore
                 user.RevokedDevices[deviceId.Trim()] = ts;
                 user.UpdatedAtUnix = ts;
                 SaveUsersToDisk();
+                Audit("device.revoke", "", user.Username, deviceId.Trim(), "ok", $"by={actorRole}");
             }
             return (removed > 0, removed > 0 ? "" : "未找到该设备记录");
         }
@@ -913,32 +1079,84 @@ public sealed class RegistryHubStore
     {
         var normIp = NetworkUtils.NormalizeIp(clientIp);
         if (!_loginRateLimiter.Allow(normIp))
+        {
+            Audit("login", normIp, username, deviceId, "rate-limited", "登录尝试过于频繁");
             return (false, false, "登录尝试过于频繁，请稍后再试", null);
+        }
 
         var cleanName = (username ?? "").Trim();
         if (string.IsNullOrWhiteSpace(cleanName))
+        {
+            Audit("login", normIp, "", deviceId, "no-username", "");
             return (false, false, "请输入您的姓名", null);
+        }
 
         lock (_usersLock)
         {
             var user = FindUserByNameUnsafe(cleanName);
             if (user is null)
+            {
+                Audit("login", normIp, cleanName, deviceId, "user-not-found", "");
                 return (false, false, $"全院花名册中未找到「{cleanName}」，请联系管理员添加账号", null);
+            }
             if (!user.Enabled)
+            {
+                Audit("login", normIp, user.Username, deviceId, "disabled", "");
                 return (false, false, $"账号「{user.Username}」已被停用，请联系管理员", null);
+            }
 
             string? authMode = null;
-            bool isLoopback = NetworkUtils.IsLoopbackOrLocal(normIp);
+            bool isLoopback = NetworkUtils.IsLoopback(normIp);
             // 复审第四轮 #3：中心前面一旦挂反向代理，所有外部请求的来源都会变成 loopback。
             // 因此 loopback 必须额外证明「我是本机工作台」（携带本机专用令牌），否则按普通来源处理。
+            // 回环判定用严格的 IsLoopback（第十轮基础契约），不把本机网卡 IP 当 loopback。
             bool loopbackProven = isLoopback && IsLocalAdminToken(headers);
+            bool devicePresent = !string.IsNullOrWhiteSpace(deviceId) && !string.IsNullOrWhiteSpace(publicKeyPem);
+            var nowText = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            string activationError = "";
 
-            // 1) 本机工作台（loopback + 本机令牌）或固定 IP 一致（台式机有线网）
-            if (loopbackProven || user.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normIp))
+            // 激活码绑定（管理员签发的 6 位码本身就是授权凭据）：返回 true = 绑定成功并作废该码；
+            // false = 未绑定，activationError 给出原因（要不要因此拒绝登录由上层分支决定）。
+            bool TryBindWithActivationCode(HubUserAccount u, string code, string? dev, string? pub, string? label, string ip, out string error)
             {
-                authMode = loopbackProven ? "LocalHubBootstrap" : "StaticIp";
-                if (!string.IsNullOrWhiteSpace(deviceId) && !string.IsNullOrWhiteSpace(publicKeyPem))
-                    BindDeviceToUserUnsafe(user, deviceId, string.IsNullOrWhiteSpace(deviceLabel) ? "固定IP办公机" : deviceLabel, publicKeyPem, normIp);
+                error = "";
+                var cleanCode = (code ?? "").Trim();
+                if (!_activationCodes.TryGetValue(cleanCode, out var pending) ||
+                    pending.ExpiresAt <= DateTime.UtcNow ||
+                    !pending.Username.Equals(u.Username, StringComparison.OrdinalIgnoreCase))
+                {
+                    error = "6 位设备激活码无效、已过期或与当前姓名不匹配，请联系管理员重新生成";
+                    return false;
+                }
+                if (string.IsNullOrWhiteSpace(dev) || string.IsNullOrWhiteSpace(pub))
+                {
+                    Audit("login", ip, u.Username, dev, "no-device-key", "");
+                    error = "缺少客户端设备公钥，无法完成设备绑定";
+                    return false;
+                }
+                // 复审 A-7：设备标识必须由公钥推导，且激活码在绑定成功后才作废
+                if (!DeviceIdMatchesKey(dev, pub))
+                {
+                    Audit("device.bind-rejected", ip, u.Username, dev, "rejected", "设备标识与设备公钥不匹配（激活码路径）");
+                    error = "设备标识与设备公钥不匹配，无法完成绑定。请使用官方客户端重新登录";
+                    return false;
+                }
+                if (!BindDeviceToUserUnsafe(u, dev, string.IsNullOrWhiteSpace(label) ? "办公Wi-Fi笔记本" : label, pub, ip, "Activation", allowKeyReplacement: true))
+                {
+                    Audit("login", ip, u.Username, dev, "bind-refused", "激活码路径绑定被拒绝");
+                    error = "设备绑定被拒绝，请联系管理员核对设备清单";
+                    return false;
+                }
+                _activationCodes.TryRemove(cleanCode, out _);
+                return true;
+            }
+
+            // 1) 本机工作台（loopback + 本机令牌）：这是「管理员或本机工作台」路径，允许绑定/更换设备钥匙
+            if (loopbackProven)
+            {
+                authMode = "LocalHubBootstrap";
+                if (devicePresent)
+                    BindDeviceToUserUnsafe(user, deviceId, string.IsNullOrWhiteSpace(deviceLabel) ? "本机工作台" : deviceLabel, publicKeyPem, normIp, "Admin", allowKeyReplacement: true);
             }
             // 2) 已绑定漫游设备的 ECDSA 签名验证（办公 Wi-Fi 动态 IP 笔记本）
             else if (VerifyUserDeviceHeadersUnsafe(user, method, pathAndQuery, headers, out var matchedDev))
@@ -947,25 +1165,37 @@ public sealed class RegistryHubStore
                 matchedDev!.LastIp = normIp;
                 matchedDev.LastUsedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
             }
-            // 3) 首次办公 Wi-Fi 笔记本使用管理员签发的 6 位激活码绑定设备公钥
+            // 3) 带管理员签发的 6 位激活码：激活码本身就是授权凭据，不论来源 IP 是否正好是固定 IP 都绑定设备钥匙
+            //    （固定 IP 台式机上的管理员由此获得管理身份；固定 IP 本身不再绑定任何钥匙，复审 A-1）
+            else if (!string.IsNullOrWhiteSpace(activationCode) &&
+                     TryBindWithActivationCode(user, activationCode, deviceId, publicKeyPem, deviceLabel, normIp, out activationError))
+            {
+                authMode = "DeviceActivation";
+            }
+            // 1b) 固定 IP 一致（台式机有线网）：只认证，不再绑定任何钥匙（复审 A-1）。
+            //     已绑定设备只刷新最近使用信息；请求里的 deviceId 不在该账号 BoundDevices 里就不新增。
+            //     激活码无效时不在这里报错（老用户表单里可能残留旧码），按固定 IP 只读身份放行。
+            else if (user.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normIp))
+            {
+                authMode = "StaticIp";
+                if (!string.IsNullOrWhiteSpace(deviceId))
+                {
+                    var known = user.BoundDevices.FirstOrDefault(d => d.DeviceId.Equals(deviceId.Trim(), StringComparison.OrdinalIgnoreCase));
+                    if (known is not null)
+                    {
+                        known.LastIp = normIp;
+                        known.LastUsedAt = nowText;
+                    }
+                }
+            }
             else if (!string.IsNullOrWhiteSpace(activationCode))
             {
-                var cleanCode = activationCode.Trim();
-                if (!_activationCodes.TryGetValue(cleanCode, out var pending) ||
-                    pending.ExpiresAt <= DateTime.UtcNow ||
-                    !pending.Username.Equals(user.Username, StringComparison.OrdinalIgnoreCase))
-                {
-                    return (false, true, "6 位设备激活码无效、已过期或与当前姓名不匹配，请联系管理员重新生成", null);
-                }
-                if (string.IsNullOrWhiteSpace(deviceId) || string.IsNullOrWhiteSpace(publicKeyPem))
-                    return (false, true, "缺少客户端设备公钥，无法完成设备绑定", null);
-
-                _activationCodes.TryRemove(cleanCode, out _);
-                BindDeviceToUserUnsafe(user, deviceId, string.IsNullOrWhiteSpace(deviceLabel) ? "办公Wi-Fi笔记本" : deviceLabel, publicKeyPem, normIp);
-                authMode = "DeviceActivation";
+                Audit("login", normIp, user.Username, deviceId, "activation-invalid", activationError);
+                return (false, true, activationError, null);
             }
             else
             {
+                Audit("login", normIp, user.Username, deviceId, "ip-mismatch", "");
                 var regSummary = user.StaticIps.Count > 0 ? string.Join(" / ", user.StaticIps) : "未登记固定 IP";
                 return (false, true,
                     $"当前设备 IP（{normIp}）与「{user.Username}」登记的固定办公 IP（{regSummary}）不一致。若使用办公 Wi-Fi 笔记本，请向管理员获取 6 位设备激活码完成首次绑定。",
@@ -973,19 +1203,36 @@ public sealed class RegistryHubStore
             }
 
             user.LastLoginIp = normIp;
-            user.LastLoginAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            user.LastLoginAt = nowText;
             SaveUsersToDisk();
+
+            // 会话角色：固定 IP 登录是只读身份（复审 A-1）——只有该 deviceId 已经是可信绑定设备
+            // （激活码 / 管理员绑定，BoundSource ≠ StaticIp）且公钥与之一致，才沿用账号角色；否则一律 Member。
+            var sessionRole = user.Role;
+            var message = $"欢迎，{user.Username}";
+            if (authMode == "StaticIp")
+            {
+                var dev = string.IsNullOrWhiteSpace(deviceId) ? null : user.BoundDevices.FirstOrDefault(d => d.DeviceId.Equals(deviceId.Trim(), StringComparison.OrdinalIgnoreCase));
+                bool trustedDevice = dev is not null && !dev.BoundSource.Equals("StaticIp", StringComparison.OrdinalIgnoreCase) &&
+                                     !string.IsNullOrWhiteSpace(publicKeyPem) && string.Equals(dev.PublicKeyPem?.Trim(), publicKeyPem.Trim(), StringComparison.Ordinal);
+                if (!trustedDevice)
+                {
+                    sessionRole = UserRole.Member;
+                    message += "（固定 IP 登录为只读身份，需要管理功能请用激活码绑定设备）";
+                }
+            }
 
             var issuedAtOffset = DateTimeOffset.UtcNow;
             var issuedAt = issuedAtOffset.ToString("O");
             var expiresAt = issuedAtOffset.Add(AppConstants.AccountSessionLifetime).ToString("O");
             var effectiveDevId = string.IsNullOrWhiteSpace(deviceId) ? $"ip-{normIp}" : deviceId.Trim();
-            var sig = _identity.SignAccountSession(user.Username, user.Role, effectiveDevId, issuedAt, expiresAt);
+            var sig = _identity.SignAccountSession(user.Username, sessionRole, effectiveDevId, issuedAt, expiresAt);
+            Audit("login", normIp, user.Username, deviceId, "ok", $"mode={authMode} role={sessionRole}");
             var session = new UserAccountSession
             {
                 Username = user.Username,
                 Department = user.Department,
-                Role = user.Role,
+                Role = sessionRole,
                 VerifiedIp = normIp,
                 AuthMode = authMode,
                 HubUrl = hubUrl,
@@ -994,7 +1241,7 @@ public sealed class RegistryHubStore
                 ExpiresAt = expiresAt,
                 Signature = sig
             };
-            return (true, false, $"欢迎，{user.Username}", session);
+            return (true, false, message, session);
         }
     }
 
@@ -1008,19 +1255,30 @@ public sealed class RegistryHubStore
         string hubUrl)
     {
         var normIp = NetworkUtils.NormalizeIp(clientIp);
+        // 复审 A-12：refresh 与登录一样走按来源 IP 的限流（否则绕过登录限流暴力探测会话）
+        if (!_loginRateLimiter.Allow(normIp))
+        {
+            Audit("session.refresh", normIp, username, deviceId, "rate-limited", "刷新过于频繁");
+            return (false, false, "刷新过于频繁，请稍后再试", null);
+        }
         lock (_usersLock)
         {
             var user = FindUserByNameUnsafe(username);
             if (user is null || user.DeletedAtUnix > 0 || !user.Enabled)
+            {
+                Audit("session.refresh", normIp, username, deviceId, "revoked", "");
                 return (false, true, "该账号已被停用或已从全院花名册移除", null);
+            }
 
-            // loopback 必须带本机令牌才按「本机工作台」处理（防反向代理下全员变本机）
-            bool loopbackProven = NetworkUtils.IsLoopbackOrLocal(normIp) && IsLocalAdminToken(headers);
+            // loopback 必须带本机令牌才按「本机工作台」处理（防反向代理下全员变本机）；回环判定用严格的 IsLoopback
+            bool loopbackProven = NetworkUtils.IsLoopback(normIp) && IsLocalAdminToken(headers);
             string authMode;
-            if (VerifyUserDeviceHeadersUnsafe(user, method, pathAndQuery, headers, out var matched))
+            BoundDevice? keyDevice = null;
+            if (VerifyUserDeviceHeadersUnsafe(user, method, pathAndQuery, headers, out var matched) && matched is not null)
             {
                 authMode = "DeviceKey";
-                matched!.LastIp = normIp;
+                keyDevice = matched;
+                matched.LastIp = normIp;
                 matched.LastUsedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
             }
             else if (loopbackProven || user.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normIp))
@@ -1029,19 +1287,30 @@ public sealed class RegistryHubStore
             }
             else
             {
+                Audit("session.refresh", normIp, user.Username, deviceId, "denied", "IP 已不在登记范围且无设备签名");
                 return (false, true, "当前设备授权已撤销或 IP 已不在登记范围，请重新登录", null);
+            }
+
+            // 与登录一致：固定 IP 只读身份，只有可信绑定设备（BoundSource ≠ StaticIp）才沿用账号角色；refresh 绝不新增绑定
+            var sessionRole = user.Role;
+            if (authMode == "StaticIp")
+            {
+                var dev = keyDevice ?? (string.IsNullOrWhiteSpace(deviceId) ? null : user.BoundDevices.FirstOrDefault(d => d.DeviceId.Equals(deviceId.Trim(), StringComparison.OrdinalIgnoreCase)));
+                bool trustedDevice = dev is not null && !dev.BoundSource.Equals("StaticIp", StringComparison.OrdinalIgnoreCase);
+                if (!trustedDevice) sessionRole = UserRole.Member;
             }
 
             var issuedAtOffset = DateTimeOffset.UtcNow;
             var issuedAt = issuedAtOffset.ToString("O");
             var expiresAt = issuedAtOffset.Add(AppConstants.AccountSessionLifetime).ToString("O");
             var effectiveDevId = string.IsNullOrWhiteSpace(deviceId) ? $"ip-{normIp}" : deviceId.Trim();
-            var sig = _identity.SignAccountSession(user.Username, user.Role, effectiveDevId, issuedAt, expiresAt);
+            var sig = _identity.SignAccountSession(user.Username, sessionRole, effectiveDevId, issuedAt, expiresAt);
+            Audit("session.refresh", normIp, user.Username, deviceId, "ok", $"mode={authMode} role={sessionRole}");
             return (true, false, "", new UserAccountSession
             {
                 Username = user.Username,
                 Department = user.Department,
-                Role = user.Role,
+                Role = sessionRole,
                 VerifiedIp = normIp,
                 AuthMode = authMode,
                 HubUrl = hubUrl,
@@ -1068,29 +1337,42 @@ public sealed class RegistryHubStore
         if (!headers.TryGetValue("X-LanDoc-Admin", out var token)) return false;
         if (string.IsNullOrWhiteSpace(token)) return false;
         if (string.IsNullOrWhiteSpace(_identity.LocalAdminToken)) return false;
-        return string.Equals(token, _identity.LocalAdminToken, StringComparison.Ordinal);
+        // 复审 A-12：恒定时间比较
+        var a = Encoding.UTF8.GetBytes(token);
+        var b = Encoding.UTF8.GetBytes(_identity.LocalAdminToken);
+        return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
     }
 
-    public UserRole? GetRequestActorRole(string clientIp, string method, string pathAndQuery, IReadOnlyDictionary<string, string>? headers)
+    public UserRole? GetRequestActorRole(string clientIp, string method, string pathAndQuery, IReadOnlyDictionary<string, string>? headers,
+        string? bodySha256 = null)
     {
         var normIp = NetworkUtils.NormalizeIp(clientIp);
         lock (_usersLock)
         {
             UserRole? matchedSigRole = null;
+            string? devId = null, sig = null;
             foreach (var u in _users.Values.Where(u => u.DeletedAtUnix == 0 && u.Enabled))
             {
-                if (VerifyUserDeviceHeadersUnsafe(u, method, pathAndQuery, headers, out _))
+                if (VerifyUserDeviceHeadersUnsafe(u, method, pathAndQuery, headers, out var dev, bodySha256, consumeReplay: false) && dev is not null)
                 {
+                    // 复审 A-1：固定 IP 登录顺手绑定的设备钥匙只给只读检索，不授予管理角色
+                    if (dev.BoundSource.Equals("StaticIp", StringComparison.OrdinalIgnoreCase)) continue;
                     if (matchedSigRole is null || u.Role > matchedSigRole)
                         matchedSigRole = u.Role;
+                    devId ??= dev.DeviceId;
+                    sig ??= headers?["X-LanDoc-Sig"];
                 }
             }
             if (matchedSigRole is not null)
+            {
+                // 同一 (设备, 签名) 在时间窗内只用一次（复审 A-3 / P4 重放）
+                if (!NodeIdentityStore.TryConsumeSeenRequest(devId, sig)) return null;
                 return matchedSigRole;
+            }
         }
 
-        // 本机工作台：必须是 loopback 且携带本机管理员令牌（令牌只存在本机 node_identity.json）
-        if (!NetworkUtils.IsLoopbackOrLocal(normIp)) return null;
+        // 本机工作台：必须是严格 loopback 且携带本机管理员令牌（令牌只存在本机 node_identity.json）
+        if (!NetworkUtils.IsLoopback(normIp)) return null;
         return IsLocalAdminToken(headers) ? UserRole.SuperAdmin : null;
     }
 
@@ -1161,19 +1443,39 @@ public sealed class RegistryHubStore
         return idx > 0 ? s[..idx].Trim() : s;
     }
 
-    private static void BindDeviceToUserUnsafe(HubUserAccount user, string deviceId, string label, string publicKeyPem, string ip)
+    /// <summary>
+    /// 绑定设备钥匙。返回 false = 被拒绝：设备标识与公钥不匹配（复审 A-7），或在没有激活码 / 本机令牌的情况下
+    /// 试图给已绑定设备换钥匙（此时只刷新最近使用信息）。
+    /// </summary>
+    private bool BindDeviceToUserUnsafe(HubUserAccount user, string deviceId, string label, string publicKeyPem, string ip,
+        string boundSource, bool allowKeyReplacement)
     {
+        deviceId = (deviceId ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(deviceId) || string.IsNullOrWhiteSpace(publicKeyPem)) return false;
+        if (!DeviceIdMatchesKey(deviceId, publicKeyPem))
+        {
+            Audit("device.bind-rejected", ip, user.Username, deviceId, "rejected", "设备标识与设备公钥不匹配");
+            return false;
+        }
         var now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
         var nowOffset = DateTimeOffset.UtcNow;
-        user.RevokedDevices.Remove(deviceId.Trim());
+        user.RevokedDevices.Remove(deviceId);
         var existing = user.BoundDevices.FirstOrDefault(d => d.DeviceId.Equals(deviceId, StringComparison.OrdinalIgnoreCase));
         if (existing is not null)
         {
+            if (!allowKeyReplacement && !string.Equals(existing.PublicKeyPem?.Trim(), publicKeyPem.Trim(), StringComparison.Ordinal))
+            {
+                Audit("device.key-replace", ip, user.Username, deviceId, "ignored", "非激活码/本机令牌路径试图更换已绑定设备的公钥");
+                existing.LastIp = ip;
+                existing.LastUsedAt = now;
+                return false;
+            }
             existing.PublicKeyPem = publicKeyPem;
             if (!string.IsNullOrWhiteSpace(label)) existing.DeviceLabel = label;
             existing.BoundAt = nowOffset.ToString("O");
             existing.LastIp = ip;
             existing.LastUsedAt = now;
+            if (!string.IsNullOrWhiteSpace(boundSource)) existing.BoundSource = boundSource;
         }
         else
         {
@@ -1184,9 +1486,12 @@ public sealed class RegistryHubStore
                 PublicKeyPem = publicKeyPem,
                 BoundAt = nowOffset.ToString("O"),
                 LastIp = ip,
-                LastUsedAt = now
+                LastUsedAt = now,
+                BoundSource = string.IsNullOrWhiteSpace(boundSource) ? "Legacy" : boundSource
             });
         }
+        Audit("device.bind", ip, user.Username, deviceId, "ok", $"source={boundSource}");
+        return true;
     }
 
     public (bool Ok, string Error, DepartmentRosterSnapshot? Snapshot) GetDepartmentRosterForRequest(
@@ -1323,12 +1628,38 @@ public sealed class RegistryHubStore
         long jsonTicks = !string.IsNullOrEmpty(latestJsonPath) && File.Exists(latestJsonPath)
             ? new FileInfo(latestJsonPath).LastWriteTimeUtc.Ticks
             : 0;
+        return GetPublishedReleaseWithFlavor(cfg).Manifest;
+    }
+
+    /// <summary>同 GetPublishedReleaseInfo，但一并返回 latest.json 里的发布形态 flavor（第十轮 T9：flavor 非空时进签名串）。</summary>
+    public (ReleaseManifestDto Manifest, string Flavor) GetPublishedReleaseWithFlavor(WorkspaceConfig cfg)
+    {
+        string zipPath = ResolvePublishedPackagePath(cfg);
+
+        if (string.IsNullOrEmpty(zipPath))
+        {
+            return (new ReleaseManifestDto
+            {
+                Available = false,
+                Version = AppConstants.Version,
+                HubDeviceId = _identity.DeviceId
+            }, "");
+        }
+
+        var zipInfo = new FileInfo(zipPath);
+        var zipDir = Path.GetDirectoryName(zipPath)!;
+        var latestJsonPath = File.Exists(Path.Combine(zipDir, "latest.json"))
+            ? Path.Combine(zipDir, "latest.json")
+            : (File.Exists(Path.Combine(zipDir, "..", "latest.json")) ? Path.GetFullPath(Path.Combine(zipDir, "..", "latest.json")) : "");
+        long jsonTicks = !string.IsNullOrEmpty(latestJsonPath) && File.Exists(latestJsonPath)
+            ? new FileInfo(latestJsonPath).LastWriteTimeUtc.Ticks
+            : 0;
         var cacheKey = $"{zipPath}|{zipInfo.Length}|{zipInfo.LastWriteTimeUtc.Ticks}|{latestJsonPath}|{jsonTicks}";
 
         lock (_releaseCacheLock)
         {
             if (_releaseCache is { } cached && cached.CacheKey == cacheKey)
-                return cached.Manifest;
+                return (cached.Manifest, cached.Flavor);
         }
 
         string version = AppConstants.Version;
@@ -1336,6 +1667,7 @@ public sealed class RegistryHubStore
         var notes = new List<string>();
         string releaseSignature = "";
         string releaseKeyFingerprint = "";
+        string flavor = "";
         if (!string.IsNullOrEmpty(latestJsonPath) && File.Exists(latestJsonPath))
         {
             try
@@ -1351,6 +1683,10 @@ public sealed class RegistryHubStore
                     releaseSignature = rsp.GetString()!.Trim();
                 if (root.TryGetProperty("release_key_fingerprint", out var rkp) && !string.IsNullOrWhiteSpace(rkp.GetString()))
                     releaseKeyFingerprint = rkp.GetString()!.Trim();
+                // 发布形态（第十轮 T9）：可选字段，缺省 ""；只接受合法值，非法值按缺省处理
+                if (root.TryGetProperty("flavor", out var flp) && !string.IsNullOrWhiteSpace(flp.GetString()) &&
+                    NodeIdentityStore.IsValidReleaseFlavor(flp.GetString()))
+                    flavor = flp.GetString()!.Trim().ToLowerInvariant();
                 if (root.TryGetProperty("notes", out var np))
                 {
                     if (np.ValueKind == JsonValueKind.Array)
@@ -1379,15 +1715,16 @@ public sealed class RegistryHubStore
             DownloadUrl = "/download",
             HubDeviceId = _identity.DeviceId,
             // 兼容路径：中心身份私钥签名（阶段1/2）。客户端在拿不到发版签名时才会回退到它。
-            Signature = _identity.SignReleaseManifest(version, sha256, size),
+            // flavor 非空时进签名串（第十轮 T9）；旧清单（无 flavor）签名串不变，新旧互认。
+            Signature = _identity.SignReleaseManifest(version, sha256, size, flavor),
             ReleaseSignature = releaseSignature,
             ReleaseKeyFingerprint = releaseKeyFingerprint
         };
 
         lock (_releaseCacheLock)
-            _releaseCache = (cacheKey, manifest);
+            _releaseCache = (cacheKey, manifest, flavor);
 
-        return manifest;
+        return (manifest, flavor);
     }
 
     private static bool VerifyUserDeviceHeadersUnsafe(
@@ -1395,7 +1732,9 @@ public sealed class RegistryHubStore
         string method,
         string pathAndQuery,
         IReadOnlyDictionary<string, string>? headers,
-        out BoundDevice? matched)
+        out BoundDevice? matched,
+        string? bodySha256 = null,
+        bool consumeReplay = true)
     {
         matched = null;
         if (headers is null) return false;
@@ -1409,11 +1748,40 @@ public sealed class RegistryHubStore
             d.DeviceId.Equals(devId, StringComparison.OrdinalIgnoreCase) &&
             !string.IsNullOrWhiteSpace(d.PublicKeyPem));
         if (bound is null) return false;
-        if (!NodeIdentityStore.VerifyRequestSignature(bound.PublicKeyPem, method, pathAndQuery, devId, ts, sig))
-            return false;
+
+        bool verified;
+        if (headers.TryGetValue("X-LanDoc-Nonce", out var nonce) && !string.IsNullOrWhiteSpace(nonce))
+        {
+            // v2 签名（第十轮基础契约）：签名里绑定了 nonce、「打给谁」（主机:端口）与请求体哈希（复审 A-3）。
+            // 目标主机必须就是本请求的 Host，否则签名搬到别的主机也能用；旧格式签名（无 nonce）照常可验。
+            headers.TryGetValue("X-LanDoc-Target", out var target);
+            if (!string.IsNullOrWhiteSpace(target) && headers.TryGetValue("Host", out var host) &&
+                !SameAuthority(target, host))
+                return false;
+            verified = NodeIdentityStore.VerifyRequestSignature(bound.PublicKeyPem, method, pathAndQuery, devId, ts, sig, 300, nonce, target, null);
+            if (!verified && !string.IsNullOrWhiteSpace(bodySha256))
+                verified = NodeIdentityStore.VerifyRequestSignature(bound.PublicKeyPem, method, pathAndQuery, devId, ts, sig, 300, nonce, target, bodySha256);
+        }
+        else
+        {
+            verified = NodeIdentityStore.VerifyRequestSignature(bound.PublicKeyPem, method, pathAndQuery, devId, ts, sig);
+        }
+        if (!verified) return false;
+        // 同一 (设备, 签名) 在时间窗内只能用一次（复审 A-3 / P4：签名可跨来源 IP 重放）
+        if (consumeReplay && !NodeIdentityStore.TryConsumeSeenRequest(devId, sig)) return false;
         matched = bound;
         return true;
     }
+
+    private static string NormalizeAuthority(string? s)
+    {
+        var t = (s ?? "").Trim().ToLowerInvariant();
+        if (t.EndsWith(":80", StringComparison.Ordinal) || t.EndsWith(":443", StringComparison.Ordinal))
+            t = t[..t.LastIndexOf(':')];
+        return t;
+    }
+
+    private static bool SameAuthority(string a, string b) => NormalizeAuthority(a) == NormalizeAuthority(b);
 }
 
 public static class RegistryHubServerHost
@@ -1438,6 +1806,22 @@ public static class RegistryHubServerHost
 
         var app = builder.Build();
         var rateLimiter = new SlidingWindowRateLimiter(150, 60);
+        // /libraries 响应体的序列化选项：与 Results.Json 的默认行为一致（Web 默认 + 非 ASCII 不转义），签名与返回用的是同一份字节
+        var libsJsonOpts = new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        {
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        };
+        // 复审 A-4：同一来源每分钟超过 30 次「带 name 的 /libraries」请求 → 429（防按姓名枚举受限库元数据）
+        var nameQueryLimiter = new SlidingWindowRateLimiter(30, 60);
+
+        // 读完整请求体：既给 JSON 解析用，也算 SHA-256 供 v2 请求签名（绑定请求体）校验
+        static async Task<(string Text, string Sha256)> ReadRawBodyAsync(HttpContext ctx)
+        {
+            using var ms = new MemoryStream();
+            await ctx.Request.Body.CopyToAsync(ms, ctx.RequestAborted);
+            var bytes = ms.ToArray();
+            return (Encoding.UTF8.GetString(bytes), Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
+        }
 
         bool GuardCidr(HttpContext ctx, out string clientIp)
         {
@@ -1481,7 +1865,7 @@ public static class RegistryHubServerHost
             if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
             var q = NetworkUtils.ParseQueryCompat(ctx.Request.QueryString.Value);
             var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
-            var libs = store.GetVisibleLibraries(ip, q.GetValueOrDefault("name", ""), ExtractHeaders(ctx), ctx.Request.Method, pathAndQuery);
+            var libs = store.GetVisibleLibraries(ip, q.GetValueOrDefault("name", ""), ExtractHeaders(ctx), ctx.Request.Method, pathAndQuery, getConfig().Fence.AllowedIntranetCidrs);
             var release = store.GetPublishedReleaseInfo(getConfig());
             return Results.Json(new
             {
@@ -1502,7 +1886,7 @@ public static class RegistryHubServerHost
             if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
             var q = NetworkUtils.ParseQueryCompat(ctx.Request.QueryString.Value);
             var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
-            var libs = store.GetVisibleLibraries(ip, q.GetValueOrDefault("name", ""), ExtractHeaders(ctx), ctx.Request.Method, pathAndQuery);
+            var libs = store.GetVisibleLibraries(ip, q.GetValueOrDefault("name", ""), ExtractHeaders(ctx), ctx.Request.Method, pathAndQuery, getConfig().Fence.AllowedIntranetCidrs);
             var release = store.GetPublishedReleaseInfo(getConfig());
             return Results.Json(new
             {
@@ -1520,7 +1904,7 @@ public static class RegistryHubServerHost
         app.MapGet("/api/update", (HttpContext ctx) =>
         {
             if (!GuardCidr(ctx, out _)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
-            var release = store.GetPublishedReleaseInfo(getConfig());
+            var (release, flavor) = store.GetPublishedReleaseWithFlavor(getConfig());
             return Results.Json(new
             {
                 ok = true,
@@ -1534,7 +1918,9 @@ public static class RegistryHubServerHost
                 hubDeviceId = release.HubDeviceId,
                 signature = release.Signature,
                 releaseSignature = release.ReleaseSignature,
-                releaseKeyFingerprint = release.ReleaseKeyFingerprint
+                releaseKeyFingerprint = release.ReleaseKeyFingerprint,
+                // 发布形态（第十轮 T9）：非空时已进 signature 的签名串，客户端须用 VerifyReleaseManifest(..., flavor) 验
+                flavor
             });
         });
 
@@ -1543,9 +1929,13 @@ public static class RegistryHubServerHost
             if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
             var q = NetworkUtils.ParseQueryCompat(ctx.Request.QueryString.Value);
             var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
-            var libs = store.GetVisibleLibraries(ip, q.GetValueOrDefault("name", ""), ExtractHeaders(ctx), ctx.Request.Method, pathAndQuery);
-            var release = store.GetPublishedReleaseInfo(getConfig());
-            return Results.Json(new
+            var name = q.GetValueOrDefault("name", "");
+            // 复审 A-4：未签名的「按姓名查询」每来源每分钟最多 30 次（签名请求来自正常客户端心跳，不计）
+            if (!string.IsNullOrWhiteSpace(name) && !ctx.Request.Headers.ContainsKey("X-LanDoc-Sig") && !nameQueryLimiter.Allow(ip))
+                return Results.Json(new { error = "too many name queries, slow down" }, statusCode: 429);
+            var libs = store.GetVisibleLibraries(ip, name, ExtractHeaders(ctx), ctx.Request.Method, pathAndQuery, getConfig().Fence.AllowedIntranetCidrs);
+            var (release, flavor) = store.GetPublishedReleaseWithFlavor(getConfig());
+            var payload = new
             {
                 count = libs.Count,
                 online = libs.Count(x => (bool)x["online"]),
@@ -1553,10 +1943,21 @@ public static class RegistryHubServerHost
                 latest_version = release.Available ? release.Version : AppConstants.Version,
                 update_release_signature = release.Available ? release.ReleaseSignature : "",
                 update_release_key_fingerprint = release.Available ? release.ReleaseKeyFingerprint : "",
+                update_flavor = release.Available ? flavor : "",
                 roster_version = store.RosterVersion,
                 server_time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
                 libraries = libs
-            });
+            };
+            // 复审 A-2：响应带签名头（X-LanDoc-Device/Ts/Sig/Nonce），对端中心桥接时验签；老客户端忽略这些头
+            // 序列化选项与原来的 Results.Json 完全一致（Web 默认 + 非 ASCII 不转义），否则中文库名会变成 \uXXXX；
+            // 验签用的 body 哈希必须与实际返回的字节完全相同
+            var body = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload, libsJsonOpts));
+            var (ts, nonce, sig) = store.SignHubLibrariesResponse(body);
+            ctx.Response.Headers["X-LanDoc-Device"] = store.Identity.DeviceId;
+            ctx.Response.Headers["X-LanDoc-Ts"] = ts;
+            ctx.Response.Headers["X-LanDoc-Nonce"] = nonce;
+            ctx.Response.Headers["X-LanDoc-Sig"] = sig;
+            return Results.Text(Encoding.UTF8.GetString(body), "application/json");
         });
 
         app.MapPost("/register", async (HttpContext ctx) =>
@@ -1565,8 +1966,8 @@ public static class RegistryHubServerHost
             try
             {
                 using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
-                var entry = store.Register(ip, doc.RootElement);
-                var release = store.GetPublishedReleaseInfo(getConfig());
+                var entry = store.Register(ip, doc.RootElement, ExtractHeaders(ctx), ctx.Request.Method, ctx.Request.Path + ctx.Request.QueryString.Value);
+                var (release, flavor) = store.GetPublishedReleaseWithFlavor(getConfig());
                 var latestVer = release.Available ? release.Version : AppConstants.Version;
                 bool upgrade = release.Available && SemVerHelper.Compare(latestVer, entry.Version) > 0;
                 return Results.Json(new
@@ -1583,6 +1984,8 @@ public static class RegistryHubServerHost
                     update_signature = release.Available ? release.Signature : "",
                     update_release_signature = release.Available ? release.ReleaseSignature : "",
                     update_release_key_fingerprint = release.Available ? release.ReleaseKeyFingerprint : "",
+                    update_flavor = release.Available ? flavor : "",
+                    verified = entry.Verified,
                     roster_version = store.RosterVersion
                 });
             }
@@ -1686,10 +2089,35 @@ public static class RegistryHubServerHost
             var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx));
             if (actorRole is not (UserRole.Admin or UserRole.SuperAdmin))
                 return Results.Json(new { error = "仅管理员可管理全院账号与角色" }, statusCode: 403);
+            // 复审第十轮 T13：不下发 boundDevices[].browserTokenHash（前端不使用；减少凭据泄露面），publicKeyPem 保留
+            var users = store.ListUsers().Select(u => new
+            {
+                u.Username,
+                u.Department,
+                u.Role,
+                u.StaticIps,
+                boundDevices = u.BoundDevices.Select(d => new
+                {
+                    d.DeviceId,
+                    d.DeviceLabel,
+                    d.PublicKeyPem,
+                    d.BoundAt,
+                    d.LastIp,
+                    d.LastUsedAt,
+                    d.BoundSource,
+                    d.BrowserTokenExpiresAt
+                }),
+                u.RevokedDevices,
+                u.Enabled,
+                u.LastLoginIp,
+                u.LastLoginAt,
+                u.UpdatedAtUnix,
+                u.DeletedAtUnix
+            }).ToList();
             return Results.Json(new
             {
                 ok = true,
-                users = store.ListUsers(),
+                users,
                 activationSummaries = store.GetActiveActivationSummaries(actorRole.Value)
             });
         });
@@ -1698,10 +2126,11 @@ public static class RegistryHubServerHost
         {
             if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
             var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
-            var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx));
+            var (bodyJson, bodySha) = await ReadRawBodyAsync(ctx);
+            var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx), bodySha);
             if (actorRole is not (UserRole.Admin or UserRole.SuperAdmin))
                 return Results.Json(new { error = "仅管理员可修改全院账号" }, statusCode: 403);
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            using var doc = JsonDocument.Parse(bodyJson);
             var root = doc.RootElement;
             var username = root.TryGetProperty("username", out var un) ? un.GetString() ?? "" : "";
             var department = root.TryGetProperty("department", out var dp) ? dp.GetString() ?? "" : "";
@@ -1715,7 +2144,7 @@ public static class RegistryHubServerHost
                 ips.AddRange((it.GetString() ?? "").Split(new[] { ',', '，', ';', '；', ' ', '\n' }, StringSplitOptions.RemoveEmptyEntries));
 
             var (ok, err, user) = store.UpsertUser(username, department, role, ips, enabled, actorRole.Value);
-            if (!ok) return Results.Json(new { error = err }, statusCode: err.Contains("仅超级管理员") ? 403 : 400);
+            if (!ok) return Results.Json(new { error = err }, statusCode: 400);
             return Results.Json(new { ok = true, user });
         });
 
@@ -1723,10 +2152,11 @@ public static class RegistryHubServerHost
         {
             if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
             var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
-            var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx));
+            var (bodyJson, bodySha) = await ReadRawBodyAsync(ctx);
+            var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx), bodySha);
             if (actorRole is not (UserRole.Admin or UserRole.SuperAdmin))
                 return Results.Json(new { error = "仅管理员可删除账号" }, statusCode: 403);
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            using var doc = JsonDocument.Parse(bodyJson);
             var root = doc.RootElement;
             var names = new List<string>();
             if (root.TryGetProperty("username", out var un) && !string.IsNullOrWhiteSpace(un.GetString()))
@@ -1735,7 +2165,7 @@ public static class RegistryHubServerHost
                 names.AddRange(arr.EnumerateArray().Select(x => x.GetString() ?? ""));
 
             var (ok, err, removed) = store.DeleteUsers(names, actorRole.Value);
-            if (!ok) return Results.Json(new { error = err }, statusCode: err.Contains("仅超级管理员") ? 403 : 400);
+            if (!ok) return Results.Json(new { error = err }, statusCode: 400);
             return Results.Json(new { ok = true, removed });
         });
 
@@ -1743,10 +2173,11 @@ public static class RegistryHubServerHost
         {
             if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
             var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
-            var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx));
+            var (bodyJson, bodySha) = await ReadRawBodyAsync(ctx);
+            var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx), bodySha);
             if (actorRole is not (UserRole.Admin or UserRole.SuperAdmin))
                 return Results.Json(new { error = "仅管理员可批量导入全院账号" }, statusCode: 403);
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            using var doc = JsonDocument.Parse(bodyJson);
             var csvText = doc.RootElement.TryGetProperty("csvText", out var ctProp) ? ctProp.GetString() ?? "" : "";
             var (imported, total, warnings) = store.ImportUsersFromCsv(csvText, actorRole.Value);
             if (imported == 0) return Results.Json(new { error = "未解析到有效的同事记录" }, statusCode: 400);
@@ -1757,13 +2188,14 @@ public static class RegistryHubServerHost
         {
             if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
             var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
-            var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx));
+            var (bodyJson, bodySha) = await ReadRawBodyAsync(ctx);
+            var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx), bodySha);
             if (actorRole is not (UserRole.Admin or UserRole.SuperAdmin))
                 return Results.Json(new { error = "仅管理员可签发设备激活码" }, statusCode: 403);
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            using var doc = JsonDocument.Parse(bodyJson);
             var username = doc.RootElement.TryGetProperty("username", out var un) ? un.GetString() ?? "" : "";
             var (ok, err, code) = store.CreateActivationCode(username, actorRole.Value);
-            if (!ok) return Results.Json(new { error = err }, statusCode: err.Contains("仅超级管理员") ? 403 : 400);
+            if (!ok) return Results.Json(new { error = err }, statusCode: 400);
             return Results.Json(new { ok = true, activation = code });
         });
 
@@ -1771,15 +2203,14 @@ public static class RegistryHubServerHost
         {
             if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
             var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
-            var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx));
+            var (bodyJson, bodySha) = await ReadRawBodyAsync(ctx);
+            var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx), bodySha);
             if (actorRole is not (UserRole.Admin or UserRole.SuperAdmin))
                 return Results.Json(new { error = "仅管理员可解绑设备" }, statusCode: 403);
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            using var doc = JsonDocument.Parse(bodyJson);
             var username = doc.RootElement.TryGetProperty("username", out var un) ? un.GetString() ?? "" : "";
             var deviceId = doc.RootElement.TryGetProperty("deviceId", out var di) ? di.GetString() ?? "" : "";
             var (ok, err) = store.RevokeUserDevice(username, deviceId, actorRole.Value);
-            if (!ok && err.Contains("仅超级管理员"))
-                return Results.Json(new { error = err }, statusCode: 403);
             return Results.Json(new { ok, error = err });
         });
 
@@ -1843,18 +2274,18 @@ public static class RegistryHubServerHost
         {
             if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
             var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
-            var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx));
+            var (csv, bodySha) = await ReadRawBodyAsync(ctx);
+            var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx), bodySha);
             if (actorRole is not (UserRole.Admin or UserRole.SuperAdmin))
                 return Results.Json(new { error = "只允许登记中心所在机器或管理员账号发布全院通讯录" }, statusCode: 403);
-            using var sr = new StreamReader(ctx.Request.Body, Encoding.UTF8);
-            var csv = await sr.ReadToEndAsync();
             try
             {
                 var (entries, warnings) = RosterBookHelper.ParseCsv(csv);
                 if (entries.Count == 0)
                     return Results.Json(new { error = "名单为空" }, statusCode: 400);
                 var normalized = RosterBookHelper.FormatCsv(entries);
-                File.WriteAllText(store.RosterFilePath, normalized, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+                store.WriteRosterFileAtomic(normalized); // 复审 A-9：tmp + Move，不再直写
+                store.Audit("roster.publish", ip, "", "", "ok", $"count={entries.Count} by={actorRole}");
                 var (_, _, importWarnings) = store.ImportUsersFromCsv(normalized, actorRole.Value);
                 warnings.AddRange(importWarnings);
                 return Results.Json(new
@@ -1874,11 +2305,16 @@ public static class RegistryHubServerHost
         app.MapGet("/skill.zip", (HttpContext ctx) =>
         {
             if (!GuardCidr(ctx, out _)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var cfg = getConfig();
             var host = ctx.Request.Host.Value;
             // 跟随实际监听协议（复审第七轮 #4：原来写死 http://，中心上 HTTPS 后导出的 skill 连不上）
             var scheme = certificate is not null ? "https" : "http";
-            var regUrl = string.IsNullOrWhiteSpace(host) ? $"{scheme}://127.0.0.1:{port}" : $"{scheme}://{host}";
-            var zipBytes = BuildClientSkillZip(regUrl, getConfig().Fence.PinnedHubCertSha256);
+            // 复审第九轮 #8b：中心地址优先取配置的 RegistryUrl（中心主机上即自己的对外地址），拿不到再用请求 Host；
+            // 指纹取配置里的中心证书指纹（而不是客户端自己的信任配置）
+            var regUrl = !string.IsNullOrWhiteSpace(cfg.RegistryUrl)
+                ? cfg.RegistryUrl.Trim().TrimEnd('/')
+                : (string.IsNullOrWhiteSpace(host) ? $"{scheme}://127.0.0.1:{port}" : $"{scheme}://{host}");
+            var zipBytes = BuildClientSkillZip(regUrl, cfg.Fence.PinnedHubCertSha256);
             return Results.File(zipBytes, "application/zip", "lan-lib-search.zip");
         });
 
@@ -1913,7 +2349,9 @@ public static class RegistryHubServerHost
                 return $"<tr><td>{ownerDisplay}</td>" +
                        $"<td><a href='{System.Net.WebUtility.HtmlEncode(Convert.ToString(l["url"]))}'>{System.Net.WebUtility.HtmlEncode(Convert.ToString(l["lib_name"]))}</a></td>" +
                        $"<td>{docDisplay}</td>" +
-                       $"<td>{((bool)l["online"] ? "<span style='color:#16a34a'>● 在线</span>" : "<span style='color:#94a3b8'>○ 离线</span>")}</td></tr>";
+                       $"<td>{((bool)l["online"] ? "<span style='color:#16a34a'>● 在线</span>" : "<span style='color:#94a3b8'>○ 离线</span>")}" +
+                       (!((bool)l["verified"]) ? " <span title='登记时未提供该账号已绑定设备的签名' style='color:#b45309;font-size:12px'>未验证</span>" : "") +
+                       "</td></tr>";
             }));
             if (string.IsNullOrEmpty(rows))
                 rows = "<tr><td colspan='4' style='color:#64748b;text-align:center;padding:20px'>当前没有对你的 IP 开放的在线资料库</td></tr>";
@@ -1966,7 +2404,8 @@ public static class RegistryHubServerHost
                 foreach (var name in embedded)
                 {
                     if (name.Contains("__pycache__", StringComparison.OrdinalIgnoreCase)) continue;
-                    var rel = name.Substring("skill/".Length);
+                    // 复审第九轮 #8a：Windows 上嵌入资源的 LogicalName 带反斜杠（scripts\query.py），ZIP 条目统一用 /
+                    var rel = name.Substring("skill/".Length).Replace('\\', '/');
                     var entry = zf.CreateEntry($"lan-lib-search/{rel}");
                     using var es = entry.Open();
                     using var rs = asm.GetManifestResourceStream(name);
@@ -1996,7 +2435,9 @@ public static class RegistryHubServerHost
             var cfgJson = JsonSerializer.Serialize(new
             {
                 registry = registryUrl.TrimEnd('/'),
-                hub_cert_sha256 = pinnedCert
+                hub_cert_sha256 = pinnedCert,
+                // 复审第九轮 #8b：指纹只用于中心地址；各知识库节点按自身地址访问、不做指纹固定
+                pin_scope = "hub"
             }, new JsonSerializerOptions { WriteIndented = true });
             var cfgEntry = zf.CreateEntry("lan-lib-search/scripts/config.json");
             using (var cs = cfgEntry.Open())

@@ -365,7 +365,8 @@ public sealed class V11FeatureTests : IDisposable
         Assert.Equal("陈鋆的资料库", parsed[0].LibName);
 
         store.MergePeerHubLibraries(parsed);
-        var visible = store.GetVisibleLibraries("10.91.1.206");
+        // 桥接条目 allow_cidrs 为空：对中心允许网段内的来源可见（复审 A-2），网段由调用方传入，与生产 /libraries 路由一致
+        var visible = store.GetVisibleLibraries("10.91.1.206", allowedViewerCidrs: ["10.91.0.0/16"]);
         var chen1 = visible.First(x => (string)x["key"] == "10.91.1.197:8768");
         Assert.Equal(1093, (int)chen1["doc_count"]);
         Assert.Equal("陈鋆的资料库", (string)chen1["lib_name"]);

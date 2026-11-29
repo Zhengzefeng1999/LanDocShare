@@ -9,7 +9,7 @@ Set-Location $root
 # ---- 防呆检查：版本号必须递增 ----
 # 踩过的坑（2026-11-29）：改完代码忘了升版本号，中心发布的版本号与已装机器相同，
 # 结果「已装机器永远看不到更新」，只能手工换包。这里硬拦：同一版本号不允许重新打包。
-$newVersion = "1.2.22"
+$newVersion = "1.2.25"
 $distDir = Join-Path $root "distribution"
 $prevManifestPath = Join-Path $distDir "latest.json"
 $prevVersion = ""
@@ -117,20 +117,33 @@ $newVersion = "1.2.22"
 $sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
 $size = (Get-Item $zipPath).Length
 $manifest = @{
-    version = "1.2.22"
+    version = "1.2.25"
     file = "LanDocShare.zip"
     sha256 = $sha
     size = $size
     released_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
     # 面向普通用户的更新说明：只写「这次修了什么、要不要动」，历史流水在 CHANGELOG.md
     notes = @(
+        "更新包改用独立的发版签名校验，中心机器被入侵也推不动恶意更新",
         "审计页面按账号角色显示对应内容",
-        "AI 助手查询结果里自己的库优先显示",
-        "安装包精简并去除调试信息，体积更小"
+        "AI 助手查询结果里自己的库优先显示"
     )
     platform = "windows-x64"
 } | ConvertTo-Json -Depth 4
 Set-Content -Path "$distDir\latest.json" -Value $manifest -Encoding UTF8
+
+# ---- 阶段2/3：用发版私钥给清单签名 ----
+# 私钥不在本机时（例如在另一台保管密钥的机器上），跳过并提示，
+# 此时中心会退回「用自己身份私钥签」（阶段1 行为），不会让已装机器升不了。
+$signTool = Join-Path $PSScriptRoot "release_key_tool.py"
+$keyDir = "D:\LanDocShare-release-key"
+if ((Test-Path $signTool) -and (Test-Path (Join-Path $keyDir "release_private_key.dpapi"))) {
+    Write-Host "用发版私钥签署发布清单…" -ForegroundColor Cyan
+    & python $signTool --keydir $keyDir sign (Join-Path $distDir "latest.json")
+    if ($LASTEXITCODE -ne 0) { throw "清单签名失败（exit $LASTEXITCODE），已中止打包！" }
+} else {
+    Write-Host "本机没有发版私钥：清单不带发版签名，中心将用自身身份私钥签（阶段1 行为）" -ForegroundColor Yellow
+}
 
 # ---- 打包后自检：清单与实际 zip 必须一致 ----
 # 踩过的坑（2026-11-29）：脚本在「压缩完 zip 之后、写清单之前」抛异常，

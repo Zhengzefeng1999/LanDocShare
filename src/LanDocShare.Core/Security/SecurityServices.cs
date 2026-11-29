@@ -228,6 +228,22 @@ public sealed class NodeIdentityStore
         return Convert.ToBase64String(ecdsa.SignData(bytes, HashAlgorithmName.SHA256));
     }
 
+    /// <summary>公钥指纹 = SHA-256(DER SubjectPublicKeyInfo) 十六进制小写。用于诊断/轮换。</summary>
+    public static string PublicKeyFingerprint(string? publicKeyPem)
+    {
+        if (string.IsNullOrWhiteSpace(publicKeyPem)) return "";
+        try
+        {
+            using var ecdsa = ECDsa.Create();
+            ecdsa.ImportFromPem(publicKeyPem.Trim());
+            return Convert.ToHexString(SHA256.HashData(ecdsa.ExportSubjectPublicKeyInfo())).ToLowerInvariant();
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
     public static bool VerifyReleaseManifest(string? publicKeyPem, string version, string sha256, long size, string signatureBase64)
     {
         if (string.IsNullOrWhiteSpace(publicKeyPem) || string.IsNullOrWhiteSpace(version) ||

@@ -68,14 +68,18 @@ public sealed class UpdateService
         }
     }
 
-    public void ObserveFromHeartbeat(string? version, string? sha256, long size, IReadOnlyList<string>? notes, string? signature)
+    public void ObserveFromHeartbeat(
+        string? version,
+        string? sha256,
+        long size,
+        IReadOnlyList<string>? notes,
+        string? signature,
+        string? releaseSignature = null)
     {
         if (string.IsNullOrWhiteSpace(version)) return;
         var cfg = _getConfig();
-        bool validManifest = !string.IsNullOrWhiteSpace(sha256) &&
-                             size > 0 &&
-                             !string.IsNullOrWhiteSpace(signature) &&
-                             VerifyReleaseSignature(cfg, version, sha256, size, signature);
+        bool validManifest = !string.IsNullOrWhiteSpace(sha256) && size > 0 &&
+                             VerifyAnySignature(cfg, version, sha256!, size, signature, releaseSignature);
         if (!validManifest) return;
 
         bool hasUpdate = SemVerHelper.Compare(version, AppConstants.Version) > 0;
@@ -124,7 +128,7 @@ public sealed class UpdateService
                     continue;
                 }
 
-                if (!VerifyReleaseSignature(trustedKeys, manifest.Version, manifest.Sha256, manifest.Size, manifest.Signature))
+                if (!VerifyAnySignature(cfg, manifest.Version, manifest.Sha256, manifest.Size, manifest.Signature, manifest.ReleaseSignature))
                 {
                     lastErr = "登记中心更新清单签名校验失败";
                     continue;
@@ -192,7 +196,7 @@ public sealed class UpdateService
                 {
                     var m = await FetchManifestAsync(regUrl, ct);
                     if (m is not null && m.Available &&
-                        VerifyReleaseSignature(trustedKeys, m.Version, m.Sha256, m.Size, m.Signature))
+                        VerifyAnySignature(cfg, m.Version, m.Sha256, m.Size, m.Signature, m.ReleaseSignature))
                     {
                         chosenHub = regUrl;
                         manifest = m;
@@ -377,6 +381,54 @@ public sealed class UpdateService
 
     private bool VerifyReleaseSignature(WorkspaceConfig cfg, string version, string sha256, long size, string signature)
         => VerifyReleaseSignature(ResolveTrustedReleaseKeys(cfg), version, sha256, size, signature);
+
+    /// <summary>
+    /// 校验一份清单。
+    ///
+    /// 判定规则（刻意做成「有发版公钥就不许回退」）：
+    ///   · 客户端持有发版公钥（= 装的是 1.2.23 及以后）→ 只认发版签名，缺了或验不过一律拒绝。
+    ///     这是必须的：否则攻击者拿到中心私钥后，只要把发版签名删掉、
+    ///     再附一个自己签的中心签名，就能绕过整套拆分。
+    ///   · 客户端没有发版公钥（1.2.22 及更早）→ 走原有中心签名校验，保证升级链不断。
+    ///
+    /// 代价：发版私钥丢失后没有任何回退路径（已写进恢复说明）。
+    /// 这个代价是有意接受的 —— 可回退的签名校验不叫签名校验。
+    /// </summary>
+    private bool VerifyAnySignature(
+        WorkspaceConfig cfg,
+        string version,
+        string sha256,
+        long size,
+        string? identitySignature,
+        string? releaseSignature)
+    {
+        var releaseKeys = ResolveReleaseOnlyKeys(cfg);
+        if (releaseKeys.Count > 0)
+        {
+            // 严格模式：只认发版签名
+            return !string.IsNullOrWhiteSpace(releaseSignature) &&
+                   VerifyReleaseSignature(releaseKeys, version, sha256, size, releaseSignature!);
+        }
+
+        // 兼容模式：老安装不认识发版密钥，继续用中心身份公钥
+        return !string.IsNullOrWhiteSpace(identitySignature) &&
+               VerifyReleaseSignature(ResolveTrustedReleaseKeys(cfg), version, sha256, size, identitySignature!);
+    }
+
+    /// <summary>只含发版公钥的信任集（不含中心身份公钥），用于「发版签名优先」判定。</summary>
+    private List<string> ResolveReleaseOnlyKeys(WorkspaceConfig cfg)
+    {
+        var keys = new List<string>();
+        void Add(string? pem)
+        {
+            var v = (pem ?? "").Trim();
+            if (v.Length == 0) return;
+            if (!keys.Contains(v, StringComparer.Ordinal)) keys.Add(v);
+        }
+        Add(cfg.Fence.PinnedReleasePublicKeyPem);
+        Add(WorkspaceConfig.TryReadShippedReleasePublicKeyPem());
+        return keys;
+    }
 
     private static List<string> GetHubUrls(WorkspaceConfig cfg)
     {

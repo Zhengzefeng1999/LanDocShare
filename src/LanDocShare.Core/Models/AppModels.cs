@@ -6,7 +6,7 @@ namespace LanDocShare.Core.Models;
 
 public static class AppConstants
 {
-    public const string Version = "1.2.22";
+    public const string Version = "1.2.25";
     public const int DefaultLibraryPort = 8766;
     public const int DefaultRegistryPort = 8767;
     public const int DefaultUdpDiscoveryPort = 48766;
@@ -122,7 +122,24 @@ public sealed class ReleaseManifestDto
     public List<string> Notes { get; set; } = [];
     public string DownloadUrl { get; set; } = "/download";
     public string HubDeviceId { get; set; } = "";
+
+    /// <summary>
+    /// 中心用【自身身份私钥】对清单做的签名（阶段1/2 的兼容路径）。
+    /// 中心机器被攻破即可伪造，因此阶段3 起降级为「全部校验都不成立」时的回退。
+    /// </summary>
     public string Signature { get; set; } = "";
+
+    /// <summary>
+    /// 发版私钥对清单做的签名（阶段3 起的主路径）。私钥离线保管，中心机器上不存在，
+    /// 所以即使中心被攻破也签不出这个字段 —— 这是「中心沦陷也推不动恶意更新」的关键。
+    /// </summary>
+    public string ReleaseSignature { get; set; } = "";
+
+    /// <summary>
+    /// 发版公钥指纹（sha256 of DER SubjectPublicKeyInfo），用于客户端诊断
+    /// 「我这把公钥和清单是不是同一把」，以及将来轮换密钥时区分版本。
+    /// </summary>
+    public string ReleaseKeyFingerprint { get; set; } = "";
 }
 
 public sealed class UpdateStatusDto

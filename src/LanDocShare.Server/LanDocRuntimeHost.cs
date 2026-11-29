@@ -262,9 +262,9 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             if (ver > GetDepartmentRosterSnapshot().RosterVersion)
                 _ = SyncDepartmentRosterAsync(force: true);
         };
-        Federation.HubUpdateObserved += (ver, sha, size, notes, sig) =>
+        Federation.HubUpdateObserved += (ver, sha, size, notes, sig, relSig) =>
         {
-            Updater.ObserveFromHeartbeat(ver, sha, size, notes, sig);
+            Updater.ObserveFromHeartbeat(ver, sha, size, notes, sig, relSig);
         };
 
         Fence.StatusChanged += _ => RuntimeStatusChanged?.Invoke();

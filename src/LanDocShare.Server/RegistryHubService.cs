@@ -1334,6 +1334,8 @@ public sealed class RegistryHubStore
         string version = AppConstants.Version;
         string releasedAt = zipInfo.LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss");
         var notes = new List<string>();
+        string releaseSignature = "";
+        string releaseKeyFingerprint = "";
         if (!string.IsNullOrEmpty(latestJsonPath) && File.Exists(latestJsonPath))
         {
             try
@@ -1344,6 +1346,11 @@ public sealed class RegistryHubStore
                     version = vp.GetString()!.Trim();
                 if (root.TryGetProperty("released_at", out var rp) && !string.IsNullOrWhiteSpace(rp.GetString()))
                     releasedAt = rp.GetString()!.Trim();
+                // 发版签名由打包机上的 release_key_tool.py 写入；中心只负责原样转发。
+                if (root.TryGetProperty("release_signature", out var rsp) && !string.IsNullOrWhiteSpace(rsp.GetString()))
+                    releaseSignature = rsp.GetString()!.Trim();
+                if (root.TryGetProperty("release_key_fingerprint", out var rkp) && !string.IsNullOrWhiteSpace(rkp.GetString()))
+                    releaseKeyFingerprint = rkp.GetString()!.Trim();
                 if (root.TryGetProperty("notes", out var np))
                 {
                     if (np.ValueKind == JsonValueKind.Array)
@@ -1371,7 +1378,10 @@ public sealed class RegistryHubStore
             Notes = notes,
             DownloadUrl = "/download",
             HubDeviceId = _identity.DeviceId,
-            Signature = _identity.SignReleaseManifest(version, sha256, size)
+            // 兼容路径：中心身份私钥签名（阶段1/2）。客户端在拿不到发版签名时才会回退到它。
+            Signature = _identity.SignReleaseManifest(version, sha256, size),
+            ReleaseSignature = releaseSignature,
+            ReleaseKeyFingerprint = releaseKeyFingerprint
         };
 
         lock (_releaseCacheLock)
@@ -1479,6 +1489,8 @@ public static class RegistryHubServerHost
                 service = "landoc-registry",
                 version = AppConstants.Version,
                 latest_version = release.Available ? release.Version : AppConstants.Version,
+                update_release_signature = release.Available ? release.ReleaseSignature : "",
+                update_release_key_fingerprint = release.Available ? release.ReleaseKeyFingerprint : "",
                 roster_version = store.RosterVersion,
                 libraries = libs.Count,
                 server_time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
@@ -1497,6 +1509,8 @@ public static class RegistryHubServerHost
                 service = "landoc-registry",
                 version = AppConstants.Version,
                 latest_version = release.Available ? release.Version : AppConstants.Version,
+                update_release_signature = release.Available ? release.ReleaseSignature : "",
+                update_release_key_fingerprint = release.Available ? release.ReleaseKeyFingerprint : "",
                 roster_version = store.RosterVersion,
                 libraries = libs.Count,
                 roster_available = File.Exists(store.RosterFilePath)
@@ -1518,7 +1532,9 @@ public static class RegistryHubServerHost
                 notes = release.Notes,
                 download_url = release.DownloadUrl,
                 hubDeviceId = release.HubDeviceId,
-                signature = release.Signature
+                signature = release.Signature,
+                releaseSignature = release.ReleaseSignature,
+                releaseKeyFingerprint = release.ReleaseKeyFingerprint
             });
         });
 
@@ -1535,6 +1551,8 @@ public static class RegistryHubServerHost
                 online = libs.Count(x => (bool)x["online"]),
                 online_ttl_seconds = (int)RegistryHubStore.OnlineTtlSeconds,
                 latest_version = release.Available ? release.Version : AppConstants.Version,
+                update_release_signature = release.Available ? release.ReleaseSignature : "",
+                update_release_key_fingerprint = release.Available ? release.ReleaseKeyFingerprint : "",
                 roster_version = store.RosterVersion,
                 server_time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
                 libraries = libs
@@ -1563,6 +1581,8 @@ public static class RegistryHubServerHost
                     update_size = release.Available ? release.Size : 0,
                     update_notes = release.Available ? release.Notes : new List<string>(),
                     update_signature = release.Available ? release.Signature : "",
+                    update_release_signature = release.Available ? release.ReleaseSignature : "",
+                    update_release_key_fingerprint = release.Available ? release.ReleaseKeyFingerprint : "",
                     roster_version = store.RosterVersion
                 });
             }

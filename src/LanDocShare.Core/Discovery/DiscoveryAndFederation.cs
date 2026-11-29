@@ -139,7 +139,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
     public string LastRegistryStatus { get; private set; } = "未配置";
     public string LatestPublishedVersion { get; private set; } = "";
     public event Action<long>? HubRosterVersionObserved;
-    public event Action<string, string, long, IReadOnlyList<string>, string>? HubUpdateObserved;
+    public event Action<string, string, long, IReadOnlyList<string>, string, string>? HubUpdateObserved;
 
     public DiscoveryAndFederationService(
         Func<WorkspaceConfig> getConfig,
@@ -320,10 +320,11 @@ public sealed class DiscoveryAndFederationService : IDisposable
                         var updSha = doc.RootElement.TryGetProperty("update_sha256", out var usP) ? usP.GetString() ?? "" : "";
                         var updSize = doc.RootElement.TryGetProperty("update_size", out var uzP) && uzP.TryGetInt64(out var uzV) ? uzV : 0;
                         var updSig = doc.RootElement.TryGetProperty("update_signature", out var ugP) ? ugP.GetString() ?? "" : "";
+                        var updRelSig = doc.RootElement.TryGetProperty("update_release_signature", out var ursP) ? ursP.GetString() ?? "" : "";
                         var updNotes = new List<string>();
                         if (doc.RootElement.TryGetProperty("update_notes", out var unP) && unP.ValueKind == JsonValueKind.Array)
                             updNotes.AddRange(unP.EnumerateArray().Select(x => x.GetString() ?? "").Where(s => !string.IsNullOrWhiteSpace(s)));
-                        HubUpdateObserved?.Invoke(LatestPublishedVersion, updSha, updSize, updNotes, updSig);
+                        HubUpdateObserved?.Invoke(LatestPublishedVersion, updSha, updSize, updNotes, updSig, updRelSig);
                     }
                     if (doc.RootElement.TryGetProperty("roster_version", out var rvP) && rvP.TryGetInt64(out var rv) && rv > 0)
                         HubRosterVersionObserved?.Invoke(rv);

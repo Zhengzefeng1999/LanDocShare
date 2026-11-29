@@ -29,3 +29,7 @@ release_private_key*
 
 # 发版私钥保管说明不要入库（含本地路径与运维细节）
 packaging/发版私钥保管说明.md
+
+# 测试运行产物（dotnet test 的 TestResults/，含 blame-hang 转储，单次可达 GB 级）
+TestResults/
+*.dmp

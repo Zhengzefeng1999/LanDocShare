@@ -44,6 +44,8 @@ export const App: React.FC = () => {
   // 软件内自更新状态
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  // 更新说明默认只显示 3 条，避免把弹窗撑爆看不到按钮
+  const [showAllNotes, setShowAllNotes] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
 
@@ -636,9 +638,9 @@ export const App: React.FC = () => {
           <div
             role="dialog"
             aria-modal="true"
-            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
+            className="flex max-h-[80vh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
           >
-            <div className="flex items-start justify-between gap-3">
+            <div className="flex shrink-0 items-start justify-between gap-3 border-b border-slate-100 px-6 pt-6 pb-4 dark:border-zinc-800">
               <div className="flex items-center gap-2.5">
                 <div className="rounded-xl bg-emerald-50 p-2 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-300">
                   <ArrowUpCircle className="h-5 w-5" />
@@ -662,29 +664,37 @@ export const App: React.FC = () => {
               </button>
             </div>
 
-            <div className="mt-4 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5 text-xs dark:border-zinc-800 dark:bg-zinc-800/50">
-              <div className="mb-1.5 font-semibold text-slate-800 dark:text-zinc-200">更新内容</div>
+            {/* 内容区：独立滚动，永远不会把底部按钮挤出去 */}
+            <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
               {updateInfo.notes.length > 0 ? (
-                <ul className="space-y-1 text-slate-600 dark:text-zinc-300">
-                  {updateInfo.notes.map((n, i) => (
-                    <li key={i}>• {n}</li>
-                  ))}
-                </ul>
+                <>
+                  <ul className="space-y-1.5 text-xs text-slate-600 dark:text-zinc-300">
+                    {(showAllNotes ? updateInfo.notes : updateInfo.notes.slice(0, 3)).map((n, i) => (
+                      <li key={i} className="flex gap-1.5">
+                        <span className="shrink-0 text-emerald-600">·</span>
+                        <span>{n}</span>
+                      </li>
+                    ))}
+                  </ul>
+                  {updateInfo.notes.length > 3 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllNotes((v) => !v)}
+                      className="mt-2 text-[11px] font-medium text-blue-600 hover:underline"
+                    >
+                      {showAllNotes ? '收起' : `查看全部 ${updateInfo.notes.length} 条更新说明`}
+                    </button>
+                  )}
+                </>
               ) : (
-                <p className="text-slate-500">包含功能优化与安全稳定性更新。</p>
+                <p className="text-xs text-slate-500">包含功能优化与安全稳定性更新。</p>
               )}
-              {updateInfo.sha256 && (
-                <div className="mt-2.5 truncate border-t border-slate-200/70 pt-2 font-mono text-[10px] text-slate-400 dark:border-zinc-700">
-                  SHA-256：{updateInfo.sha256}
-                </div>
-              )}
+              <p className="mt-3 text-[11px] leading-relaxed text-slate-500">
+                更新不会影响你的账号与本地知识库索引。
+              </p>
             </div>
 
-            <p className="mt-3 text-[11px] text-slate-500">
-              更新包通过院内登记中心私钥签名与 SHA-256 校验后自动热替换程序目录，不会影响您的登录账号与本地知识库索引。
-            </p>
-
-            <div className="mt-5 flex justify-end gap-2">
+            <div className="flex shrink-0 justify-end gap-2 border-t border-slate-100 px-6 py-4 dark:border-zinc-800">
               <button
                 type="button"
                 onClick={() => setUpdateModalOpen(false)}

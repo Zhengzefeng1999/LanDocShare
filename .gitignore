@@ -33,3 +33,14 @@ packaging/发版私钥保管说明.md
 # 测试运行产物（dotnet test 的 TestResults/，含 blame-hang 转储，单次可达 GB 级）
 TestResults/
 *.dmp
+
+# 第十轮：密钥/运行期文件/缓存一律不入库（曾差点随补丁包带出）
+*.pfx
+*.p12
+*.key
+*.dpapi
+node_identity.json
+workspace.json
+.bench*/
+__pycache__/
+*.tsbuildinfo

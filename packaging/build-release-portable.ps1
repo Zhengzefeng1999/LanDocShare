@@ -1,0 +1,100 @@
+﻿param(
+    [switch]$SkipTests
+)
+
+# 面向「别人下载就能用」的发布包：
+# - self-contained：目标机器不需要装 .NET 8
+# - 只保留 zh-Hans / zh-Hant / en 语言资源（省 13MB）
+# - 附 hub.cer 与服务说明
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location $root
+
+Write-Host "=== [1/5] 构建前端 ===" -ForegroundColor Cyan
+$wwwrootAssets = "$root\src\LanDocShare.Server\wwwroot\assets"
+if (Test-Path $wwwrootAssets) { Remove-Item $wwwrootAssets -Recurse -Force }
+Push-Location "$root\src\LanDocShare.Web"
+npm run build
+$npmExit = $LASTEXITCODE
+Pop-Location
+if ($npmExit -ne 0) { throw "前端构建失败（npm run build 退出码 $npmExit）" }
+if (-not (Test-Path "$root\src\LanDocShare.Server\wwwroot\index.html")) { throw "前端产物缺失" }
+
+if (-not $SkipTests) {
+    Write-Host "=== [2/5] 运行测试 ===" -ForegroundColor Cyan
+    dotnet test "$root\LanDocShare.sln" -c Release --nologo
+    if ($LASTEXITCODE -ne 0) { throw "自动化测试未通过，已中止打包" }
+}
+
+Write-Host "=== [3/5] 发布 self-contained 便携版 ===" -ForegroundColor Cyan
+$pubDir = "$root\publish\LanDocShare-portable"
+if (Test-Path $pubDir) { Remove-Item $pubDir -Recurse -Force }
+dotnet publish "$root\src\LanDocShare.Desktop\LanDocShare.Desktop.csproj" `
+    -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false `
+    -o $pubDir --nologo
+if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败" }
+
+Write-Host "=== [4/5] 精简语言资源并注入站点配置 ===" -ForegroundColor Cyan
+# 只留中文（简/繁）与英文，其余卫星程序集删掉
+Get-ChildItem -Path $pubDir -Directory |
+    Where-Object { $_.Name -notin @('zh-Hans','zh-Hant','en','runtimes','wwwroot','skill') } |
+    ForEach-Object { Remove-Item $_.FullName -Recurse -Force }
+Get-ChildItem -Path $pubDir -Recurse -Include *.pdb -File | Remove-Item -Force -ErrorAction SilentlyContinue
+
+$localDefaults = Join-Path $PSScriptRoot "site_defaults.local.json"
+if (Test-Path $localDefaults) {
+    Copy-Item -LiteralPath $localDefaults -Destination "$pubDir\site_defaults.json" -Force
+    Write-Host "已注入 site_defaults.json（含中心地址与证书指纹）" -ForegroundColor DarkGray
+}
+
+# 证书公钥：供需要用浏览器直接访问中心的同事导入
+$cer = "D:\LanDocShare-v1\certs\hub.cer"
+if (Test-Path $cer) {
+    New-Item -ItemType Directory -Force -Path "$pubDir\certs" | Out-Null
+    Copy-Item -LiteralPath $cer -Destination "$pubDir\certs\hub.cer" -Force
+    Write-Host "已附带 certs\hub.cer" -ForegroundColor DarkGray
+}
+
+# 用户版说明
+$readme = @'
+LanDocShare · 局域网知识库共享
+=============================
+
+不需要安装 .NET，解压后双击 LanDocShare.exe 即可。
+
+第一次使用
+----------
+1) 双击 LanDocShare.exe
+2) 「新建知识库」选择一个存放文档的文件夹，或「直接挂载已有 index.db」
+3) 在「我的资料库」里把共享范围选成「部门共享」
+4) 同事就能在联合检索里查到你的库（只返回命中片段与表格，不给原文、不给下载）
+
+关于证书（certs\hub.cer）
+-----------------------
+登记中心用自签名 HTTPS。程序内部按证书指纹校验，不需要你装任何东西。
+只有当你用浏览器直接打开 https://10.91.1.206:8769 时，浏览器才会提示不安全；
+这时双击 certs\hub.cer 导入「受信任的根证书颁发机构」即可。
+
+常用热键
+--------
+Alt+Space  呼出工作台（在托盘后台运行）
+
+卸载
+----
+直接删除整个文件夹。数据在你自己的知识库目录里，不会被删。
+'@
+Set-Content -Path "$pubDir\使用说明.txt" -Value $readme -Encoding UTF8
+
+Write-Host "=== [5/5] 打包 ===" -ForegroundColor Cyan
+$distDir = "$root\distribution"
+New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+$zipName = "LanDocShare-portable-win-x64.zip"
+$zipPath = Join-Path $distDir $zipName
+if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+Compress-Archive -Path "$pubDir\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+$sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+$size = (Get-Item $zipPath).Length
+Write-Host ""
+Write-Host ("便携版: " + $zipPath) -ForegroundColor Green
+Write-Host ("大小: " + [Math]::Round($size / 1MB, 1) + " MB    sha256: " + $sha) -ForegroundColor Green

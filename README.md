@@ -21,7 +21,14 @@
 - 访问审计保留 30 天，可按人/时间/关键词筛选
 - 一键分发 AI Skill 和 MCP Server（`/mcp`），给 Agent 用
 
-## 快速开始
+## 下载直接用
+
+去 [Releases](https://github.com/Zhengzefeng1999/LanDocShare/releases) 下载
+`LanDocShare-portable-win-x64.zip`（约 87 MB），解压后双击 `LanDocShare.exe`。
+
+**不需要安装 .NET 或任何运行时。** 压缩包里已带 `使用说明.txt` 和 `certs/hub.cer`。
+
+## 快速开始（内网已有登记中心时）
 
 从院内登记中心下载 `LanDocShare.zip`，解压运行 `LanDocShare.exe`。
 

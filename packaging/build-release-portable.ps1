@@ -79,35 +79,15 @@ if (Test-Path $cer) {
     Write-Host "已附带 certs\hub.cer" -ForegroundColor DarkGray
 }
 
-# 用户版说明
-$readme = @'
-LanDocShare · 局域网知识库共享
-=============================
-
-不需要安装 .NET，解压后双击 LanDocShare.exe 即可。
-
-第一次使用
-----------
-1) 双击 LanDocShare.exe
-2) 「新建知识库」选择一个存放文档的文件夹，或「直接挂载已有 index.db」
-3) 在「我的资料库」里把共享范围选成「部门共享」
-4) 同事就能在联合检索里查到你的库（只返回命中片段与表格，不给原文、不给下载）
-
-关于证书（certs\hub.cer）
------------------------
-登记中心用自签名 HTTPS。程序内部按证书指纹校验，不需要你装任何东西。
-只有当你用浏览器直接打开 https://10.91.1.206:8769 时，浏览器才会提示不安全；
-这时双击 certs\hub.cer 导入「受信任的根证书颁发机构」即可。
-
-常用热键
---------
-Alt+Space  呼出工作台（在托盘后台运行）
-
-卸载
-----
-直接删除整个文件夹。数据在你自己的知识库目录里，不会被删。
-'@
-Set-Content -Path "$pubDir\使用说明.txt" -Value $readme -Encoding UTF8
+# 用户版说明：统一取 packaging\installer\使用说明-免安装版.txt（里面用 {VERSION} 占位）。
+# 这份说明会随发布包进安装包，也会出现在给人下载的 zip 里，所以只维护模板这一份。
+$readmeTemplate = Join-Path $root (Join-Path 'packaging' (Join-Path 'installer' '使用说明-免安装版.txt'))
+if (-not (Test-Path -LiteralPath $readmeTemplate)) { throw "找不到使用说明模板：$readmeTemplate" }
+$propsForReadme = Get-Content -LiteralPath (Join-Path $root 'Directory.Build.props') -Raw
+$mReadmeVersion = [regex]::Match($propsForReadme, '<VersionPrefix>\s*([0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?)\s*</VersionPrefix>')
+if (-not $mReadmeVersion.Success) { throw "读不到版本号：Directory.Build.props 里没有 <VersionPrefix>" }
+$readmeText = [System.IO.File]::ReadAllText($readmeTemplate, [System.Text.Encoding]::UTF8).Replace('{VERSION}', $mReadmeVersion.Groups[1].Value)
+[System.IO.File]::WriteAllText((Join-Path $pubDir '使用说明.txt'), $readmeText, (New-Object System.Text.UTF8Encoding($true)))
 
 Write-Host "=== [5/5] 打包 ===" -ForegroundColor Cyan
 $distDir = "$root\distribution"

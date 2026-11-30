@@ -23,12 +23,22 @@
 
 ## 下载直接用
 
-去 [Releases](https://github.com/Zhengzefeng1999/LanDocShare/releases) 下载
-`LanDocShare-portable-win-x64.zip`（约 87 MB），解压后双击 `LanDocShare.exe`。
+去 [Releases](https://github.com/Zhengzefeng1999/LanDocShare/releases) 下载，两种方式任选其一（v1.2.28 起提供）：
 
-**不需要安装 .NET 或任何运行时。** 压缩包里已带 `使用说明.txt` 和 `certs/hub.cer`。
+| 文件 | 适合谁 | 怎么用 |
+|---|---|---|
+| `LanDocShare-Setup-版本.exe`（约 66 MB） | 大多数人 | 双击安装。装完桌面和开始菜单里有 LanDocShare，可勾选开机自动启动，能在「应用和功能」里卸载 |
+| `LanDocShare-v版本-win-x64.zip`（约 93 MB） | 不想安装的人 | 解压出来是一个 `LanDocShare` 文件夹（内含 `使用说明.txt` 和 `certs/hub.cer`），放到固定位置后双击 `LanDocShare.exe` |
 
-另有一个体积小得多的标准包 `LanDocShare.zip`（中心一键更新用的就是它），**需要机器上装有 .NET 8 桌面运行时和 ASP.NET Core 运行时**；没装的话请用便携包。两种包不能互相覆盖更新。
+**都不需要安装 .NET 或任何运行时，也不需要管理员权限。** 装好之后都可以在工作台里一键更新。
+
+安装包默认装在当前用户的 `%LOCALAPPDATA%\Programs\LanDocShare`，安装时可以改到别的目录（比如 D 盘）。
+没有「为所有用户安装」的选项：装进 Program Files 后普通用户没有写权限，一键更新会失败。
+
+任务栏图标需要手动固定一次：打开 LanDocShare 窗口后，在任务栏图标上点右键 →「固定到任务栏」。
+Windows 不允许安装程序代劳，所以安装包里没有这一项。
+
+另有一个体积小得多的标准包 `LanDocShare.zip`（中心一键更新用的就是它），**需要机器上装有 .NET 8 桌面运行时和 ASP.NET Core 运行时**；没装的话请用上面两种。两种包不能互相覆盖更新。
 
 ## 快速开始（内网已有登记中心时）
 

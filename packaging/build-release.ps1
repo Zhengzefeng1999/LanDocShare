@@ -6,6 +6,7 @@
     [switch]$AllowPlain,          # 允许回退使用私钥目录里的明文备份（不建议）
     [string]$PublishStaged = "",  # 不重新构建：把指定暂存目录里【已签名】的包验签后发布
     [string]$NotesFile = "",      # 可选：更新说明文本文件（每行一条，面向普通用户）
+    [switch]$NoInstaller,         # 不生成安装包和给人下载的 zip（默认会生成，需要本机装有 Inno Setup）
     [switch]$WithFlavor           # 把发布形态 flavor 写进清单并签进签名。【等全员升到 ≥1.2.26 之后再开启】
 )
 
@@ -205,18 +206,21 @@ if ($NotesFile -and (Test-Path $NotesFile)) {
         "改进：更新失败的原因会留在弹窗里，不再只闪一下就消失"
     )
 }
-$manifest = @{
-    version = "1.2.28"
+$manifestTable = @{
+    version = $manifestVersion
     file = "LanDocShare.zip"
     sha256 = $sha
     size = $size
     released_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
     notes = $notes
     platform = "windows-x64"
-} | ConvertTo-Json -Depth 4
+}
 # 发布形态（第十轮 T9）：依赖系统 .NET 的标准包是 fx-dependent，便携版不进更新通道。
 # 只有 -WithFlavor 才写进清单——它会进签名串，老客户端验不过（见文件开头的说明）。
-if ($WithFlavor) { $manifest["flavor"] = "fx-dependent" }
+# 必须在转成 JSON 之前写进去：转成字符串以后再按哈希表赋值会直接报错
+#（复审 R3：v1.2.26～v1.2.28 期间带 -WithFlavor 一跑就崩，等于这个开关从没可用过）。
+if ($WithFlavor) { $manifestTable["flavor"] = "fx-dependent" }
+$manifest = $manifestTable | ConvertTo-Json -Depth 4
 $manifestPath = Join-Path $outDir "latest.json"
 [System.IO.File]::WriteAllText($manifestPath, $manifest, (New-Object System.Text.UTF8Encoding($true)))
 
@@ -251,10 +255,27 @@ Write-Host "自检通过：清单签名有效，latest.json 与实际安装包�
 # ---- 便携版清单（v1.2.28）：单独的 zip + 单独的清单，flavor = self-contained 且进签名串 ----
 $portableZip = Join-Path $distDir "LanDocShare-portable-win-x64.zip"
 if (Test-Path $portableZip) {
+    # 便携包里的程序版本必须就是这次的版本号（复审 R3：否则会把上一次的旧便携包签成新版本）
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $probeDir = Join-Path $outDir 'portable-probe'
+    New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+    $probeExe = Join-Path $probeDir 'LanDocShare.exe'
+    $probeArchive = [System.IO.Compression.ZipFile]::OpenRead($portableZip)
+    try {
+        $probeEntry = $probeArchive.GetEntry('LanDocShare.exe')
+        if (-not $probeEntry) { throw "便携包里没有 LanDocShare.exe：$portableZip" }
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($probeEntry, $probeExe, $true)
+    }
+    finally { $probeArchive.Dispose() }
+    $portableExeVersion = (Get-Item -LiteralPath $probeExe).VersionInfo.FileVersion
+    Remove-Item -LiteralPath $probeDir -Recurse -Force
+    if (($portableExeVersion -ne "$manifestVersion.0") -and ($portableExeVersion -ne $manifestVersion)) {
+        throw "便携包里的程序版本是 $portableExeVersion，不是这次的 $manifestVersion：distribution\LanDocShare-portable-win-x64.zip 是旧的。先跑 packaging\build-release-portable.ps1 重新出便携包。正式发布目录未被改动。"
+    }
     $pSha = (Get-FileHash -Path $portableZip -Algorithm SHA256).Hash.ToLower()
     $pSize = (Get-Item $portableZip).Length
     $pManifest = @{
-        version = "1.2.28"
+        version = $manifestVersion
         file = "LanDocShare-portable.zip"
         sha256 = $pSha
         size = $pSize
@@ -278,5 +299,24 @@ if (Test-Path $portableZip) {
 
 Publish-Package $zipPath $manifestPath
 Publish-Portable-Package
+
+# ---- 安装包 + 给人下载的带文件夹 zip（v1.2.28 起）----
+# 用刚发布的便携版做；这两个不进更新通道（更新通道还是 LanDocShare.zip 和 LanDocShare-portable.zip）。
+# 做不出来只提示：不影响已经发布成功的更新包，装好 Inno Setup 后可以用 build-installer.ps1 单独补。
+if (-not $NoInstaller) {
+    $installerScript = Join-Path $PSScriptRoot 'build-installer.ps1'
+    $installerFailed = $false
+    try {
+        & $installerScript -PortableZip $portableZip -Version $manifestVersion -OutputDir $distDir
+        if ($LASTEXITCODE -ne 0) { $installerFailed = $true }
+    }
+    catch {
+        $installerFailed = $true
+        Write-Warning ("安装包和下载用 zip 没有生成：{0}" -f $_.Exception.Message)
+    }
+    if ($installerFailed) {
+        Write-Warning "更新包已发布成功，不受影响。装好 Inno Setup 后可以单独补：packaging\build-installer.ps1 -Version $manifestVersion"
+    }
+}
 Write-Host "发布完成: v$newVersion ($([Math]::Round($size / 1MB, 2)) MB, sha256=$sha)" -ForegroundColor Green
 Write-Host "暂存目录: $outDir" -ForegroundColor DarkGray

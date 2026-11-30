@@ -457,10 +457,9 @@ public sealed class UpdateService
         var fl = (flavor ?? "").Trim().ToLowerInvariant();
         if (fl.Length == 0)
         {
-            // 老中心不写 flavor：依赖框架的安装照旧；便携版不能冒险被 framework-dependent 包覆盖
-            return selfContained
-                ? (false, "当前是便携版（自带运行时），而登记中心还没有提供便携版更新包（中心需升级到 1.2.28 并发布便携版）；请先到 GitHub Releases 下载便携版手动覆盖一次。")
-                : (true, "");
+            // v1.2.30 起只发布一种包（自带运行时），清单不再带 flavor。
+            // 此前便携版在「清单不带 flavor」时会被判为不匹配——那是 v1.2.28 便携版升不上去的第二道坎。
+            return (true, "");
         }
         if (!NodeIdentityStore.IsValidReleaseFlavor(fl) || (fl != "fx-dependent" && fl != "self-contained"))
             return (false, $"更新清单的发布形态（flavor）无效：{fl}，已拒绝自动更新。");

@@ -554,12 +554,12 @@ public sealed class Round10ApiTests
         Assert.Contains("手动", m1.Message);
         // 依赖框架版收到 self-contained 清单 → 拒
         Assert.False(UpdateService.CheckFlavorCompat("self-contained", selfContained: false).Ok);
-        // 空 flavor（老中心）：依赖框架照旧，便携版拒绝
+        // v1.2.30 起只有一种包（自带运行时），清单不再带 flavor：无论本机是哪种形态都放行。
+        // （此前便携版在这里被拒，是「1.2.28 便携版升不上去」的第二道坎。）
         Assert.True(UpdateService.CheckFlavorCompat("", selfContained: false).Ok);
         Assert.True(UpdateService.CheckFlavorCompat(null, selfContained: false).Ok);
-        var sc = UpdateService.CheckFlavorCompat("", selfContained: true);
-        Assert.False(sc.Ok);
-        Assert.Contains("便携版", sc.Message);
+        Assert.True(UpdateService.CheckFlavorCompat("", selfContained: true).Ok);
+        Assert.True(UpdateService.CheckFlavorCompat(null, selfContained: true).Ok);
         // 非法 flavor → 拒
         Assert.False(UpdateService.CheckFlavorCompat("web|injected", selfContained: false).Ok);
         Assert.False(UpdateService.CheckFlavorCompat("unknown-flavor", selfContained: false).Ok);

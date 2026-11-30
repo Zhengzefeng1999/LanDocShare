@@ -2079,8 +2079,8 @@ public static class RegistryHubServerHost
                 releaseKeyFingerprint = release.ReleaseKeyFingerprint,
                 // 发布形态（第十轮 T9）：非空时已进 signature 的签名串，客户端须用 VerifyReleaseManifest(..., flavor) 验
                 flavor,
-                // 便携版（v1.2.28）：self-contained 安装按这一份更新；老客户端忽略该字段。没有便携版文件时为 null
-                portable = PortablePayload(store.GetPublishedPortableRelease(getConfig()))
+                // v1.2.30 起只有一个包，不再下发 portable 子清单（老客户端读到 null 会回落到标准清单）
+                portable = (object?)null
             });
         });
 
@@ -2511,14 +2511,12 @@ public static class RegistryHubServerHost
         app.MapGet("/download-portable", (HttpContext ctx) =>
         {
             if (!GuardCidr(ctx, out _)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
-            // 只有「清单与实际文件一致、且带发版签名」时才给包（否则客户端拿到也验不过，等于白下载 92 MB）
-            if (store.GetPublishedPortableRelease(getConfig()) is null)
-                return Results.Json(new { error = "package not available", hint = "中心尚未发布便携版更新包" }, statusCode: 404);
-            var std = store.ResolvePublishedPackagePath(getConfig());
-            string? pkg = string.IsNullOrWhiteSpace(std) ? null : Path.Combine(Path.GetDirectoryName(std)!, RegistryHubStore.PortableZipFileName);
-            if (string.IsNullOrWhiteSpace(pkg) || !File.Exists(pkg))
-                return Results.Json(new { error = "package not available", hint = "中心尚未发布便携版更新包" }, statusCode: 404);
-            return Results.File(Path.GetFullPath(pkg), "application/zip", Path.GetFileName(pkg), enableRangeProcessing: true);
+            // v1.2.30 起只有一个包：这里直接给同一个文件（老客户端的 DownloadUrl 默认值就是 /download，
+            // 但如果它拿着便携版子清单的哈希去了 /download，还是会失败——所以这个别名只服务于「已经指向它」的调用方）。
+            var stdAlias = store.ResolvePublishedPackagePath(getConfig());
+            if (string.IsNullOrWhiteSpace(stdAlias) || !File.Exists(stdAlias))
+                return Results.Json(new { error = "package not available", hint = "中心尚未配置客户端安装包路径" }, statusCode: 404);
+            return Results.File(Path.GetFullPath(stdAlias), "application/zip", Path.GetFileName(stdAlias), enableRangeProcessing: true);
         });
 
         app.MapGet("/", (HttpContext ctx) =>

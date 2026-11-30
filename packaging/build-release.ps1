@@ -153,6 +153,16 @@ if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败！正式发布目录未�
 # 第三方原生库（如 SkiaSharp）会自带 .pdb 进发布目录；带着它等于额外奉送符号信息（CHANGELOG v1.2.19 承诺过安装包不带 PDB）
 Get-ChildItem -LiteralPath $pubDir -Recurse -Filter *.pdb | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
 
+# 只保留 zh-Hans / zh-Hant / en 语言资源（省十几 MB）。只删「确实是卫星程序集的文化目录」，
+# 不用白名单（v1.2.29 踩过：白名单把随包的 tools\ 和 工具\ 一起删了）。
+foreach ($cultureDir in (Get-ChildItem -LiteralPath $pubDir -Directory)) {
+    $hasSatellite = Test-Path -LiteralPath (Join-Path $cultureDir.FullName 'LanDocShare.resources.dll')
+    $isCulture = $cultureDir.Name -match '^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$'
+    if ($isCulture -and $cultureDir.Name -notin @('zh-Hans','zh-Hant','en') -and ($hasSatellite -or $cultureDir.GetFiles('*.resources.dll').Count -gt 0)) {
+        Remove-Item -LiteralPath $cultureDir.FullName -Recurse -Force
+    }
+}
+
 Write-Host "=== [4/5] 预置中心信任配置 + 发版公钥 ===" -ForegroundColor Cyan
 # skill 已作为嵌入资源编进程序集，发布目录不再需要 skill 文件夹（普通用户用不到，徒增困惑）
 $pubSkill = Join-Path $pubDir "skill"

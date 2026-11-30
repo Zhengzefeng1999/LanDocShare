@@ -552,8 +552,9 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             // documents.rel_path 的键就是 UpsertDocument 收到的相对路径；有的库对转换件补了 .md 后缀，两种都认
             string? key = known.ContainsKey(rel) ? rel : (known.ContainsKey(rel + ".md") ? rel + ".md" : null);
             if (key is null) return false;
-            var remaining = known.Keys.Where(k => !k.Equals(key, StringComparison.OrdinalIgnoreCase)).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            idx.UpdateMissingAndWithdrawnFlags(remaining, idx.Profile);
+            // 只标这一篇。此前把「其余所有已知文档」当作一次完整扫描结果交给 UpdateMissingAndWithdrawnFlags：
+            // 那些本来已经标了缺失的文档也在集合里，于是被当成「在盘上」，缺失标记全被清掉（复审 R6）。
+            idx.MarkSourceMissing(key, known[key].SourcePath);
             return true;
         }
         catch
@@ -1002,10 +1003,14 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         }
         if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
         {
-            if (bytes.Length >= 4 && bytes[2] == 0x00 && bytes[3] == 0x00)
-                return new UTF32Encoding(bigEndian: true, byteOrderMark: false).GetString(bytes[4..]);   // 00 00 FE FF = UTF-32 BE
+            // FE FF = UTF-16 BE（UTF-32 BE 的 BOM 是 00 00 FE FF，已在上面处理）
             return Encoding.BigEndianUnicode.GetString(bytes[2..]);
         }
+
+        // UTF-32 BE：BOM 是 00 00 FE FF。此前写成了检查 FE FF 00 00（那是 UTF-16 BE BOM 后面跟一个 NUL 字符），
+        // 真正的 UTF-32 BE 文件根本匹配不上，掉进下面的宽松解码变成乱码（复审 R6）。
+        if (bytes.Length >= 4 && bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] == 0xFE && bytes[3] == 0xFF)
+            return new UTF32Encoding(bigEndian: true, byteOrderMark: false).GetString(bytes[4..]);
 
         var utf8 = new UTF8Encoding(false, throwOnInvalidBytes: true);
         try { return utf8.GetString(bytes); }

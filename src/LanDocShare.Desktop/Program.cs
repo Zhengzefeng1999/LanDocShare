@@ -12,6 +12,10 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        // 进程级兜底必须排在所有模式分支之前：下面 --registry / --headless 两个分支会提前 return，
+        // 排在它们后面就等于「独立登记中心」和「无界面服务」两种模式完全没有兜底（复审 R10）。
+        DesktopCrashGuard.InstallProcessWide();
+
         // 1) 独立登记中心（Hub）命令行模式：LanDocShare.exe --registry [--port 8767]
         if (args.Contains("--registry", StringComparer.OrdinalIgnoreCase) ||
             (args.Length > 0 && args[0].Equals("registry", StringComparison.OrdinalIgnoreCase)))
@@ -28,8 +32,7 @@ internal static class Program
         }
 
         // 未处理异常兜底：UI 线程 / 线程池 / Task 的异常写 desktop-error.log，不让 Kestrel 服务被连带带走
-        // （复审第十轮 E-6(j)）。进程级部分对所有模式生效；UI 线程部分只在桌面模式安装。
-        DesktopCrashGuard.InstallProcessWide();
+        // （复审第十轮 E-6(j)）。进程级部分已在 Main 开头安装（对所有模式生效）；UI 线程部分只在桌面模式安装，见下。
 
         // 3) 桌面单实例互斥 + 重复双击唤醒已运行主窗口
         using var mutex = new Mutex(initiallyOwned: true, MutexName, out bool createdNew);

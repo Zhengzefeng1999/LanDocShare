@@ -89,15 +89,18 @@ public sealed class UpdateService
         if (!validManifest) return;
 
         bool hasUpdate = SemVerHelper.Compare(version, AppConstants.Version) > 0;
+        // 心跳带回来的清单也要过形态校验（复审 R8）：否则便携版装在只发标准包的中心下，横幅天天提示「立即更新」，
+        // 点了才被拒。形态不匹配时不显示「有更新」，原因写在错误栏（与 CheckNowAsync 一致）。
+        var flavorCheck = CheckFlavorCompat(fl, IsSelfContained(AppContext.BaseDirectory));
         lock (_stateLock)
         {
             _status.LatestVersion = version.Trim();
-            _status.HasUpdate = hasUpdate;
+            _status.HasUpdate = hasUpdate && flavorCheck.Ok;
             _status.Sha256 = hasUpdate ? sha256! : "";
             _status.Size = hasUpdate ? size : 0;
             _status.Notes = hasUpdate && notes is not null ? [.. notes] : [];
             _status.CheckedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-            _status.Error = "";
+            _status.Error = hasUpdate && !flavorCheck.Ok ? flavorCheck.Message : "";
         }
     }
 
@@ -213,6 +216,14 @@ public sealed class UpdateService
                     if (m is not null && m.Available &&
                         VerifyAnySignature(cfg, m.Version, m.Sha256, m.Size, m.Signature, m.ReleaseSignature, fl))
                     {
+                        // 形态不匹配：这家中心给不了适合本机的包，接着问下一家。
+                        // 此前第一家中心只要验签通过就停了，主中心没有便携版包时永远不会去问备用中心（复审 R8）。
+                        var compat = CheckFlavorCompat(fl, selfContained);
+                        if (!compat.Ok)
+                        {
+                            fetchErr = compat.Message;
+                            continue;
+                        }
                         chosenHub = regUrl;
                         manifest = m;
                         manifestFlavor = fl;
@@ -226,7 +237,7 @@ public sealed class UpdateService
             }
 
             if (manifest is null || chosenHub is null)
-                return FailApply(string.IsNullOrWhiteSpace(fetchErr) ? "登记中心暂未提供通过签名校验的更新包。" : $"获取更新清单失败：{fetchErr}");
+                return FailApply(string.IsNullOrWhiteSpace(fetchErr) ? "登记中心暂未提供通过签名校验的更新包。" : $"没能从登记中心拿到可用的更新：{fetchErr}");
 
             if (SemVerHelper.Compare(manifest.Version, AppConstants.Version) <= 0)
                 return FailApply($"当前已是最新版本 v{AppConstants.Version}，无需更新。");
@@ -459,9 +470,10 @@ public sealed class UpdateService
         {
             if (NodeIdentityStore.VerifyReleaseManifest(key, version, sha256, size, signature, flavor))
                 return true;
-            // 兼容：老中心/老发版工具不把 flavor 签进规范串（flavor 只是形态提示，包内容由 sha256 锁定）
-            if (!string.IsNullOrWhiteSpace(flavor) && NodeIdentityStore.VerifyReleaseManifest(key, version, sha256, size, signature, ""))
-                return true;
+            // 不再回退到「不带 flavor」去验（复审 R1 / H7）：清单写了 flavor，签名就必须覆盖它。
+            // 此前的回退让被攻陷的中心可以拿「合法签名、不带 flavor 的标准包清单」冒充便携版清单，
+            // 把自带运行时的便携版降级覆盖成依赖运行时的标准包（没装 .NET 的机器上直接起不来）。
+            // 老中心 / 老发版工具签的清单本来就不带 flavor 字段，走上面那条即可，不需要回退。
         }
         return false;
     }
@@ -573,6 +585,12 @@ public sealed class UpdateService
                 } catch { }
                 exit 1
             }
+            # 回环上的健康检查可能走 https（自签名证书）；PS 5.1 没有 -SkipCertificateCheck。
+            # 一开始就放行：此前放在备用探测分支里，主路径（读就绪文件里的地址）先发请求会白白失败一次（复审 R8）。
+            try {
+                [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+                [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+            } catch { }
             $targetPid = {{pid}}
             $zipPath = '{{Esc(zipPath)}}'
             $staging = '{{Esc(stagingDir)}}'
@@ -783,6 +801,8 @@ public sealed class UpdateService
                             try {
                                 $rj = Invoke-WebRequest -Uri ($info.url.TrimEnd('/') + '/api/health') -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
                                 $jj = $rj.Content | ConvertFrom-Json
+                                # 同样核对进程号（新版本都会带 pid）：响应必须来自本次启动的进程，而不是同版本的其它实例
+                                if ($jj.pid -and "$($jj.pid)" -ne "$($script:startedPid)") { throw 'health answered by another process' }
                                 if ($jj.service -eq 'landoc' -and $jj.version -eq $expectedVersion) { $healthy = $true; break }
                             } catch { }
                         }

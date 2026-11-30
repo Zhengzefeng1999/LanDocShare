@@ -574,10 +574,11 @@ public sealed class Round10ApiTests
         cfg.Fence.PinnedReleasePublicKeyPem = id.PublicKeyPem;   // 严格模式：只认发版签名
         var svc = new UpdateService(() => cfg);
         const string sha = "abc123";
-        var signedWithFlavor = id.SignReleaseManifest("9.9.9", sha, 1234, "self-contained");
+        // 用 fx-dependent：测试进程不是自带运行时的便携版，self-contained 的清单会被形态校验拦下（复审 R8：心跳也要过形态校验）
+        var signedWithFlavor = id.SignReleaseManifest("9.9.9", sha, 1234, "fx-dependent");
 
         // 带 flavor 的签名 + 透传 flavor → 接受
-        svc.ObserveFromHeartbeat("9.9.9", sha, 1234, ["n"], null, signedWithFlavor, "self-contained");
+        svc.ObserveFromHeartbeat("9.9.9", sha, 1234, ["n"], null, signedWithFlavor, "fx-dependent");
         Assert.True(svc.CurrentStatus.HasUpdate);
         // 带 flavor 的签名 + 不透传（老行为）→ 验签失败 → 不接受（证明 flavor 确实进了验签）
         var svc2 = new UpdateService(() => cfg);

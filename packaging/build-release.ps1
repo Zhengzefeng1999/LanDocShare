@@ -92,6 +92,8 @@ if ($PublishStaged) {
     $sv = ([string]((Get-Content -LiteralPath $sManifest -Raw) | ConvertFrom-Json).version).Trim()
     Publish-Package $sZip $sManifest
     Write-Host "发布完成: v$sv" -ForegroundColor Green
+    Write-Host "提示：这种「只发布离线签好名的包」的方式不会重新发布便携版更新包（LanDocShare-portable.zip / latest-portable.json 保持原样）。" -ForegroundColor Yellow
+    Write-Host "      便携版更新包要用带发版私钥的机器跑一次完整打包，或单独执行：python packaging\release_key_tool.py --key-file <私钥.pem> sign distribution\latest-portable.json" -ForegroundColor Yellow
     return
 }
 

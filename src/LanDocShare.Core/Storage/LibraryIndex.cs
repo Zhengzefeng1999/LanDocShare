@@ -838,8 +838,18 @@ public sealed class LibraryIndex : IDisposable
             // 手动「立即刷新」(force=true) 必须真正重读正文：
             // 纯 Markdown 模式只比 大小 + 秒级 mtime，等长替换+保留时间戳会永久漏掉
             // （复审第五轮 #2）。增量按 _mountedSnapshotReady && !force 才算数。
+            var mdSig = ComputeMarkdownDirSignature(Path.GetFullPath(mdDir));
             // 传入进度回调：纯 Markdown 挂载同样要能让工作台显示「停止扫描」
             SyncMarkdownFiles(dst, mdDir, _mountedSnapshotReady && !force, ct, onProgress);
+            // 快照是「同步开始时」的目录建的：签名在同步前算、成功后落盘（与带 index.db 的分支一致）。
+            // 此前这个分支从不写 mounted_md_sig，于是手动刷新一被「停止」，磁盘上的快照就证明不了属于当前目录，
+            // 整个库被判成未就绪、暂停检索，直到再完整刷新一次（复审 R7）。
+            if (!string.IsNullOrEmpty(mdSig))
+            {
+                ExecuteNonQuery(dst,
+                    "INSERT INTO meta (key, value) VALUES ('mounted_md_sig', $v) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    ("$v", mdSig));
+            }
             return Convert.ToInt32(ExecuteScalar(dst, "SELECT COUNT(*) FROM documents") ?? 0);
         }
     }
@@ -1245,6 +1255,29 @@ public sealed class LibraryIndex : IDisposable
                 r.GetString(5));
         }
         return map;
+    }
+
+    /// <summary>
+    /// 实时监听到某个源文件被删 / 改名：只把这一篇标成 source_missing，不碰其它文档的标记。
+    /// 与 <see cref="UpdateMissingAndWithdrawnFlags"/> 的区别：那个函数把传入的集合当作「一次完整扫描的结果」，
+    /// 不在集合里的都算不在盘上；实时删除场景没有完整扫描结果，不能用它。
+    /// </summary>
+    public void MarkSourceMissing(string relPath, string sourcePath)
+    {
+        if (IsReadOnlyDirectTrigramMount) return;
+        var cleanRel = NormalizeRelPath(relPath);
+        lock (_writeLock)
+        {
+            if (_disposed) return;
+            // 源目录已经不在配置里：这篇由 UpdateMissingAndWithdrawnFlags 统一「撤回」，这里不重复处理
+            if (!IsConfiguredSource(sourcePath, Profile.SourceFolders)) return;
+            using var conn = OpenPrimaryConnection(readOnly: false);
+            using var tx = conn.BeginTransaction();
+            ExecuteNonQuery(conn, tx, "UPDATE documents SET source_missing = 1 WHERE rel_path = $r", ("$r", cleanRel));
+            ExecuteNonQuery(conn, tx, "UPDATE failures SET source_missing = 1 WHERE rel_path = $r", ("$r", cleanRel));
+            tx.Commit();
+            InvalidateShortCache();
+        }
     }
 
     public void UpdateMissingAndWithdrawnFlags(IReadOnlySet<string> currentScannedRels, LibraryProfile scannedProfile)

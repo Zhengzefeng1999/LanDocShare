@@ -313,6 +313,7 @@ export const App: React.FC = () => {
       await loadSessionAndDashboard();
       if (res.hasUpdate) {
         setUpdateBannerDismissed(false);
+        setUpdateError('');
         setUpdateModalOpen(true);
       } else if (res.error) {
         notify(res.error);
@@ -335,7 +336,11 @@ export const App: React.FC = () => {
       notify(res.message || '正在应用更新并自动重启…');
       setUpdateModalOpen(false);
     } catch (err) {
-      setUpdateError(err instanceof Error ? err.message : '应用更新失败');
+      const msg = err instanceof Error ? err.message : '应用更新失败';
+      // 两处都要给反馈（复审 R9）：弹窗里常显（不再一闪而过），底部也提示一次——
+      // 顶部横幅那个「立即更新」按钮不在弹窗里，只写弹窗状态的话，从横幅点失败是完全没有反应的。
+      setUpdateError(msg);
+      notify(msg);
     } finally {
       setApplyingUpdate(false);
     }
@@ -373,7 +378,7 @@ export const App: React.FC = () => {
               {hasUpdate && (
                 <button
                   type="button"
-                  onClick={() => setUpdateModalOpen(true)}
+                  onClick={() => { setUpdateError(''); setUpdateModalOpen(true); }}
                   title={`发现新版本 v${updateInfo?.latestVersion}，点击查看更新`}
                   className="inline-flex items-center gap-0.5 rounded-full bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700 hover:bg-emerald-200 dark:bg-emerald-950/70 dark:text-emerald-300"
                 >
@@ -492,7 +497,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             disabled={checkingUpdate}
-            onClick={() => (hasUpdate ? setUpdateModalOpen(true) : handleCheckUpdate())}
+            onClick={() => (hasUpdate ? (setUpdateError(''), setUpdateModalOpen(true)) : handleCheckUpdate())}
             className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-semibold transition ${
               hasUpdate
                 ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/50 dark:text-emerald-300'
@@ -574,7 +579,7 @@ export const App: React.FC = () => {
                 </span>
                 <button
                   type="button"
-                  onClick={() => setUpdateModalOpen(true)}
+                  onClick={() => { setUpdateError(''); setUpdateModalOpen(true); }}
                   className="font-medium text-emerald-700 underline hover:text-emerald-800 dark:text-emerald-300"
                 >
                   （查看更新内容）

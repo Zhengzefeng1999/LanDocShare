@@ -407,7 +407,8 @@ export const AuditPanel: React.FC<{
             <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
               {data.recentEvents.length === 0 && (
                 <tr>
-                  <td colSpan={isAdmin ? 6 : 4} className="py-8 text-center text-slate-400">
+                  {/* 普通用户没有「来源 IP」列：时间、访问人、接口/查询词、命中数、状态 = 5 列（复审 R10：此前写的是 4） */}
+                  <td colSpan={isAdmin ? 6 : 5} className="py-8 text-center text-slate-400">
                     当前筛选条件下暂无访问记录
                   </td>
                 </tr>

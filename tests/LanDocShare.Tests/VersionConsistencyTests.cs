@@ -1,6 +1,7 @@
 using System.Reflection;
 using LanDocShare.Core.Models;
 using LanDocShare.Core.Security;
+using LanDocShare.Server;
 using Xunit;
 
 namespace LanDocShare.Tests;
@@ -127,5 +128,41 @@ public class ReleaseCompatibilityTests
         Assert.False(NodeIdentityStore.VerifyReleaseManifest(id.PublicKeyPem, ver, sha, size, withFlavor)); // 老客户端验不过 → 这就是 v1.2.26 不能带 flavor 的原因
         Assert.True(NewClient(withFlavor, "fx-dependent"));          // 全员 ≥1.2.26 之后的做法
         Assert.False(NewClient(withFlavor, "self-contained"));       // 清单里的 flavor 被改 → 拒
+    }
+    /// <summary>
+    /// 安装包的 AppId 一经发布就不能改。它现在写在三处：安装脚本、打包脚本的自检、更新脚本
+    /// （更新成功后要把「应用和功能」里显示的版本号同步过去，靠它找卸载项）。
+    /// 任何一处改了而别的没跟上，那一条卸载项就会对不上。这里把三处钉在一起。
+    /// </summary>
+    [Fact]
+    public void InstallerAppId_Is_Identical_In_Code_Iss_And_BuildScript()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        string? iss = null;
+        while (dir is not null)
+        {
+            var candidate = Path.Combine(dir.FullName, "packaging", "installer", "LanDocShare.iss");
+            if (File.Exists(candidate)) { iss = candidate; break; }
+            dir = dir.Parent;
+        }
+        Assert.True(iss is not null, "未找到 packaging/installer/LanDocShare.iss（测试需从仓库内运行）");
+        var packaging = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(iss)!, ".."));
+
+        var issText = File.ReadAllText(iss);
+        var buildText = File.ReadAllText(Path.Combine(packaging, "build-installer.ps1"));
+
+        // [Setup] AppId={{GUID}   （Inno Setup 里左大括号双写是它的转义，实际值是 {GUID}）
+        var inIss = System.Text.RegularExpressions.Regex.Match(issText, @"AppId=\{\{([0-9A-Fa-f-]{36})\}");
+        // $uninstallKeyName = '{GUID}_is1'
+        var inBuild = System.Text.RegularExpressions.Regex.Match(buildText, @"\{([0-9A-Fa-f-]{36})\}_is1");
+        Assert.True(inIss.Success, "LanDocShare.iss 里没找到 AppId={{…}");
+        Assert.True(inBuild.Success, "build-installer.ps1 里没找到 $uninstallKeyName = '{…}_is1'");
+
+        // 注册表键名不分大小写
+        var expected = inIss.Groups[1].Value;
+        Assert.Equal(expected, inBuild.Groups[1].Value, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(expected, UpdateService.InstallerAppId.Trim('{', '}'), StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\{" + expected + "}_is1",
+            UpdateService.InstallerUninstallSubKey, StringComparer.OrdinalIgnoreCase);
     }
 }

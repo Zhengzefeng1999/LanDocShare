@@ -173,4 +173,219 @@ public sealed class UpdaterScriptTests : IDisposable
         // 日志里应能看到回滚记录
         Assert.Contains("ROLLBACK", File.ReadAllText(logPath), StringComparison.OrdinalIgnoreCase);
     }
+
+    // ------------------------------------------------------------------
+    // 安装版（Inno Setup）：「应用和功能」里显示的版本要跟着在线更新走。
+    // 2026-11-30，41.41 在线升到 1.2.32 后那里仍显示 1.2.30。
+    // 注册表一律用测试专用位置 HKCU\Software\LanDocShare.Tests\<guid>\…，绝不碰真实的卸载项。
+    // ------------------------------------------------------------------
+
+    private const string SyncBegin = "# === uninstall-version-sync: begin ===";
+    private const string SyncEnd = "# === uninstall-version-sync: end ===";
+
+    private static string ExtractSyncFunction(string script)
+    {
+        var a = script.IndexOf(SyncBegin, StringComparison.Ordinal);
+        var b = script.IndexOf(SyncEnd, StringComparison.Ordinal);
+        Assert.True(a >= 0 && b > a, "生成的脚本里找不到 Sync-UninstallVersion 函数");
+        return script.Substring(a, b - a);
+    }
+
+    private sealed class TestUninstallEntries : IDisposable
+    {
+        private readonly string _leaf = Guid.NewGuid().ToString("N");
+        private string Root => @"Software\LanDocShare.Tests\" + _leaf;
+
+        /// <param name="full">true = 连安装包写的数字型主/次版本号和估计大小一起写（Inno Setup 的卸载项就是这样的）</param>
+        public string Add(string name, string installLocation, string displayVersion, bool full = false)
+        {
+            var sub = Root + @"\" + name;
+            using var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(sub)!;
+            // Inno Setup 写的字符串值
+            k.SetValue("DisplayName", "LanDocShare (test)", Microsoft.Win32.RegistryValueKind.String);
+            k.SetValue("InstallLocation", installLocation, Microsoft.Win32.RegistryValueKind.String);
+            k.SetValue("DisplayVersion", displayVersion, Microsoft.Win32.RegistryValueKind.String);
+            if (full)
+            {
+                var parts = displayVersion.Split('.');
+                var major = int.Parse(parts[0]); var minor = int.Parse(parts[1]);
+                foreach (var n in new[] { "VersionMajor", "MajorVersion" }) k.SetValue(n, major, Microsoft.Win32.RegistryValueKind.DWord);
+                foreach (var n in new[] { "VersionMinor", "MinorVersion" }) k.SetValue(n, minor, Microsoft.Win32.RegistryValueKind.DWord);
+                k.SetValue("EstimatedSize", 12345, Microsoft.Win32.RegistryValueKind.DWord);
+            }
+            return sub;
+        }
+
+        public static int GetInt(string subKey, string value)
+        {
+            using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(subKey);
+            var v = k?.GetValue(value);
+            Assert.NotNull(v);
+            Assert.IsType<int>(v);                         // 必须还是 DWORD，类型不能被改成字符串
+            return (int)v!;
+        }
+
+        public static void Set(string subKey, string value, string data)
+        {
+            using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(subKey, true)!;
+            k.SetValue(value, data, Microsoft.Win32.RegistryValueKind.String);
+        }
+
+        public static string? Get(string subKey, string value)
+        {
+            using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(subKey);
+            return k?.GetValue(value) as string;
+        }
+
+        public void Dispose()
+        {
+            try { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(Root, false); } catch { }
+        }
+    }
+
+    private (int ExitCode, string Output) RunSyncFunction(string functionText, string appDir, string version, string subKey)
+    {
+        var sp = Path.Combine(_root, "sync.ps1");
+        var script = "$ErrorActionPreference = 'Stop'\r\n" + functionText.Replace("\r\n", "\n").Replace("\n", "\r\n") + "\r\n" +
+            "$out = Sync-UninstallVersion -AppDir '" + appDir.Replace("'", "''") + "' -Version '" + version +
+            "' -SubKey '" + subKey.Replace("'", "''") + "'\r\n" +
+            "Write-Output ('RESULT=' + $out)\r\n";
+        File.WriteAllText(sp, script, new UTF8Encoding(true));
+        return RunScript(sp);
+    }
+
+    [Fact]
+    public void Generated_Script_Syncs_Uninstall_Version_Only_After_Health_Check_Passed()
+    {
+        var script = BuildScript(@"C:\app", @"C:\app\u\a.zip", @"C:\app\u\staging", @"C:\app\LanDocShare.exe",
+            @"C:\app\u\update.log", @"C:\app\u\backup");
+        var fn = ExtractSyncFunction(script);
+        Assert.Contains("function Sync-UninstallVersion", fn);
+        Assert.Contains("-Name DisplayVersion -Value $Version", fn);
+        // 同一条卸载项里的主/次版本号、估计大小一并对上；保持数字型；不删、不新建任何值
+        Assert.Contains("-Name EstimatedSize", fn);
+        Assert.Contains("-Type DWord", fn);
+        Assert.DoesNotContain("Remove-ItemProperty", fn);
+        Assert.DoesNotContain("New-ItemProperty", fn);
+        Assert.DoesNotContain("CreateSubKey", fn);
+
+        // 用的是与安装包一致的卸载项位置（VersionConsistencyTests 保证三处 AppId 相同）
+        Assert.Contains("-SubKey '" + UpdateService.InstallerUninstallSubKey + "'", script);
+
+        // 位置：健康检查通过之后。健康不通过会走 Restore-Previous 退出，到不了这里。
+        var call = script.IndexOf("$syncMsg = Sync-UninstallVersion -AppDir", StringComparison.Ordinal);
+        var healthy = script.IndexOf("Update verified healthy", StringComparison.Ordinal);
+        var rollback = script.IndexOf("Restore-Previous \"新版本健康检查未通过", StringComparison.Ordinal);
+        Assert.True(rollback > 0 && healthy > rollback, "日志顺序不对");
+        Assert.True(call > healthy, "同步卸载项版本必须在「Update verified healthy」之后");
+    }
+
+    [Fact]
+    public void Sync_UninstallVersion_Updates_Only_The_Entry_Whose_InstallLocation_Is_This_AppDir()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Directory.CreateDirectory(_root);
+        using var entries = new TestUninstallEntries();
+        var appDir = Path.Combine(_root, "app");
+        var otherDir = Path.Combine(_root, "elsewhere");
+        // Inno Setup 写的 InstallLocation 带尾部反斜杠；完整的一条卸载项还带数字型的主/次版本号和估计大小
+        var matching = entries.Add("matching", appDir + @"\", "0.0.1", full: true);
+        var elsewhere = entries.Add("elsewhere", otherDir + @"\", "0.0.2");
+        var noLocation = entries.Add("noLocation", "", "0.0.3");
+        var fn = ExtractSyncFunction(BuildScript(appDir, Path.Combine(_root, "u", "a.zip"), Path.Combine(_root, "u", "staging"),
+            Path.Combine(appDir, "LanDocShare.exe"), Path.Combine(_root, "u", "update.log"), Path.Combine(_root, "u", "backup")));
+
+        // 目录里放 8119 字节（3000 + 5119），估计大小应是整除 1024 后的 7 KB
+        Directory.CreateDirectory(appDir);
+        Directory.CreateDirectory(Path.Combine(appDir, "sub"));
+        File.WriteAllBytes(Path.Combine(appDir, "a.bin"), new byte[3000]);
+        File.WriteAllBytes(Path.Combine(appDir, "sub", "b.bin"), new byte[5119]);
+
+        // 1) 安装位置就是本次更新的目录 → 改。版本用 12.34.56：主、次版本号要是写反了能发现
+        var (code, output) = RunSyncFunction(fn, appDir, "12.34.56", matching);
+        Assert.Equal(0, code);
+        Assert.Contains("RESULT=uninstall entry version updated: [0.0.1] -> [12.34.56]", output);
+        Assert.Equal("12.34.56", TestUninstallEntries.Get(matching, "DisplayVersion"));
+        Assert.Equal(12, TestUninstallEntries.GetInt(matching, "VersionMajor"));
+        Assert.Equal(12, TestUninstallEntries.GetInt(matching, "MajorVersion"));
+        Assert.Equal(34, TestUninstallEntries.GetInt(matching, "VersionMinor"));
+        Assert.Equal(34, TestUninstallEntries.GetInt(matching, "MinorVersion"));
+        Assert.Equal(7, TestUninstallEntries.GetInt(matching, "EstimatedSize"));
+        // 字符串值没被改成别的类型
+        Assert.Equal(appDir + @"\", TestUninstallEntries.Get(matching, "InstallLocation"));
+
+        // 2) 指向别处的卸载项 → 不认、不改
+        var (code2, output2) = RunSyncFunction(fn, appDir, "9.9.9", elsewhere);
+        Assert.Equal(0, code2);
+        Assert.Contains("RESULT=no uninstall entry for this directory", output2);
+        Assert.Equal("0.0.2", TestUninstallEntries.Get(elsewhere, "DisplayVersion"));
+
+        // 3) InstallLocation 为空 → 不认
+        var (code3, _) = RunSyncFunction(fn, appDir, "9.9.9", noLocation);
+        Assert.Equal(0, code3);
+        Assert.Equal("0.0.3", TestUninstallEntries.Get(noLocation, "DisplayVersion"));
+
+        // 4) 大小写 / 尾部反斜杠不敏感
+        TestUninstallEntries.Set(matching, "DisplayVersion", "0.0.5");
+        var (code4, output4) = RunSyncFunction(fn, appDir.ToUpperInvariant() + @"\", "12.34.56", matching);
+        Assert.Equal(0, code4);
+        Assert.Contains("updated: [0.0.5] -> [12.34.56]", output4);
+
+        // 5) 已经是目标版本 → 不再写
+        var (code5, output5) = RunSyncFunction(fn, appDir, "12.34.56", matching);
+        Assert.Equal(0, code5);
+        Assert.Contains("RESULT=uninstall entry already shows 12.34.56", output5);
+
+        // 7) 只有 DisplayVersion、没有那些数字型值的卸载项：只改 DisplayVersion，不新建任何值
+        var plain = entries.Add("plain", appDir + @"\", "0.0.7");
+        var (code7, output7) = RunSyncFunction(fn, appDir, "12.34.56", plain);
+        Assert.Equal(0, code7);
+        Assert.Contains("updated: [0.0.7] -> [12.34.56]", output7);
+        Assert.Equal("12.34.56", TestUninstallEntries.Get(plain, "DisplayVersion"));
+        Assert.Null(TestUninstallEntries.Get(plain, "VersionMajor"));
+        Assert.Null(TestUninstallEntries.Get(plain, "EstimatedSize"));
+
+        // 6) 没有这个项（便携版）→ 不抛
+        var (code6, output6) = RunSyncFunction(fn, appDir, "9.9.9", entries.Add("parentOnly", "", "") + @"\missing");
+        Assert.Equal(0, code6);
+        Assert.Contains("RESULT=no uninstall entry for this directory", output6);
+    }
+
+    [Fact]
+    public void Rollback_Does_Not_Touch_Uninstall_Version()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Directory.CreateDirectory(_root);
+        using var entries = new TestUninstallEntries();
+
+        var appDir = Path.Combine(_root, "app");
+        var backup = Path.Combine(_root, "backup");
+        var staging = Path.Combine(_root, "staging");
+        var zip = Path.Combine(_root, "pkg.zip");
+        var logPath = Path.Combine(_root, "update.log");
+        var entry = entries.Add("installed", appDir + @"", "0.0.9", full: true);
+
+        Directory.CreateDirectory(appDir);
+        File.WriteAllText(Path.Combine(appDir, "VERSION.txt"), "old-version");
+        File.WriteAllText(Path.Combine(appDir, "LanDocShare.exe"), "good-exe-placeholder");
+        Directory.CreateDirectory(staging);
+        File.WriteAllText(Path.Combine(staging, "VERSION.txt"), "new-version");
+        File.WriteAllText(Path.Combine(staging, "LanDocShare.exe"), "broken-not-an-exe");   // 新版本起不来 → 必须回滚
+        System.IO.Compression.ZipFile.CreateFromDirectory(staging, zip);
+
+        // 把脚本里真实的卸载项位置换成测试专用项，整段脚本如实运行
+        var script = BuildScript(appDir, zip, staging, Path.Combine(appDir, "LanDocShare.exe"), logPath, backup)
+            .Replace(UpdateService.InstallerUninstallSubKey, entry);
+        var sp = Path.Combine(_root, "apply.ps1");
+        File.WriteAllText(sp, script, new UTF8Encoding(true));
+
+        var (code, output) = RunScript(sp);
+
+        Assert.Equal(1, code);
+        Assert.Equal("old-version", File.ReadAllText(Path.Combine(appDir, "VERSION.txt")));
+        // 回滚了，「应用和功能」里的版本号必须还是旧的——否则会显示成一个并未装上的版本
+        Assert.Equal("0.0.9", TestUninstallEntries.Get(entry, "DisplayVersion"));
+        Assert.Equal(12345, TestUninstallEntries.GetInt(entry, "EstimatedSize"));   // 估计大小也没被改
+        Assert.DoesNotContain("uninstall entry version updated", File.ReadAllText(logPath));
+    }
 }

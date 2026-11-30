@@ -597,6 +597,16 @@ public sealed class UpdateService
         return list;
     }
 
+    /// <summary>
+    /// 安装包（Inno Setup）的 AppId，一经发布不可改。它现在写在三处：这里、packaging/installer/LanDocShare.iss、
+    /// packaging/build-installer.ps1；VersionConsistencyTests 把三处钉在一起。
+    /// </summary>
+    internal const string InstallerAppId = "{2D47CDC9-8C80-4FF9-AA73-37A7C1E9C914}";
+
+    /// <summary>「应用和功能」里那条卸载项在注册表里的位置（相对 HKCU:/HKLM:）。Inno Setup 固定在 AppId 后加 _is1。</summary>
+    internal const string InstallerUninstallSubKey =
+        @"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + InstallerAppId + "_is1";
+
     private static string BuildUpdaterScript(int pid, string zipPath, string stagingDir, string appDir, string exePath,
         string logPath, string backupDir, string targetVersion, IReadOnlyList<int> probePorts, string zipSha256 = "")
     {
@@ -831,6 +841,51 @@ public sealed class UpdateService
             $healthHeaders = @{}
             if (-not [string]::IsNullOrWhiteSpace($adminToken)) { $healthHeaders['X-LanDoc-Admin'] = $adminToken }
 
+            # === uninstall-version-sync: begin ===
+            # 安装版（Inno Setup）在「应用和功能」里显示的版本，读的是注册表卸载项的 DisplayVersion；
+            # 那是安装包写的，在线更新只换程序文件 → 升过级的人看到的还是装的时候的版本号（2026-11-30，41.41 升到 1.2.32 仍显示 1.2.30）。
+            # 只认「安装位置 == 本次更新的目录」的那一项；便携版没有这个项，什么都不做。
+            function Sync-UninstallVersion {
+                param([string]$AppDir, [string]$Version, [string]$SubKey)
+                $appFull = [IO.Path]::GetFullPath($AppDir).TrimEnd('\')
+                $result = 'no uninstall entry for this directory'
+                foreach ($hive in @('HKCU:', 'HKLM:')) {
+                    $k = Join-Path $hive $SubKey
+                    if (-not (Test-Path -LiteralPath $k)) { continue }
+                    $props = Get-ItemProperty -LiteralPath $k -ErrorAction SilentlyContinue
+                    $loc = [string]$props.InstallLocation
+                    if ([string]::IsNullOrWhiteSpace($loc)) { continue }
+                    try { $locFull = [IO.Path]::GetFullPath($loc).TrimEnd('\') } catch { continue }
+                    if (-not $locFull.Equals($appFull, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                    $cur = [string]$props.DisplayVersion
+                    if ($cur -eq $Version) { return "uninstall entry already shows $Version" }
+                    Set-ItemProperty -LiteralPath $k -Name DisplayVersion -Value $Version -ErrorAction Stop
+                    $result = "uninstall entry version updated: [$cur] -> [$Version]"
+                    # 同一条卸载项里还记着主/次版本号和估计大小（都是安装包写的），一并对上，否则会和新版本号互相矛盾：
+                    # 比如版本显示 1.3.0 而主/次版本号还是 1/2；「应用和功能」的「大小」列一直停在装机时的数字。
+                    # 只改本来就有的值（不新建）；这几步任何一步出错都不影响上面已经改好的结果。
+                    $parts = $Version.Split('.')
+                    $major = 0; $minor = 0
+                    if ($parts.Length -ge 2 -and [int]::TryParse($parts[0], [ref]$major) -and [int]::TryParse($parts[1], [ref]$minor)) {
+                        foreach ($n in 'VersionMajor', 'MajorVersion') {
+                            if ($null -ne $props.$n) { try { Set-ItemProperty -LiteralPath $k -Name $n -Value $major -Type DWord -ErrorAction Stop } catch { } }
+                        }
+                        foreach ($n in 'VersionMinor', 'MinorVersion') {
+                            if ($null -ne $props.$n) { try { Set-ItemProperty -LiteralPath $k -Name $n -Value $minor -Type DWord -ErrorAction Stop } catch { } }
+                        }
+                    }
+                    if ($null -ne $props.EstimatedSize) {
+                        try {
+                            # 与安装包的算法一致：总字节数整除 1024
+                            $bytes = (Get-ChildItem -LiteralPath $appFull -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+                            if ($bytes) { Set-ItemProperty -LiteralPath $k -Name EstimatedSize -Value ([int][math]::Floor($bytes / 1024)) -Type DWord -ErrorAction Stop }
+                        } catch { }
+                    }
+                }
+                return $result
+            }
+            # === uninstall-version-sync: end ===
+
             Write-Log "Files copied. Starting new version for health check..."
             # 关键顺序（复审第六轮 #1）：必须在 Start-Process 之前清理旧的就绪标记。
             # 原实现先启动、后清理，若新进程启动很快、已经写好标记（而端口又不在候选列表里），
@@ -908,6 +963,12 @@ public sealed class UpdateService
             }
 
             Write-Log "Update verified healthy. Snapshot kept at $backup"
+            # 安装版：把「应用和功能」里显示的版本号同步成新版本。放在健康检查通过之后——回滚了就不能改。
+            # 这一步失败不影响更新结果，只记日志。
+            try {
+                $syncMsg = Sync-UninstallVersion -AppDir $appDir -Version $targetVersion -SubKey '{{InstallerUninstallSubKey}}'
+                Write-Log $syncMsg
+            } catch { Write-Log ("uninstall entry version not updated: " + $_.Exception.Message) }
             try { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue } catch {}
             # 复审第十轮 C-12：成功后只保留最近 1 个 backup 目录，更早的 backup-* 与已安装的 zip 一并清理
             try {

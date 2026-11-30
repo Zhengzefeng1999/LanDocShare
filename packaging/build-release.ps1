@@ -135,13 +135,17 @@ if (-not $SkipTests) {
     Write-Host "=== [2/5] -Local -SkipTests：跳过自动化测试（不得用于正式发布）===" -ForegroundColor Yellow
 }
 
-Write-Host "=== [3/5] 发布 Windows x64 客户端包（依赖系统 .NET 8 运行时，flavor = fx-dependent）===" -ForegroundColor Cyan
+# v1.2.30 起只发布一种包：自带 .NET 运行时（self-contained）。
+# 以前同时发「依赖系统 .NET 的标准包」和「自带运行时的便携版」，就要在清单里区分形态、发两份清单、
+# 两条下载地址——flavor 验签回退、便携版拿错包、SHA-256 不符这一串问题全部源自这个二选一。
+# 代价：更新包 36 MB → 约 112 MB（局域网实测秒级），换来「不用管对方有没有装 .NET」和这类 bug 整体消失。
+Write-Host "=== [3/5] 发布 Windows x64 客户端包（自带 .NET 运行时，装完不需要再装任何运行时）===" -ForegroundColor Cyan
 $pubDir = "$root\publish\LanDocShare"
 if (Test-Path $pubDir) { Remove-Item $pubDir -Recurse -Force }
 dotnet publish "$root\src\LanDocShare.Desktop\LanDocShare.Desktop.csproj" `
     -c Release `
     -r win-x64 `
-    --self-contained false `
+    --self-contained true `
     -p:PublishSingleFile=false `
     -o $pubDir `
     --nologo
@@ -152,6 +156,16 @@ if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败！正式发布目录未�
 & (Join-Path $PSScriptRoot 'verify-bundled-tools.ps1') -Dir $pubDir -AllowMissing:$Local
 # 第三方原生库（如 SkiaSharp）会自带 .pdb 进发布目录；带着它等于额外奉送符号信息（CHANGELOG v1.2.19 承诺过安装包不带 PDB）
 Get-ChildItem -LiteralPath $pubDir -Recurse -Filter *.pdb | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+
+# 只保留 zh-Hans / zh-Hant / en 语言资源（省十几 MB）。只删「确实是卫星程序集的文化目录」，
+# 不用白名单（v1.2.29 踩过：白名单把随包的 tools\ 和 工具\ 一起删了）。
+foreach ($cultureDir in (Get-ChildItem -LiteralPath $pubDir -Directory)) {
+    $hasSatellite = Test-Path -LiteralPath (Join-Path $cultureDir.FullName 'LanDocShare.resources.dll')
+    $isCulture = $cultureDir.Name -match '^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$'
+    if ($isCulture -and $cultureDir.Name -notin @('zh-Hans','zh-Hant','en') -and ($hasSatellite -or $cultureDir.GetFiles('*.resources.dll').Count -gt 0)) {
+        Remove-Item -LiteralPath $cultureDir.FullName -Recurse -Force
+    }
+}
 
 # 只保留 zh-Hans / zh-Hant / en 语言资源（省十几 MB）。只删「确实是卫星程序集的文化目录」，
 # 不用白名单（v1.2.29 踩过：白名单把随包的 tools\ 和 工具\ 一起删了）。
@@ -268,53 +282,9 @@ if ($signExit -ne 0) {
 if ($LASTEXITCODE -ne 0) { throw "打包后自检失败（exit $LASTEXITCODE）：签名不正确，或 latest.json 与 LanDocShare.zip 不一致。正式发布目录未被改动。" }
 Write-Host "自检通过：清单签名有效，latest.json 与实际安装包一致" -ForegroundColor DarkGray
 
-# ---- 便携版清单（v1.2.28）：单独的 zip + 单独的清单，flavor = self-contained 且进签名串 ----
-$portableZip = Join-Path $distDir "LanDocShare-portable-win-x64.zip"
-if (Test-Path $portableZip) {
-    # 便携包里的程序版本必须就是这次的版本号（复审 R3：否则会把上一次的旧便携包签成新版本）
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $probeDir = Join-Path $outDir 'portable-probe'
-    New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
-    $probeExe = Join-Path $probeDir 'LanDocShare.exe'
-    $probeArchive = [System.IO.Compression.ZipFile]::OpenRead($portableZip)
-    try {
-        $probeEntry = $probeArchive.GetEntry('LanDocShare.exe')
-        if (-not $probeEntry) { throw "便携包里没有 LanDocShare.exe：$portableZip" }
-        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($probeEntry, $probeExe, $true)
-    }
-    finally { $probeArchive.Dispose() }
-    $portableExeVersion = (Get-Item -LiteralPath $probeExe).VersionInfo.FileVersion
-    Remove-Item -LiteralPath $probeDir -Recurse -Force
-    if (($portableExeVersion -ne "$manifestVersion.0") -and ($portableExeVersion -ne $manifestVersion)) {
-        throw "便携包里的程序版本是 $portableExeVersion，不是这次的 $manifestVersion：distribution\LanDocShare-portable-win-x64.zip 是旧的。先跑 packaging\build-release-portable.ps1 重新出便携包。正式发布目录未被改动。"
-    }
-    $pSha = (Get-FileHash -Path $portableZip -Algorithm SHA256).Hash.ToLower()
-    $pSize = (Get-Item $portableZip).Length
-    $pManifest = @{
-        version = $manifestVersion
-        file = "LanDocShare-portable.zip"
-        sha256 = $pSha
-        size = $pSize
-        flavor = "self-contained"
-        released_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
-        notes = $notes
-        platform = "windows-x64"
-    } | ConvertTo-Json -Depth 4
-    $pManifestPath = Join-Path $outDir "latest-portable.json"
-    [System.IO.File]::WriteAllText($pManifestPath, $pManifest, (New-Object System.Text.UTF8Encoding($true)))
-    $pSignArgs = @("--keydir", $KeyDir, "sign", $pManifestPath)
-    if ($KeyFile) { $pSignArgs += @("--key-file", $KeyFile) }
-    if ($AllowPlain) { $pSignArgs += "--allow-plain" }
-    & python $signTool @pSignArgs
-    if ($LASTEXITCODE -ne 0) { throw "便携版清单签名失败（exit $LASTEXITCODE），已中止打包！正式发布目录未被改动。" }
-    & python $signTool verify $pManifestPath --zip $portableZip
-    if ($LASTEXITCODE -ne 0) { throw "便携版清单自检失败（exit $LASTEXITCODE）：签名或包哈希不对。正式发布目录未被改动。" }
-    Copy-Item -LiteralPath $pManifestPath -Destination (Join-Path $distDir "latest-portable-portable.json") -Force
-    Write-Host "便携版清单已签名并自检通过（$pSha）" -ForegroundColor DarkGray
-}
-
+# v1.2.30 起只发一份包和一份清单：不再有「便携版更新包」这一段。
+# /download-portable 仍保留为别名（中心直接给同一个文件），老客户端不会 404。
 Publish-Package $zipPath $manifestPath
-Publish-Portable-Package
 
 # ---- 安装包 + 给人下载的带文件夹 zip（v1.2.28 起）----
 # 用刚发布的便携版做；这两个不进更新通道（更新通道还是 LanDocShare.zip 和 LanDocShare-portable.zip）。
@@ -324,7 +294,12 @@ if (-not $NoInstaller -and -not $Local) {
     $installerScript = Join-Path $PSScriptRoot 'build-installer.ps1'
     $installerFailed = $false
     try {
-        & $installerScript -PortableZip $portableZip -Version $manifestVersion -OutputDir $distDir
+        # 安装包用「本次发布目录」压出来的包（自带运行时，与更新通道同一套文件）。
+        $installerPkg = Join-Path $outDir "LanDocShare-installer-src.zip"
+        if (-not (Test-Path -LiteralPath $installerPkg)) {
+            Compress-Archive -Path "$pubDir\*" -DestinationPath $installerPkg -CompressionLevel Optimal -Force
+        }
+        & $installerScript -PortableZip $installerPkg -Version $manifestVersion -OutputDir $distDir
         if ($LASTEXITCODE -ne 0) { $installerFailed = $true }
     }
     catch {

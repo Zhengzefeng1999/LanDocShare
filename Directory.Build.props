@@ -5,9 +5,9 @@
     （VersionConsistencyTests 会在两者不一致时让测试失败）。
   -->
   <PropertyGroup>
-    <VersionPrefix>1.2.28</VersionPrefix>
-    <FileVersion>1.2.28.0</FileVersion>
-    <ProductVersion>1.2.28</ProductVersion>
+    <VersionPrefix>1.2.29</VersionPrefix>
+    <FileVersion>1.2.29.0</FileVersion>
+    <ProductVersion>1.2.29</ProductVersion>
 
     <!--
       Release 配置不生成/不发布 PDB：

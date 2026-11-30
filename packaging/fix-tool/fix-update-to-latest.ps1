@@ -19,7 +19,7 @@
   · 不修改、不解密任何原始文档
 
 用法：右键 →「使用 PowerShell 运行」，或者：
-  powershell -ExecutionPolicy Bypass -File "一键修复到最新版.ps1"
+  powershell -ExecutionPolicy Bypass -File "fix-update-to-latest.ps1"（两个文件要放在同一个文件夹）
   只检查不修改：加 -CheckOnly
 
 任一步失败都会停下来并说明原因，不会留下半截状态。

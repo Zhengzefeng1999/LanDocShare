@@ -295,3 +295,107 @@ public sealed class ReviewFixTests : IDisposable
         throw new FileNotFoundException("未找到 " + relative);
     }
 }
+
+/// <summary>
+/// 「点重试只重试这个库，不牵连别的库」（2026-11-30 用户实测：重试一篇失败的文档，上面 1.4 万篇的挂载库整库重扫）。
+/// 根因是重试走 TriggerImmediateScanAll()，而全局扫描第一段就是挂载库、且带 force。
+/// </summary>
+public sealed class RetryScopeTests : IDisposable
+{
+    private static string ReadRepoFile(string relative)
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            var candidate = Path.Combine(dir.FullName, relative);
+            if (File.Exists(candidate)) return File.ReadAllText(candidate);
+            dir = dir.Parent;
+        }
+        throw new FileNotFoundException("未找到 " + relative);
+    }
+
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "landoc-retry-" + Guid.NewGuid().ToString("N")[..8]);
+
+    public RetryScopeTests() => Directory.CreateDirectory(_root);
+
+    public void Dispose()
+    {
+        SqliteConnection.ClearAllPools();
+        try { Directory.Delete(_root, recursive: true); } catch { }
+    }
+
+    [Fact]
+    public void Retry_OnlyQueuesThatLibrary_AndDoesNotArmGlobalScan()
+    {
+        // 挂载库（纯 Markdown）
+        var mdDir = Path.Combine(_root, "mounted");
+        Directory.CreateDirectory(mdDir);
+        File.WriteAllText(Path.Combine(mdDir, "a.md"), "# 挂载库文档\n\n正文。");
+        // 自建库（有源文件夹，能记失败）
+        var srcDir = Path.Combine(_root, "source");
+        Directory.CreateDirectory(srcDir);
+        var doc = Path.Combine(srcDir, "x.docx");
+        File.WriteAllBytes(doc, [0x50, 0x4B, 0x03, 0x04]);
+
+        var cfg = new WorkspaceConfig
+        {
+            OwnerName = "库主", DefaultScope = ShareScope.Department, EnableLanDiscovery = false, RegistryUrl = "",
+            Libraries =
+            [
+                new LibraryProfile { Id = "mounted", Name = "挂载库", Mode = LibraryMode.MountedIndex, DataDir = Path.Combine(_root, "d1"), MountedIndexDbPath = "", MountedMarkdownDir = mdDir, Scope = ShareScope.LocalOnly },
+                new LibraryProfile { Id = "source", Name = "自建库", Mode = LibraryMode.SourceFolders, DataDir = Path.Combine(_root, "d2"), SourceFolders = [srcDir], Scope = ShareScope.LocalOnly }
+            ]
+        };
+        using var coord = new LibraryIndexingCoordinator(() => cfg);
+        var sourceIdx = coord.GetPrimaryOrById("source")!;
+        sourceIdx.RecordFailure("source/x.docx.md", doc, 4, 1, "ocr_render_failed: 测试");
+        Assert.NotEmpty(sourceIdx.ReadFailuresMap());
+
+        coord.RetryFailures("source", null);
+
+        // 只排了这个库
+        var pending = (System.Collections.Concurrent.ConcurrentDictionary<string, byte>)typeof(LibraryIndexingCoordinator)
+            .GetField("_pendingRetryLibs", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(coord)!;
+        Assert.True(pending.ContainsKey("source"));
+        Assert.False(pending.ContainsKey("mounted"));
+        // 没有触发「全局立即扫描」（那会把挂载库带上）
+        Assert.False((bool)typeof(LibraryIndexingCoordinator)
+            .GetField("_forceImmediateRun", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(coord)!);
+        // 失败标记已清（下一轮 diff 会自己把它挑出来）
+        Assert.Empty(sourceIdx.ReadFailuresMap());
+    }
+
+    // 源码级守一道：重试接口不能再退回去触发全局扫描（那会把挂载库带上）
+    [Fact]
+    public void FailuresEndpoint_DoesNotTriggerGlobalScan()
+    {
+        var src = ReadRepoFile(Path.Combine("src", "LanDocShare.Server", "LibraryServerBuilder.cs"));
+        int ep = src.IndexOf("\"/api/v2/admin/libraries/failures\"", StringComparison.Ordinal);
+        Assert.True(ep > 0);
+        int end = src.IndexOf("app.MapPost(", ep + 10, StringComparison.Ordinal);
+        var body = src[ep..(end > 0 ? end : src.Length)];
+        Assert.Contains("RetryFailures", body);
+        // 源码注释里也不再写这个函数名，断言不必绕开注释
+        Assert.DoesNotContain("TriggerImmediateScanAll", body);
+    }
+
+    [Fact]
+    public void MountSyncIsThrottled_AndOnlyTriggeredByExplicitScanOrChange()
+    {
+        var mdDir = Path.Combine(_root, "mounted2");
+        Directory.CreateDirectory(mdDir);
+        File.WriteAllText(Path.Combine(mdDir, "a.md"), "# 文档\n\n正文。");
+        var profile = new LibraryProfile
+        {
+            Id = "m", Name = "挂载库", Mode = LibraryMode.MountedIndex, DataDir = Path.Combine(_root, "d"),
+            MountedIndexDbPath = "", MountedMarkdownDir = mdDir, Scope = ShareScope.LocalOnly
+        };
+        using var idx = new LibraryIndex(profile, deferInitialMountSync: true);
+        // 从未同步过：没到节流窗口，算「该同步」
+        Assert.True(idx.IsMountSyncDue(TimeSpan.FromMinutes(5)));
+        idx.RefreshMountedLibrary(force: false);
+        // 刚同步过：5 分钟内不再算「该同步」（纯 Markdown 库没有 index.db 看不出变化）
+        Assert.False(idx.IsMountSyncDue(TimeSpan.FromMinutes(5)));
+        Assert.True(idx.IsMountSyncDue(TimeSpan.Zero));
+    }
+}

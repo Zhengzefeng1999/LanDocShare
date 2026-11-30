@@ -296,6 +296,31 @@ public sealed class LibraryIndex : IDisposable
             Interlocked.Increment(ref _mountedSourceVersion);
     }
 
+    /// <summary>
+    /// 挂载库是否到了该同步的时候（默认 5 分钟内不重复同步）。只读一次 index.db 的 100 字节头，毫秒级。
+    /// 同一次同步里还会给「下面某个自建库有文件变动」买单——挂载库动辄上万篇，不能跟着一起反复整库重读。
+    /// </summary>
+    public bool IsMountSyncDue(TimeSpan minInterval)
+    {
+        if (Profile.Mode != LibraryMode.MountedIndex) return false;
+        if (_disposed) return false;
+        try
+        {
+            var extDb = (Profile.MountedIndexDbPath ?? "").Trim();
+            if (string.IsNullOrEmpty(extDb))
+                return Environment.TickCount64 - _lastMountedSyncTick >= (long)minInterval.TotalMilliseconds;
+            if (Environment.TickCount64 - _lastMountedSyncTick < (long)minInterval.TotalMilliseconds) return false;
+            using var conn = OpenPrimaryConnection(readOnly: true);
+            var saved = Convert.ToString(ExecuteScalar(conn, "SELECT value FROM meta WHERE key = 'mounted_src_db_sig'")) ?? "";
+            // 只比 index.db（100 字节头 + -wal 头）：源库没动就不用同步，md 目录的改动由文件监听负责触发
+            return !string.Equals(saved, ComputeExternalDbSignature(extDb), StringComparison.Ordinal);
+        }
+        catch
+        {
+            return true;   // 判断不了就当该同步（宁可多同步一次，也不要让索引长期停在旧状态）
+        }
+    }
+
     public int RefreshMountedLibrary(Action<int, int, string>? onProgress = null, bool force = true,
         CancellationToken ct = default)
     {
@@ -413,7 +438,11 @@ public sealed class LibraryIndex : IDisposable
         }
     }
 
-    private static string ComputeExternalDbSignature(string extDbPath, string mdDir)
+    /// <summary>
+    /// index.db 自身的签名（100 字节头 + -wal 长度/时间/头部）。**不含** md 目录签名——
+    /// 算 md 目录签名要枚举上万个文件（1.4 万个约 1 秒），只应在真要同步时做。
+    /// </summary>
+    private static string ComputeExternalDbSignature(string extDbPath)
     {
         var fullDb = Path.GetFullPath(extDbPath);
         var dbInfo = new FileInfo(fullDb);
@@ -443,33 +472,44 @@ public sealed class LibraryIndex : IDisposable
             walHeadHex = Convert.ToHexString(walBuf, 0, wRead);
         }
 
-        var fullMd = string.IsNullOrWhiteSpace(mdDir) ? "" : Path.GetFullPath(mdDir);
-        return $"{fullDb}|{dbInfo.Length}|{dbInfo.LastWriteTimeUtc.Ticks}|{changeCounter}|{versionValidFor}|{walLen}|{walTicks}|{walHeadHex}|{fullMd}|{ComputeMarkdownDirSignature(fullMd)}";
+        return $"{fullDb}|{dbInfo.Length}|{dbInfo.LastWriteTimeUtc.Ticks}|{changeCounter}|{versionValidFor}|{walLen}|{walTicks}|{walHeadHex}";
     }
+
+    /// <summary>完整签名 = index.db 签名 + md 目录签名。同步流程用它判断「要不要重读正文」。</summary>
+    private static string ComputeExternalDbSignature(string extDbPath, string mdDir, string mdSignature)
+        => $"{ComputeExternalDbSignature(extDbPath)}|{(string.IsNullOrWhiteSpace(mdDir) ? "" : Path.GetFullPath(mdDir))}|{mdSignature}";
 
     /// <summary>
     /// 校验 FTS 与 documents 行数是否一致；不一致（典型：扫库中断留下空 FTS）就地重建。
     /// 只做一次 COUNT 比对，开销可忽略。
     /// </summary>
+    /// <summary>
+    /// FTS 是否需要重建。判定与 EnsureFtsHealthy 完全一致（含老库没有标记时的计数回退）：
+    ///   有 fts_ready 标记（1/0）→ 只看它；没有 → 比 fts_doc_count 与 documents 行数。
+    /// 快路径与自愈必须用同一套判据，否则「库签名没变但 FTS 是空的」会被快路径一直挡在门外。
+    /// </summary>
+    private static bool FtsNeedsRebuild(SqliteConnection dst, int docCount)
+    {
+        try
+        {
+            var ready = Convert.ToString(ExecuteScalar(dst, "SELECT value FROM meta WHERE key = 'fts_ready'"));
+            if (ready is "1" or "0") return ready == "0";
+            var readyCount = Convert.ToInt32(ExecuteScalar(dst, "SELECT value FROM meta WHERE key = 'fts_doc_count'") ?? -1);
+            return readyCount != docCount;
+        }
+        catch
+        {
+            return true;   // 判断不了就当要重建（宁可多重建一次）
+        }
+    }
+
     private static void EnsureFtsHealthy(SqliteConnection dst, int docCount)
     {
         try
         {
             // 注意：documents_fts 是 content='documents' 的外部内容表，
             // 直接 COUNT(*) 读的是 documents，永远相等，检测不出「FTS 为空」。
-            // 优先看持久化的 fts_ready 标志（1=上次完整建完）；老库没有该键时退回计数比对。
-            var ready = Convert.ToString(ExecuteScalar(dst, "SELECT value FROM meta WHERE key = 'fts_ready'"));
-            bool needsRebuild;
-            if (ready is "1" or "0")
-            {
-                needsRebuild = ready == "0";
-            }
-            else
-            {
-                var readyCount = Convert.ToInt32(ExecuteScalar(dst, "SELECT value FROM meta WHERE key = 'fts_doc_count'") ?? -1);
-                needsRebuild = readyCount != docCount;
-            }
-            if (!needsRebuild) return;
+            if (!FtsNeedsRebuild(dst, docCount)) return;
 
             ExecuteNonQuery(dst, "INSERT INTO documents_fts(documents_fts) VALUES('rebuild');");
             ExecuteNonQuery(dst,
@@ -486,9 +526,30 @@ public sealed class LibraryIndex : IDisposable
     {
         lock (_writeLock)
         {
-            var currentSig = ComputeExternalDbSignature(extDbPath, mdDir);
-            var currentMdSig = ComputeMarkdownDirSignature(string.IsNullOrWhiteSpace(mdDir) ? "" : Path.GetFullPath(mdDir));
+            var dbSig = ComputeExternalDbSignature(extDbPath);
             using var dst = OpenPrimaryConnection(readOnly: false);
+
+            // 热启动快路径先走：只比 index.db 自己的签名（100 字节头 + -wal 头，毫秒级）。
+            // 算 md 目录签名要枚举上万个文件（1.4 万个约 1 秒多），只有真要同步时才算——
+            // 此前每轮轮询都算两次全量签名，挂载库因此长期占着写锁（2026-11-30）。
+            if (!force && !string.IsNullOrEmpty(dbSig))
+            {
+                var savedDbSig = Convert.ToString(ExecuteScalar(dst, "SELECT value FROM meta WHERE key = 'mounted_src_db_sig'"));
+                if (!string.IsNullOrEmpty(savedDbSig) && savedDbSig.StartsWith(dbSig + "|", StringComparison.Ordinal))
+                {
+                    int cachedCount0 = Convert.ToInt32(ExecuteScalar(dst, "SELECT COUNT(*) FROM documents") ?? 0);
+                    // 还要：① md 目录签名与上次一致——只改了 markdown 正文、源 index.db 没动时不能当「没变」；
+                    // ② FTS 没坏（上次建到一半被杀会留下空 FTS）。老库没有 md 签名快照时信任库签名，
+                    //    否则升级后第一次要把上万篇文档重读一遍。
+                    var savedMd0 = Convert.ToString(ExecuteScalar(dst, "SELECT value FROM meta WHERE key = 'mounted_md_sig'")) ?? "";
+                    var curMd0 = ComputeMarkdownDirSignature(string.IsNullOrWhiteSpace(mdDir) ? "" : Path.GetFullPath(mdDir));
+                    bool mdUnchanged = string.IsNullOrEmpty(savedMd0) || string.Equals(savedMd0, curMd0, StringComparison.Ordinal);
+                    if (cachedCount0 > 0 && mdUnchanged && !FtsNeedsRebuild(dst, cachedCount0)) return cachedCount0;
+                }
+            }
+
+            var currentMdSig = ComputeMarkdownDirSignature(string.IsNullOrWhiteSpace(mdDir) ? "" : Path.GetFullPath(mdDir));
+            var currentSig = ComputeExternalDbSignature(extDbPath, mdDir, currentMdSig);
 
             // 源 index.db 未变、但 markdown 正文被改过时，逐行的元数据 Diff（只比 db 里的 4 个字段）
             // 会认为「没变」而 skip，导致新正文永远搜不到（复审报告第 6 项）。
@@ -521,17 +582,6 @@ public sealed class LibraryIndex : IDisposable
                 int existingCount = Convert.ToInt32(ExecuteScalar(dst, "SELECT COUNT(*) FROM documents") ?? 0);
                 if (existingCount > 0) EnsureFtsHealthy(dst, existingCount);
                 if (sourceIdentityUnknown && existingCount > 0) sourceDbChanged = true;
-            }
-
-            // 热启动极速通道：校验 SQLite 官方 change_counter + 文件长度/mtime + -wal 盐值，源库未发生任何改动时毫秒级就绪
-            if (!force && !string.IsNullOrEmpty(currentSig))
-            {
-                var savedSig = Convert.ToString(ExecuteScalar(dst, "SELECT value FROM meta WHERE key = 'mounted_src_db_sig'"));
-                if (string.Equals(savedSig, currentSig, StringComparison.Ordinal))
-                {
-                    int cachedCount = Convert.ToInt32(ExecuteScalar(dst, "SELECT COUNT(*) FROM documents") ?? 0);
-                    if (cachedCount > 0) return cachedCount;
-                }
             }
 
             var roCs = new SqliteConnectionStringBuilder { DataSource = extDbPath, Mode = SqliteOpenMode.ReadOnly }.ToString();

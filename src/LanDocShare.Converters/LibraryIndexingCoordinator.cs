@@ -75,6 +75,12 @@ public sealed class LibraryIndexingCoordinator : IDisposable
     private readonly CancellationTokenSource _cts = new();
 
     private volatile bool _forceImmediateRun;
+    /// <summary>挂载库是否已经同步过（启动后第一次要同步；之后只在显式扫描或源文件变动时同步）。</summary>
+    private volatile bool _mountSyncedOnce;
+    /// <summary>监听到源文件 / 索引有变动：直到真的同步过一次才清。队列本身 1.2 秒就清空了，不能直接拿它判断。</summary>
+    private volatile bool _mountDirty;
+    /// <summary>被单独点「重试」的库：下一轮只对它们跑一遍（非强制），不牵连别的库。</summary>
+    private readonly ConcurrentDictionary<string, byte> _pendingRetryLibs = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>本轮扫描因为 Office 卡住而提前结束的原因（worker 循环用它改写「已完成」的提示，避免误报「已是最新」）。</summary>
     private string? _passAbortedReason;
     private volatile bool _abortCurrentRun;
@@ -258,6 +264,20 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         _abortCurrentRun = false;
         _forceImmediateRun = true;
         _wakeWorker.Set();
+    }
+
+    /// <summary>
+    /// 只重试指定库的转换失败项：清掉这个库的失败标记（单篇或全部），再让后台对这一个库跑一轮非强制扫描。
+    /// 不碰别的库——此前重试走的是全局扫描，挂载库会被顺带强制整库重读一遍。
+    /// </summary>
+    public void RetryFailures(string libId, string? relPath = null)
+    {
+        if (string.IsNullOrWhiteSpace(libId) || !_indices.TryGetValue(libId, out var idx)) return;
+        if (idx.Profile.Mode == LibraryMode.MountedIndex) return;   // 挂载库没有转换失败，忽略
+        idx.ClearFailureForRetry(string.IsNullOrWhiteSpace(relPath) ? null : relPath);
+        _pendingRetryLibs[libId] = 1;
+        _wakeWorker.Set();
+        RefreshSnapshotForLibrary(idx);
     }
 
     public void StopCurrentScan()
@@ -459,6 +479,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
 
     private void EnqueueFsEvent(string libId, string fullPath, bool deleted, string directory, bool mounted, string? databaseName)
     {
+        _mountDirty = true;   // 有源文件 / 索引变动：挂载库下一轮要同步一次
         try
         {
             if (string.IsNullOrEmpty(fullPath)) return;
@@ -651,20 +672,29 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                 var cfg = _getConfig();
                 bool forced = _forceImmediateRun;
                 _forceImmediateRun = false;
-                _abortCurrentRun = false;
+                // 这里【不能】清 _abortCurrentRun：那是用户点「停止扫描」的信号。一轮扫描可能要几分钟，
+                // 中间每次轮询都把它清零，等于「停止」按钮时灵时不灵。改到一轮结束（下面）再清。
+                if (forced) _abortCurrentRun = false;
 
                 if (!cfg.Paused)
                 {
-                    // 1) 挂载已有知识库（MountedIndex）无需启动 Office/OCR，不受“空闲转换”限制，启动后立即在后台增量同步
+                    // 1) 挂载已有知识库（MountedIndex）无需启动 Office/OCR，不受空闲转换限制。
+                    //    只在三种情况下同步：用户点了「立即扫描更新」、启动后第一次、监听到源文件/索引有变动。
+                    //    此前是每轮定时轮询（30 秒）都同步一次、且带 force（强制重读正文）：1.4 万篇的库因此每半分钟
+                    //    被整库重读一遍，连带把「重试一篇失败的文档」也拖成整库重扫（2026-11-30 用户实测）。
+                    bool mountDirty = _mountDirty;
+                    bool runMountPass = forced || !_mountSyncedOnce || mountDirty;
                     _abortCts?.Dispose();
                     _abortCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     var mountToken = _abortCts.Token;
-                    foreach (var (_, idx) in _indices)
+                    foreach (var (_, idx) in (runMountPass ? _indices : []))
                     {
                         if (_abortCurrentRun || ct.IsCancellationRequested) break;
                         if (idx.Profile.Mode != LibraryMode.MountedIndex) continue;
                         try
                         {
+                        // 默认 5 分钟节流（只看 index.db 的 100 字节头）：显式扫描或监听到变动时才不受节流。
+                        // 这样挂载库不会因为下面某个自建库有文件改动，被每 30 秒轮询一次整库重读。
                         idx.RefreshMountedLibrary((done, total, curRel) =>
                         {
                             _progress[idx.Profile.Id] = new LibraryRuntimeProgress(
@@ -682,7 +712,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                                 curRel,
                                 $"正在无损同步已有知识库索引（{done}/{total}，原 index.db 0 改动）…");
                             StateChanged?.Invoke();
-                        }, force: forced, ct: mountToken);
+                        }, force: (forced || mountDirty) && idx.IsMountSyncDue(TimeSpan.Zero), ct: mountToken);
                         }
                         catch (OperationCanceledException)
                         {
@@ -699,7 +729,10 @@ public sealed class LibraryIndexingCoordinator : IDisposable
 
                     // 2) 自建库（SourceFolders）按空闲或强制策略执行重型转换
                     bool canRunHeavy = forced || !cfg.IdleOnlyHeavyConversion || SystemIdleDetector.IsUserIdleOrLocked(cfg.IdleMinutes);
-                    if (canRunHeavy)
+                    // 轮询本身不跑自建库的一轮：只在「显式扫描」「有文件变动」「有人点了重试」时才跑。
+                    // 否则每次 30 秒轮询都会把所有自建库全量 diff 一遍（目录大的库同样很慢）。
+                    bool anySourceWork = forced || mountDirty || !_pendingRetryLibs.IsEmpty;
+                    if (canRunHeavy && anySourceWork)
                     {
                         int totalConverted = 0;
                         CancellationToken passToken;
@@ -710,9 +743,13 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                         {
                             if (_abortCurrentRun || ct.IsCancellationRequested) break;
                             if (idx.Profile.Mode == LibraryMode.MountedIndex) continue;
+                            // 这一轮要跑这个库吗：显式扫描 / 有文件变动 / 这个库刚被点过重试
+                            bool retried = _pendingRetryLibs.TryRemove(idx.Profile.Id, out _);
+                            if (!forced && !mountDirty && !retried) continue;
                             // 单库故障必须隔离：一个库扫描抛异常不能让其余库和后台线程一起死掉
                             try
                             {
+                                // 重试的库用非强制：失败标记已清，diff 会自己挑出那些文件；强制会让它整库重读
                                 totalConverted += RunSourceLibraryPass(idx, cfg, forced, passToken);
                             }
                             catch (OperationCanceledException) { break; }
@@ -735,6 +772,9 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                         }
                         StateChanged?.Invoke();
                     }
+                    if (runMountPass) _mountDirty = false;   // 挂载库这一轮同步过了
+                    _mountSyncedOnce = true;
+                    _abortCurrentRun = false;   // 一轮跑完（或没有要跑的），「停止」的信号到此作废
                 }
             }
             catch (OperationCanceledException) { break; }

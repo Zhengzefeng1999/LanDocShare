@@ -281,7 +281,9 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
         method: 'POST',
         body: JSON.stringify({ libId, action, relPath }),
       });
-      onNotify(action === 'ignore' ? '已忽略该条异常文件' : '已重新加入转换队列');
+      onNotify(action === 'ignore'
+        ? '已忽略该条异常文件'
+        : '已重新加入转换队列（只重试这个知识库，其它知识库不受影响）');
       onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '操作失败');

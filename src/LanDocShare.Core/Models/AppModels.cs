@@ -6,7 +6,7 @@ namespace LanDocShare.Core.Models;
 
 public static class AppConstants
 {
-    public const string Version = "1.2.29";
+    public const string Version = "1.2.30";
     public const int DefaultLibraryPort = 8766;
     public const int DefaultRegistryPort = 8767;
     public const int DefaultUdpDiscoveryPort = 48766;
@@ -118,8 +118,13 @@ public sealed class ReleaseManifestDto
     public string Version { get; set; } = "";
     public string Sha256 { get; set; } = "";
     public long Size { get; set; }
+    // 中心 /api/update 用的是下划线字段名（released_at / download_url）。此前没有映射，
+    // 反序列化后一直取默认值——便携版的下载地址因此退化成 /download，拿标准包去对便携包的哈希，
+    // 于是在便携版上「一键更新」永远报 SHA-256 校验未通过（2026-11-30 定位）。
+    [System.Text.Json.Serialization.JsonPropertyName("released_at")]
     public string ReleasedAt { get; set; } = "";
     public List<string> Notes { get; set; } = [];
+    [System.Text.Json.Serialization.JsonPropertyName("download_url")]
     public string DownloadUrl { get; set; } = "/download";
     public string HubDeviceId { get; set; } = "";
 

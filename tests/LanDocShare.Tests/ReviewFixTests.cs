@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Reflection;
 using System.Text;
+using System.Text.Json;
 using LanDocShare.Core.Discovery;
 using LanDocShare.Core.Models;
 using LanDocShare.Core.Security;
@@ -498,5 +499,77 @@ public sealed class ScopeAndMacroTests : IDisposable
     {
         var src = ReadRepoFile(Path.Combine("src", "LanDocShare.Converters", "FileProbeAndEnvironment.cs"));
         Assert.Contains("FindVbaStorageNames", src);
+    }
+}
+
+/// <summary>
+/// 2026-11-30 发现的更新通道 bug：中心 /api/update 的 JSON 用下划线字段名（download_url / released_at），
+/// 而 ReleaseManifestDto 没有映射 → 便携版的下载地址退化成默认值 /download，
+/// 于是拿着便携包的 sha256/size 去下载标准包，必然「SHA-256 校验未通过」。
+/// 这里直接用「中心真实返回的 JSON 形状」断言解析结果。
+/// </summary>
+public sealed class ManifestParsingTests
+{
+    // 与中心 /api/update 实际返回一致的字段名（下划线）
+    private const string HubJson = """
+    {
+      "ok": true, "available": true,
+      "version": "1.2.30", "sha256": "768a4a6de35a7c85", "size": 36277821,
+      "released_at": "2026-11-30 17:20:20",
+      "notes": ["修复 A"],
+      "download_url": "/download",
+      "hubDeviceId": "dev-3827747ccd1265a6", "signature": "sig1",
+      "releaseSignature": "rsig1", "releaseKeyFingerprint": "fp1", "flavor": "",
+      "portable": {
+        "ok": true, "available": true,
+        "version": "1.2.30", "sha256": "9f17e4d29c51b252", "size": 112161369,
+        "released_at": "2026-11-30 17:20:20", "notes": ["修复 A"],
+        "download_url": "/download-portable",
+        "hubDeviceId": "dev-3827747ccd1265a6", "signature": "sig2",
+        "releaseSignature": "rsig2", "releaseKeyFingerprint": "fp1", "flavor": "self-contained"
+      }
+    }
+    """;
+
+    [Fact]
+    public void PortableSubManifest_KeepsItsOwnDownloadUrl()
+    {
+        var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+        var root = JsonSerializer.Deserialize<ReleaseManifestDto>(HubJson, options)!;
+        Assert.Equal("/download", root.DownloadUrl);
+        Assert.Equal("2026-11-30 17:20:20", root.ReleasedAt);
+
+        using var doc = JsonDocument.Parse(HubJson);
+        var portable = JsonSerializer.Deserialize<ReleaseManifestDto>(doc.RootElement.GetProperty("portable").GetRawText(), options)!;
+        // 修复前：这里会是默认值 "/download"（便携版因此拿错包）
+        Assert.Equal("/download-portable", portable.DownloadUrl);
+        Assert.Equal(112161369, portable.Size);
+    }
+
+    [Fact]
+    public void AlternateFieldNames_AreStillReadByFillText()
+    {
+        // DTO 只映射下划线（中心就是这么发的）；驼峰 / 全小写这类写法由 FillText 兜底。
+        foreach (var json in new[]
+                 {
+                     "{\"downloadUrl\":\"/download-portable\",\"releasedAt\":\"2026-11-30\"}",
+                     "{\"downloadurl\":\"/download-portable\",\"releasedat\":\"2026-11-30\"}",
+                 })
+        {
+            using var doc = JsonDocument.Parse(json);
+            string url = "", released = "";
+            UpdateService.FillText(doc.RootElement, "download_url", v => url = v);
+            UpdateService.FillText(doc.RootElement, "released_at", v => released = v);
+            Assert.Equal("/download-portable", url);
+            Assert.Equal("2026-11-30", released);
+        }
+    }
+
+    [Fact]
+    public void ManifestDto_HasExplicitJsonPropertyNames()
+    {
+        var t = typeof(ReleaseManifestDto);
+        Assert.Equal("download_url", t.GetProperty("DownloadUrl")!.GetCustomAttribute<System.Text.Json.Serialization.JsonPropertyNameAttribute>()!.Name);
+        Assert.Equal("released_at", t.GetProperty("ReleasedAt")!.GetCustomAttribute<System.Text.Json.Serialization.JsonPropertyNameAttribute>()!.Name);
     }
 }

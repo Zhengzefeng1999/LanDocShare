@@ -289,8 +289,12 @@ public sealed class UpdateService
             }
             if (!actualSha.Equals(manifest.Sha256, StringComparison.OrdinalIgnoreCase))
             {
+                long actualSize = 0;
+                try { actualSize = new FileInfo(zipPath).Length; } catch { }
                 try { File.Delete(zipPath); } catch { }
-                return FailApply("更新包 SHA-256 校验未通过，文件可能损坏或被篡改。");
+                // 把实际/期望都写出来：一眼能区分「下错包」（大小差很多）和「传坏了」（大小一致、哈希不同）
+                return FailApply($"更新包校验未通过：实际 {actualSize / 1048576.0:F1} MB / 期望 {manifest.Size / 1048576.0:F1} MB，" +
+                    $"下载地址 {downloadPath}。文件可能被安全软件改动，或下载到了另一个包。");
             }
 
             // 校验 ZIP 结构：拒绝路径穿越并确认包含主程序 LanDocShare.exe；条目数/解压总量/单条上限（复审第十轮 C-10，防 zip bomb）
@@ -400,16 +404,44 @@ public sealed class UpdateService
             {
                 if (doc.RootElement.TryGetProperty("flavor", out var fEl) && fEl.ValueKind == JsonValueKind.String)
                     flavor = (fEl.GetString() ?? "").Trim();
+                // 兜一层：即使将来字段名再变、或遇到老中心，也把下载地址/released_at 显式读出来
+                FillText(doc.RootElement, "download_url", v => manifest.DownloadUrl = v);
+                FillText(doc.RootElement, "released_at", v => manifest.ReleasedAt = v);
+                if (!string.IsNullOrWhiteSpace(manifest.DownloadUrl) == false) manifest.DownloadUrl = "/download";
                 if (doc.RootElement.TryGetProperty("portable", out var pEl) && pEl.ValueKind == JsonValueKind.Object)
                 {
                     portable = JsonSerializer.Deserialize<ReleaseManifestDto>(pEl.GetRawText(), options);
-                    if (portable is not null && pEl.TryGetProperty("flavor", out var pfEl) && pfEl.ValueKind == JsonValueKind.String)
-                        portableFlavor = (pfEl.GetString() ?? "").Trim();
+                    if (portable is not null)
+                    {
+                        FillText(pEl, "download_url", v => portable.DownloadUrl = v);
+                        FillText(pEl, "released_at", v => portable.ReleasedAt = v);
+                        if (string.IsNullOrWhiteSpace(portable.DownloadUrl)) portable.DownloadUrl = "/download-portable";
+                        if (pEl.TryGetProperty("flavor", out var pfEl) && pfEl.ValueKind == JsonValueKind.String)
+                            portableFlavor = (pfEl.GetString() ?? "").Trim();
+                    }
                 }
             }
         }
         catch (JsonException) { }
         return new FetchedManifest(manifest, flavor, portable, portableFlavor);
+    }
+
+    /// <summary>从 JSON 元素里读一个字符串字段（两种命名都认），读到就交给 setter。</summary>
+    /// <remarks>internal：老中心/字段改名时的兜底解析逻辑单独可测（见 ManifestParsingTests）。</remarks>
+    internal static void FillText(JsonElement el, string name, Action<string> setter)
+    {
+        foreach (var candidate in new[] { name, name.Replace("_", ""), Camel(name) })
+        {
+            if (!el.TryGetProperty(candidate, out var v) || v.ValueKind != JsonValueKind.String) continue;
+            var text = (v.GetString() ?? "").Trim();
+            if (text.Length > 0) { setter(text); return; }
+        }
+
+        static string Camel(string s)
+        {
+            var parts = s.Split('_', StringSplitOptions.RemoveEmptyEntries);
+            return parts.Length <= 1 ? s : parts[0] + string.Concat(parts.Skip(1).Select(p => char.ToUpperInvariant(p[0]) + p[1..]));
+        }
     }
 
     /// <summary>自身安装形态：目录里带 coreclr.dll / hostpolicy.dll 即 self-contained（便携版），否则依赖框架。</summary>

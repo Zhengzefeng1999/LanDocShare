@@ -779,6 +779,22 @@ public sealed class UpdateService
             for ($retry = 0; $retry -lt 5; $retry++) {
                 try {
                     Copy-Item -Path (Join-Path $staging '*') -Destination $appDir -Recurse -Force
+                    # 不能只看「没抛异常」：实测 Copy-Item 偶尔会静默漏拷子目录（笔记本上第一轮
+                    # tools/ 与 工具/ 都没落地）。逐文件比对文件数与大小，对不上就重试。
+                    $stagedFiles = @(Get-ChildItem -LiteralPath $staging -Recurse -File -ErrorAction SilentlyContinue)
+                    $missing = 0
+                    foreach ($sf in $stagedFiles) {
+                        $rel = Get-RelPath $staging $sf.FullName
+                        if ($null -eq $rel) { continue }
+                        $dst = Join-Path $appDir $rel
+                        if (-not (Test-Path -LiteralPath $dst)) { $missing++; continue }
+                        try { if ((Get-Item -LiteralPath $dst).Length -ne $sf.Length) { $missing++ } } catch { $missing++ }
+                    }
+                    if ($missing -gt 0) {
+                        Write-Log ("Copy verification: " + $missing + " of " + $stagedFiles.Count + " file(s) missing after copy (retry " + ($retry + 1) + ")")
+                        throw ("copy verification failed: " + $missing + " file(s) missing")
+                    }
+                    Write-Log ("Copy verification passed: " + $stagedFiles.Count + " file(s)")
                     $copyFailed = $false
                     break
                 } catch {

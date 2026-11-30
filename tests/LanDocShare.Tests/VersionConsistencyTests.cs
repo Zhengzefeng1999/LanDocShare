@@ -105,13 +105,13 @@ public class ReleaseCompatibilityTests
     }
 
     [Fact]
-    public void Old_Clients_Can_Verify_A_NoFlavor_Signature_And_New_Clients_Accept_Both()
+    public void Old_Clients_Verify_NoFlavor_Signature_And_New_Clients_Require_Flavor_Covered()
     {
         // 模拟老客户端（1.2.25）的验签调用：只有 5 个参数，规范串不带 flavor
         var id = NodeIdentityStore.LoadOrCreate(Path.Combine(Path.GetTempPath(), "landoc_relcompat_" + Guid.NewGuid().ToString("N")));
         const string ver = "1.2.26", sha = "abc123";
         const long size = 12345;
-        // 1.2.26 客户端的验签入口（先按清单的 flavor 验，不过再按不带 flavor 验——兼容老工具签的清单）
+        // 1.2.26 客户端的验签入口：清单写了 flavor，签名就必须覆盖它（不再回退到不带 flavor 去验，复审 R1）
         var clientVerify = typeof(LanDocShare.Server.UpdateService).GetMethod("VerifyReleaseSignature",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static, null,
             new[] { typeof(List<string>), typeof(string), typeof(string), typeof(long), typeof(string), typeof(string) }, null)!;
@@ -121,7 +121,7 @@ public class ReleaseCompatibilityTests
         var noFlavor = id.SignReleaseManifest(ver, sha, size);
         Assert.True(NodeIdentityStore.VerifyReleaseManifest(id.PublicKeyPem, ver, sha, size, noFlavor));   // 老客户端（1.2.25）验得过
         Assert.True(NewClient(noFlavor, ""));                        // 新客户端：清单不带 flavor
-        Assert.True(NewClient(noFlavor, "fx-dependent"));            // 新客户端：清单带了 flavor 而签名没带 → 回退按不带 flavor 验
+        Assert.False(NewClient(noFlavor, "fx-dependent"));           // 清单带了 flavor 而签名没带 → 拒（此前会回退按不带 flavor 验过，等于 flavor 不受签名保护）
 
         var withFlavor = id.SignReleaseManifest(ver, sha, size, "fx-dependent");
         Assert.False(NodeIdentityStore.VerifyReleaseManifest(id.PublicKeyPem, ver, sha, size, withFlavor)); // 老客户端验不过 → 这就是 v1.2.26 不能带 flavor 的原因

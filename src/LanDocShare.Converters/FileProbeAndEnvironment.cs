@@ -129,6 +129,21 @@ public static class FileProbe
     /// 只按需读取头/FAT/目录扇区，不把整个文件读进内存；任何解析异常都返回 false（不误拒），
     /// 真正含宏的文件其 VBA 目录项一定在目录链上，不会漏。
     /// </summary>
+    /// <summary>The names found at all. Null = couldn't parse. Same walker as ContainsVbaStorage but tells you which.</summary>
+    public static List<string> FindVbaStorageNames(string filePath)
+    {
+        var hits = new List<string>();
+        try
+        {
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            if (fs.Length < 512) return hits;
+            foreach (var name in EnumerateCompoundFileEntryNames(fs))
+                if (VbaStorageNames.Contains(name)) hits.Add(name);
+        }
+        catch { }
+        return hits;
+    }
+
     public static bool ContainsVbaStorage(string filePath)
     {
         try

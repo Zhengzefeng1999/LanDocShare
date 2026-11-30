@@ -23,4 +23,19 @@
     <Content Include="..\LanDocShare.Server\wwwroot\**\*" CopyToOutputDirectory="PreserveNewest" LinkBase="wwwroot" />
     <Content Include="..\..\packaging\landoc.ico" CopyToOutputDirectory="PreserveNewest" Link="landoc.ico" />
   </ItemGroup>
+
+  <!-- 随包可选组件（2026-11-30）：扫描件 OCR 的后备引擎 Tesseract + 中英文快速模型，以及读透明加密 PDF 的解密辅助工具。
+       这些文件不进仓库（体积大，其中解密工具属于单位内部工具），由打包机的 packaging\vendor\ 提供，见 packaging\vendor-README.md。
+       目录不存在时这几组不生效，构建出来的包和以前一样。程序按固定相对路径找它们：
+         tools\tesseract\tesseract.exe、tools\tessdata\*.traineddata、工具\acrobat.exe -->
+  <ItemGroup Condition="Exists('..\..\packaging\vendor\tesseract\tesseract.exe')">
+    <None Include="..\..\packaging\vendor\tesseract\**\*" Link="tools\tesseract\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup Condition="Exists('..\..\packaging\vendor\tessdata\chi_sim.traineddata')">
+    <None Include="..\..\packaging\vendor\tessdata\*.traineddata" Link="tools\tessdata\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup Condition="Exists('..\..\packaging\vendor\工具\acrobat.exe')">
+    <None Include="..\..\packaging\vendor\工具\acrobat.exe" Link="工具\acrobat.exe" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\packaging\vendor\工具\content.INI" Link="工具\content.INI" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

@@ -129,8 +129,18 @@ public sealed class LatencyBook
         var stale = prev.LastFailUnix == 0 || now - prev.LastFailUnix >= ResetAfterSeconds;
         int timeouts = stale ? 0 : prev.Timeouts;
         int connectFails = stale ? 0 : prev.ConnectFails;
-        if (connectFailed) connectFails = Math.Min(connectFails + 1, 4);
-        else timeouts = Math.Min(timeouts + 1, 6);
+        if (connectFailed)
+        {
+            connectFails = Math.Min(connectFails + 1, 4);
+        }
+        else
+        {
+            // 超时说明这次连上了（只是没在预算内回）：之前「连不上」的记录到此为止。
+            // 此前它不清零，只要库重启过一次，之后哪怕全是超时，预算也一直被压在 600–1000 ms，
+            // 「超时后放宽等待时间」永远轮不到（复审 R4：1.2.27 修的慢库未响应问题在这种库上照旧）。
+            connectFails = 0;
+            timeouts = Math.Min(timeouts + 1, 6);
+        }
         return (prev.EwmaMs, timeouts, connectFails, now);
     }
 }
@@ -584,7 +594,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
         if (!root.TryGetProperty("ts", out var tsEl) || tsEl.ValueKind != JsonValueKind.String && tsEl.ValueKind != JsonValueKind.Number) return false;
         if (!root.TryGetProperty("sig", out var sigEl) || sigEl.ValueKind != JsonValueKind.String) return false;
         var dev = (devEl.GetString() ?? "").Trim();
-        var ts = Convert.ToString(tsEl.GetString() ?? tsEl.GetRawText())?.Trim() ?? "";
+        // 上面允许 ts 是数字；对数字直接 GetString() 会抛异常而不是回落（复审 R5）
+        var ts = (tsEl.ValueKind == JsonValueKind.Number ? tsEl.GetRawText() : tsEl.GetString() ?? "").Trim();
         var sig = sigEl.GetString() ?? "";
         if (dev.Length == 0 || ts.Length == 0 || sig.Length == 0) return false;
         if (!long.TryParse(ts, out var tsUnix) || Math.Abs(now.ToUnixTimeSeconds() - tsUnix) > 300) return false;
@@ -1062,7 +1073,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
         int perLibLimit = 10,
         int take = 30,
         bool strictAnd = false,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        TimeSpan? overallBudget = null)   // 仅供测试缩短总预算；正式调用不传
     {
         var sw = Stopwatch.StartNew();
         var filters = filterLibKeys?.ToHashSet(StringComparer.OrdinalIgnoreCase) ?? [];
@@ -1110,108 +1122,119 @@ public sealed class DiscoveryAndFederationService : IDisposable
         // 复审 E-6(d)：整体预算封顶。一个「活着但慢」的库能把单库超时拉到 2.2s，Parallel.ForEachAsync 又要等全部目标，
         // 每次联合检索都被拖慢；超过总预算的目标直接按「未响应」处理，先返回已到结果。
         using var overallCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        overallCts.CancelAfter(OverallSearchBudget);
-        await Parallel.ForEachAsync(targets, new ParallelOptions { MaxDegreeOfParallelism = 32, CancellationToken = overallCts.Token }, async (lib, token) =>
-        {
-            var itemSw = Stopwatch.StartNew();
-            if (!TryGetRemoteOrigin(lib.Url, out var origin)) return;
-            var strictParam = strictAnd ? "&strict=1" : "";
-            var pathAndQuery = $"/api/search?q={Uri.EscapeDataString(query)}&limit={perLibLimit}&name={Uri.EscapeDataString(cfg.OwnerName ?? "")}&ext={Uri.EscapeDataString(extFilter ?? "")}{strictParam}";
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-            timeoutCts.CancelAfter(_latency.GetTimeoutFor(lib.Url));
-
-            try
+        overallCts.CancelAfter(overallBudget ?? OverallSearchBudget);
+        // 总预算到点时 Parallel.ForEachAsync 自己会抛 OperationCanceledException——此前没人接，
+        // 一次联合检索里只要目标多到排到预算之外，整次检索就报错、连已经回来的结果也一起丢了（复审 R2）。
+        // FanOutWithinBudgetAsync：预算到点不再抛，没轮到的目标交给 skipped 记一条原因。
+        await FanOutWithinBudgetAsync(targets, overallCts.Token, ct,
+            message => NoteRemoteError(message),
+            lib => bag.Add((lib, false, false, "总时间预算用完，本次未查询", [])),
+            async (lib, token) =>
             {
-                // 对端版本 ≥ 1.2.26 用 v2 签名（绑定目标主机，搬到别的库验不过）；老对端只认旧格式
-                using var req = CreateRemoteReadRequest(origin, pathAndQuery, cfg.OwnerName, PeerSupportsV2Signature(lib.Version));
+                var itemSw = Stopwatch.StartNew();
+                if (!TryGetRemoteOrigin(lib.Url, out var origin)) return;
+                var strictParam = strictAnd ? "&strict=1" : "";
+                var pathAndQuery = $"/api/search?q={Uri.EscapeDataString(query)}&limit={perLibLimit}&name={Uri.EscapeDataString(cfg.OwnerName ?? "")}&ext={Uri.EscapeDataString(extFilter ?? "")}{strictParam}";
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                timeoutCts.CancelAfter(_latency.GetTimeoutFor(lib.Url));
 
-                // 打的是同事个人的库，不是中心 → 用不带中心指纹的客户端
-                using var resp = await GetPeerHttp().SendAsync(req, timeoutCts.Token);
-                var body = await resp.Content.ReadAsStringAsync(timeoutCts.Token);
-                itemSw.Stop();
-
-                if (!resp.IsSuccessStatusCode)
+                try
                 {
-                    _latency.Record(lib.Url, itemSw.Elapsed.TotalMilliseconds, ok: true);
-                    // 复审 E-6(a) 保留：不回显具体状态码（端口探测 oracle）；但 1.2.27 起给出粗粒度原因——
-                    // 1.2.26 把所有失败都写成「未响应」，现网排查时谁也说不清是超时还是被拒。
-                    bag.Add((lib, false, false, DescribeRemoteFailure(resp.StatusCode, null), []));
-                    NoteRemoteError($"search {lib.OwnerName} {lib.Url} → HTTP {(int)resp.StatusCode}");
-                    return;
-                }
+                    // 对端版本 ≥ 1.2.26 用 v2 签名（绑定目标主机，搬到别的库验不过）；老对端只认旧格式
+                    using var req = CreateRemoteReadRequest(origin, pathAndQuery, cfg.OwnerName, PeerSupportsV2Signature(lib.Version));
 
-                _latency.Record(lib.Url, itemSw.Elapsed.TotalMilliseconds, ok: true);
-                using var doc = JsonDocument.Parse(body);
-                bool remoteFallback = doc.RootElement.TryGetProperty("fallback", out var fbP) && fbP.ValueKind == JsonValueKind.True;
-                if (strictAnd && remoteFallback)
-                {
-                    // 兼容旧版节点（未支持 strict=1）：若旧版自行降级 OR 且精确多词未同时出现则过滤掉，保持严格精确体验
-                    bag.Add((lib, true, false, "", []));
-                    return;
-                }
+                    // 打的是同事个人的库，不是中心 → 用不带中心指纹的客户端
+                    using var resp = await GetPeerHttp().SendAsync(req, timeoutCts.Token);
+                    var body = await resp.Content.ReadAsStringAsync(timeoutCts.Token);
+                    itemSw.Stop();
 
-                var list = new List<FederatedHitDto>();
-                if (doc.RootElement.TryGetProperty("results", out var resArr) && resArr.ValueKind == JsonValueKind.Array)
-                {
-                    var rawItems = resArr.EnumerateArray().ToList();
-                    var bestScore = GetBestScore(rawItems.Select(x => x.TryGetProperty("score", out var s) && s.TryGetDouble(out var value) ? value : -1.0));
-
-                    foreach (var row in rawItems)
+                    if (!resp.IsSuccessStatusCode)
                     {
-                        var ext = row.TryGetProperty("ext", out var eP) ? eP.GetString() ?? "" : "";
-                        if (!string.IsNullOrWhiteSpace(extFilter) && !ext.TrimStart('.').Equals(extFilter.Trim().TrimStart('.'), StringComparison.OrdinalIgnoreCase))
-                            continue;
-
-                        var title = row.TryGetProperty("title", out var tP) ? tP.GetString() ?? "" : "";
-                        var relPath = row.TryGetProperty("path", out var pP) ? pP.GetString() ?? "" : "";
-                        var score = row.TryGetProperty("score", out var sP) && sP.TryGetDouble(out var sv) ? sv : -1.0;
-                        var snippets = new List<string>();
-                        if (row.TryGetProperty("snippets", out var snArr) && snArr.ValueKind == JsonValueKind.Array)
-                            snippets.AddRange(snArr.EnumerateArray().Select(x => x.GetString() ?? "").Where(x => x.Length > 0));
-                        var singleSnippet = row.TryGetProperty("snippet", out var snP) ? snP.GetString() ?? "" : "";
-                        if (snippets.Count == 0 && !string.IsNullOrEmpty(singleSnippet))
-                            snippets.Add(singleSnippet);
-
-                        if (parsedTerms.ExcludeTerms.Count > 0)
-                        {
-                            var mergedText = $"{title}\n{relPath}\n{singleSnippet}\n{string.Join("\n", snippets)}";
-                            if (parsedTerms.ExcludeTerms.Any(ex => mergedText.Contains(ex, StringComparison.OrdinalIgnoreCase)))
-                                continue;
-                        }
-                        int tableCount = row.TryGetProperty("table_count", out var tcP) && tcP.TryGetInt32(out var tcv) ? tcv : -1;
-
-                        list.Add(new FederatedHitDto(
-                            lib.OwnerName,
-                            lib.LibName,
-                            lib.Url,
-                            lib.DocCount,
-                            title,
-                            relPath,
-                            ext,
-                            singleSnippet,
-                            snippets,
-                            tableCount,
-                            score,
-                            NormalizeScore(score, bestScore),
-                            [],
-                            lib.Key,
-                            row.TryGetProperty("lib_id", out var libId) ? libId.GetString() : null,
-                            row.TryGetProperty("raw_path", out var rawPath) ? rawPath.GetString() : null,
-                            IsSelf: false));
+                        _latency.Record(lib.Url, itemSw.Elapsed.TotalMilliseconds, ok: true);
+                        // 复审 E-6(a) 保留：不回显具体状态码（端口探测 oracle）；但 1.2.27 起给出粗粒度原因——
+                        // 1.2.26 把所有失败都写成「未响应」，现网排查时谁也说不清是超时还是被拒。
+                        bag.Add((lib, false, false, DescribeRemoteFailure(resp.StatusCode, null), []));
+                        NoteRemoteError($"search {lib.OwnerName} {lib.Url} → HTTP {(int)resp.StatusCode}");
+                        return;
                     }
-                }
-                bag.Add((lib, true, remoteFallback, "", list));
-            }
-            catch (Exception ex)
-            {
-                itemSw.Stop();
-                bool connectFailed = ex is HttpRequestException;
-                _latency.Record(lib.Url, itemSw.Elapsed.TotalMilliseconds, ok: false, connectFailed);
-                bag.Add((lib, false, false, DescribeRemoteFailure(null, ex), []));
-                NoteRemoteError($"search {lib.OwnerName} {lib.Url} → {(ex is OperationCanceledException ? "timeout/cancel" : ex.GetType().Name + ": " + ex.Message)}");
-            }
-        });
 
+                    _latency.Record(lib.Url, itemSw.Elapsed.TotalMilliseconds, ok: true);
+                    using var doc = JsonDocument.Parse(body);
+                    bool remoteFallback = doc.RootElement.TryGetProperty("fallback", out var fbP) && fbP.ValueKind == JsonValueKind.True;
+                    if (strictAnd && remoteFallback)
+                    {
+                        // 兼容旧版节点（未支持 strict=1）：若旧版自行降级 OR 且精确多词未同时出现则过滤掉，保持严格精确体验
+                        bag.Add((lib, true, false, "", []));
+                        return;
+                    }
+
+                    var list = new List<FederatedHitDto>();
+                    if (doc.RootElement.TryGetProperty("results", out var resArr) && resArr.ValueKind == JsonValueKind.Array)
+                    {
+                        var rawItems = resArr.EnumerateArray().ToList();
+                        var bestScore = GetBestScore(rawItems.Select(x => x.TryGetProperty("score", out var s) && s.TryGetDouble(out var value) ? value : -1.0));
+
+                        foreach (var row in rawItems)
+                        {
+                            var ext = row.TryGetProperty("ext", out var eP) ? eP.GetString() ?? "" : "";
+                            if (!string.IsNullOrWhiteSpace(extFilter) && !ext.TrimStart('.').Equals(extFilter.Trim().TrimStart('.'), StringComparison.OrdinalIgnoreCase))
+                                continue;
+
+                            var title = row.TryGetProperty("title", out var tP) ? tP.GetString() ?? "" : "";
+                            var relPath = row.TryGetProperty("path", out var pP) ? pP.GetString() ?? "" : "";
+                            var score = row.TryGetProperty("score", out var sP) && sP.TryGetDouble(out var sv) ? sv : -1.0;
+                            var snippets = new List<string>();
+                            if (row.TryGetProperty("snippets", out var snArr) && snArr.ValueKind == JsonValueKind.Array)
+                                snippets.AddRange(snArr.EnumerateArray().Select(x => x.GetString() ?? "").Where(x => x.Length > 0));
+                            var singleSnippet = row.TryGetProperty("snippet", out var snP) ? snP.GetString() ?? "" : "";
+                            if (snippets.Count == 0 && !string.IsNullOrEmpty(singleSnippet))
+                                snippets.Add(singleSnippet);
+
+                            if (parsedTerms.ExcludeTerms.Count > 0)
+                            {
+                                var mergedText = $"{title}\n{relPath}\n{singleSnippet}\n{string.Join("\n", snippets)}";
+                                if (parsedTerms.ExcludeTerms.Any(ex => mergedText.Contains(ex, StringComparison.OrdinalIgnoreCase)))
+                                    continue;
+                            }
+                            int tableCount = row.TryGetProperty("table_count", out var tcP) && tcP.TryGetInt32(out var tcv) ? tcv : -1;
+
+                            list.Add(new FederatedHitDto(
+                                lib.OwnerName,
+                                lib.LibName,
+                                lib.Url,
+                                lib.DocCount,
+                                title,
+                                relPath,
+                                ext,
+                                singleSnippet,
+                                snippets,
+                                tableCount,
+                                score,
+                                NormalizeScore(score, bestScore),
+                                [],
+                                lib.Key,
+                                row.TryGetProperty("lib_id", out var libId) ? libId.GetString() : null,
+                                row.TryGetProperty("raw_path", out var rawPath) ? rawPath.GetString() : null,
+                                IsSelf: false));
+                        }
+                    }
+                    bag.Add((lib, true, remoteFallback, "", list));
+                }
+                catch (Exception ex)
+                {
+                    itemSw.Stop();
+                    // 是总预算先到点，不是这个库自己慢：不算它超时（否则下次给它的预算会被压小），原因也照实写
+                    if (ex is OperationCanceledException && overallCts.IsCancellationRequested && !ct.IsCancellationRequested)
+                    {
+                        bag.Add((lib, false, false, "总时间预算用完，未等到结果", []));
+                        return;
+                    }
+                    bool connectFailed = ex is HttpRequestException;
+                    _latency.Record(lib.Url, itemSw.Elapsed.TotalMilliseconds, ok: false, connectFailed);
+                    bag.Add((lib, false, false, DescribeRemoteFailure(null, ex), []));
+                    NoteRemoteError($"search {lib.OwnerName} {lib.Url} → {(ex is OperationCanceledException ? "timeout/cancel" : ex.GetType().Name + ": " + ex.Message)}");
+                }
+            });
         var allHits = bag.Where(x => x.Ok).SelectMany(x => x.Hits)
             .OrderByDescending(x => x.NormalizedRank)
             .ThenBy(x => x.LibOwner, StringComparer.OrdinalIgnoreCase)
@@ -1279,6 +1302,45 @@ public sealed class DiscoveryAndFederationService : IDisposable
     /// 联合检索失败的粗粒度原因（给使用者看；具体状态码与异常只进内部日志 RecentRemoteErrors，不对外回显）。
     /// 1.2.26 一律显示「未响应」，现网排查「为什么只有这个库未响应」时无从判断。
     /// </summary>
+    /// <summary>
+    /// 并发执行一组任务，带一个「总预算」。预算到点时 Parallel.ForEachAsync 会抛 OperationCanceledException，
+    /// 这里接住：已经跑完的结果由调用方在 body 里自己收集，没轮到的目标交给 <paramref name="skipped"/>。
+    /// 用户主动停止（<paramref name="userToken"/> 取消）照常向上抛。
+    /// 返回 true = 全部执行完；false = 总预算先到点。
+    /// </summary>
+    public static async Task<bool> FanOutWithinBudgetAsync<T>(
+        IReadOnlyList<T> items,
+        CancellationToken budgetToken,
+        CancellationToken userToken,
+        Action<string> message,
+        Action<T> skipped,
+        Func<T, CancellationToken, Task> body,
+        int maxDegreeOfParallelism = 32)
+    {
+        var started = new ConcurrentDictionary<int, byte>();
+        try
+        {
+            await Parallel.ForEachAsync(
+                Enumerable.Range(0, items.Count),
+                new ParallelOptions { MaxDegreeOfParallelism = maxDegreeOfParallelism, CancellationToken = budgetToken },
+                async (index, token) =>
+                {
+                    started[index] = 1;
+                    await body(items[index], token);
+                });
+            return true;
+        }
+        catch (OperationCanceledException) when (budgetToken.IsCancellationRequested && !userToken.IsCancellationRequested)
+        {
+            message("overall budget exhausted before every target was tried; returning partial results");
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (!started.ContainsKey(i)) skipped(items[i]);
+            }
+            return false;
+        }
+    }
+
     public static string DescribeRemoteFailure(System.Net.HttpStatusCode? status, Exception? ex)
     {
         if (status is not null)

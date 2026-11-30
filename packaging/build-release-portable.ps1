@@ -37,10 +37,17 @@ if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败" }
 Get-ChildItem -LiteralPath $pubDir -Recurse -Filter *.pdb | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
 
 Write-Host "=== [4/5] 精简语言资源并注入站点配置 ===" -ForegroundColor Cyan
-# 只留中文（简/繁）与英文，其余卫星程序集删掉
-Get-ChildItem -Path $pubDir -Directory |
-    Where-Object { $_.Name -notin @('zh-Hans','zh-Hant','en','runtimes','wwwroot','skill') } |
-    ForEach-Object { Remove-Item $_.FullName -Recurse -Force }
+# 只留中文（简/繁）与英文，其余卫星程序集目录删掉。
+# 只删「确实存在且是卫星程序集目录」的：此前用的是白名单（不在名单里的子目录全删），
+# 名单写于加随包组件之前，tools\ 和 工具\ 刚被它删掉——被出包自检拦下才发现（2026-11-30）。
+# 以后发布目录里再添什么都不要再走白名单。
+foreach ($d in (Get-ChildItem -Path $pubDir -Directory)) {
+    $hasSatellite = Test-Path -LiteralPath (Join-Path $d.FullName 'LanDocShare.resources.dll')
+    $isCulture = $d.Name -match '^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$'   # 形如 fr / pt-BR / zh-Hans
+    if ($isCulture -and $d.Name -notin @('zh-Hans','zh-Hant','en') -and ($hasSatellite -or $d.GetFiles('*.resources.dll').Count -gt 0)) {
+        Remove-Item -LiteralPath $d.FullName -Recurse -Force
+    }
+}
 # skill 模板已作为嵌入资源编进程序集，发布包不再附带 skill 目录
 $pubSkill2 = Join-Path $pubDir "skill"
 if (Test-Path $pubSkill2) { Remove-Item $pubSkill2 -Recurse -Force }
@@ -88,6 +95,9 @@ $mReadmeVersion = [regex]::Match($propsForReadme, '<VersionPrefix>\s*([0-9]+\.[0
 if (-not $mReadmeVersion.Success) { throw "读不到版本号：Directory.Build.props 里没有 <VersionPrefix>" }
 $readmeText = [System.IO.File]::ReadAllText($readmeTemplate, [System.Text.Encoding]::UTF8).Replace('{VERSION}', $mReadmeVersion.Groups[1].Value)
 [System.IO.File]::WriteAllText((Join-Path $pubDir '使用说明.txt'), $readmeText, (New-Object System.Text.UTF8Encoding($true)))
+
+# 随包组件（Tesseract + 中英文模型 + 解密辅助工具）：出包前确认它们在、而且真的能用，缺了就中止
+& (Join-Path $PSScriptRoot 'verify-bundled-tools.ps1') -Dir $pubDir
 
 Write-Host "=== [5/5] 打包 ===" -ForegroundColor Cyan
 $distDir = "$root\distribution"

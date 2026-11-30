@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using LanDocShare.Core.Models;
 using PDFtoImage;
+using PDFtoImage.Exceptions;
 using SkiaSharp;
 using UglyToad.PdfPig;
 using Windows.Globalization;
@@ -63,25 +64,7 @@ public static class PdfAndOcrEngine
             return new PdfExtractResult("", "skipped", "unreadable");
 
         if (kind == FileContentKind.Plain)
-        {
-            var (plainText, hasImages, pageCount, limitReason) = ExtractPlainPdfWithPdfPig(filePath, ct);
-            if (limitReason is not null)
-                return new PdfExtractResult("", "skipped", limitReason);
-            if (plainText.Trim().Length >= MinPdfTextChars)
-                return new PdfExtractResult(plainText, "pdfpig");
-
-            if (cfg.OcrScannedPdfs && hasImages && pageCount > 0)
-            {
-                var (ocrText, ocrSkip) = RunScannedPdfOcrAsync(filePath, cfg.OcrDpi, cfg.OcrMaxPages, ct).GetAwaiter().GetResult();
-                if (!string.IsNullOrWhiteSpace(ocrText))
-                    return new PdfExtractResult(ocrText!, "ocr");
-                if (ocrSkip is not null)
-                    return new PdfExtractResult("", "skipped", ocrSkip);
-            }
-
-            bool anyOcrAvailable = FileProbe.HasWindowsChineseOcr() || FileProbe.FindTesseractExe() is not null;
-            return new PdfExtractResult("", "skipped", anyOcrAvailable ? "no_text_layer" : "no_ocr");
-        }
+            return ExtractPlainPdf(filePath, cfg, ct);
 
         // 透明加密 PDF：优先复用 Acrobat COM 会话（内存取字，不落明文临时文件）
         if (FileProbe.HasAdobeAcrobat())
@@ -118,7 +101,10 @@ public static class PdfAndOcrEngine
                 return helperResult;
         }
 
-        return new PdfExtractResult("", "skipped", "no_reader");
+        // 读不了透明加密的 PDF：把原因和办法说清楚（这台机器没有 Acrobat，管理员也没填解密辅助工具目录）
+        return new PdfExtractResult("", "skipped",
+            "no_reader: 本机没有 Adobe Acrobat，也没有配置解密辅助工具目录，读不了透明加密的 PDF" +
+            (FileProbe.HasAdobeAcrobat() ? "（Acrobat 打不开这份文件，辅助工具也没把它解出来）" : ""));
     }
 
     /// <summary>
@@ -132,8 +118,7 @@ public static class PdfAndOcrEngine
         Process? proc = null;
         try
         {
-            var tempCopy = Path.Combine(tempDir, Path.GetFileName(filePath));
-            File.Copy(filePath, tempCopy, overwrite: true);
+            var tempCopy = CopyForDecryption(filePath, tempDir);
             proc = Process.Start(new ProcessStartInfo
             {
                 FileName = helperExe,
@@ -145,28 +130,25 @@ public static class PdfAndOcrEngine
             if (proc is null)
                 return new PdfExtractResult("", "skipped", "helper_failed: 辅助阅读器无法启动");
 
-            bool exited;
-            try { exited = proc.WaitForExit(120_000); }
-            catch (InvalidOperationException) { exited = true; }
+            // 不能只等它退出（2026-11-30 实测随包的这个工具）：它解完后不退出——把明文另存成「文件名1」、删掉原副本，
+            // 然后停在一个提示框上等人点确定。只等退出的话，每份加密 PDF 都会白等满 120 秒，屏幕上还挂着一个提示框。
+            // 改成盯着副本目录：明文一出现（原名，或加了 1 的新名）就收工，顺手把它弹的提示框关掉、把它结束掉。
+            // 「原地解密、解完自己退出」的别的版本同样适用。
+            string? plainCopy = WaitForDecryptedCopy(tempCopy, () => proc.HasExited, () => CloseDialogsOf(proc.Id), HelperTimeout, ct);
+            bool exitedByItself;
+            try { exitedByItself = proc.HasExited; }
+            catch (InvalidOperationException) { exitedByItself = true; }
             KillProcessTree(proc);
-            if (!exited)
-                return new PdfExtractResult("", "skipped", "helper_timeout: 辅助阅读器 120 秒未完成，已结束");
-
-            if (FileProbe.Classify(tempCopy) == FileContentKind.Plain)
+            if (plainCopy is null)
             {
-                var (plainText, hasImages, pageCount, limitReason) = ExtractPlainPdfWithPdfPig(tempCopy, ct);
-                if (limitReason is not null)
-                    return new PdfExtractResult("", "skipped", limitReason);
-                if (plainText.Trim().Length >= MinPdfTextChars)
-                    return new PdfExtractResult(plainText, "pdf_helper");
+                return new PdfExtractResult("", "skipped", exitedByItself
+                    ? "helper_no_output: 辅助阅读器未产出可读副本"
+                    : $"helper_timeout: 辅助阅读器 {HelperTimeout.TotalSeconds:F0} 秒内没有解出明文，已结束");
+            }
 
-                if (cfg.OcrScannedPdfs && hasImages && pageCount > 0)
-                {
-                    var (ocrText, ocrSkip) = RunScannedPdfOcrAsync(tempCopy, cfg.OcrDpi, cfg.OcrMaxPages, ct).GetAwaiter().GetResult();
-                    if (!string.IsNullOrWhiteSpace(ocrText))
-                        return new PdfExtractResult(ocrText!, "ocr");
-                }
-                return new PdfExtractResult("", "skipped", "no_text_layer");
+            if (FileProbe.Classify(plainCopy) == FileContentKind.Plain)
+            {
+                return ExtractPlainPdf(plainCopy, cfg, ct);
             }
             return new PdfExtractResult("", "skipped", "helper_no_output: 辅助阅读器未产出可读副本");
         }
@@ -182,6 +164,151 @@ public static class PdfAndOcrEngine
             DeleteDirectoryWithRetry(tempDir);
         }
     }
+
+    /// <summary>
+    /// 把待解密的文件复制到工作目录，返回副本路径。**只动副本，源文件一个字节都不改。**
+    /// 必须去掉副本的只读属性：共享盘里的文档几乎都是只读的，File.Copy 会把只读属性一起带过去，
+    /// 解密工具要往副本里写明文就会「访问被拒绝」，最后什么也不产出——失败清单里就成了
+    /// helper_no_output（2026-11-30 实测两份加密 PDF 都是这个原因）。
+    /// </summary>
+    public static string CopyForDecryption(string source, string workDir)
+    {
+        Directory.CreateDirectory(workDir);
+        var copy = Path.Combine(workDir, Path.GetFileName(source));
+        File.Copy(source, copy, overwrite: true);
+        try
+        {
+            var info = new FileInfo(copy);
+            if (info.IsReadOnly) info.IsReadOnly = false;   // 只作用于副本
+        }
+        catch { }
+        return copy;
+    }
+
+    /// <summary>等解密辅助工具出结果的最长时间。</summary>
+    public static readonly TimeSpan HelperTimeout = TimeSpan.FromSeconds(120);
+
+    /// <summary>
+    /// 等解密工具产出明文副本，返回明文副本的路径；工具自己退出了却没有明文、或超时，返回 null。
+    /// 两种工具都兼容：解完自己退出的；解完不退出、把明文另存成「文件名1」并停在提示框上的。
+    /// </summary>
+    public static string? WaitForDecryptedCopy(string tempCopy, Func<bool> hasExited, Action closeDialogs, TimeSpan timeout, CancellationToken ct)
+    {
+        var clock = Stopwatch.StartNew();
+        string? candidate = null;
+        long candidateSize = -1;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            bool exited;
+            try { exited = hasExited(); }
+            catch (InvalidOperationException) { exited = true; }
+            if (exited)
+                return PickPlainCopy(tempCopy, requireStable: false, ref candidate, ref candidateSize);
+
+            var ready = PickPlainCopy(tempCopy, requireStable: true, ref candidate, ref candidateSize);
+            if (ready is not null) return ready;
+            if (clock.Elapsed >= timeout) return null;
+
+            try { closeDialogs(); } catch { }
+            ct.WaitHandle.WaitOne(250);   // 「停止扫描」能立刻唤醒
+        }
+    }
+
+    /// <summary>
+    /// 找出已经是明文、而且写完了的副本。「文件名1」优先（原名那份在改名完成前还是密文）。
+    /// requireStable：工具还在跑的时候，文件能独占打开、且大小和上一次巡检一样，才算写完（避免读到写了一半的）。
+    /// </summary>
+    private static string? PickPlainCopy(string tempCopy, bool requireStable, ref string? candidate, ref long candidateSize)
+    {
+        foreach (var path in new[] { tempCopy + "1", tempCopy })
+        {
+            try
+            {
+                if (!File.Exists(path)) continue;
+                if (FileProbe.Classify(path) != FileContentKind.Plain) continue;
+                long size;
+                using (var probe = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+                    size = probe.Length;                       // 还被工具占着就打不开：说明没写完
+                if (!requireStable) return path;
+                if (candidate == path && candidateSize == size) return path;
+                candidate = path;
+                candidateSize = size;
+            }
+            catch (IOException) { continue; }
+            catch (UnauthorizedAccessException) { continue; }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// 把解密工具弹出的提示框关掉。只认「它的进程号 + 标准对话框类名 + 可见」的窗口，不会碰别的。
+    /// 这个框是它解完后报的「找不到文件」，点掉就行；它是本程序启动的进程，有权这么做。
+    /// </summary>
+    internal static void CloseDialogsOf(int pid)
+    {
+        EnumWindows((hwnd, _) =>
+        {
+            GetWindowThreadProcessId(hwnd, out uint owner);
+            if (owner != pid || !IsWindowVisible(hwnd)) return true;
+            var cls = new StringBuilder(64);
+            GetClassName(hwnd, cls, cls.Capacity);
+            if (cls.ToString() != "#32770") return true;
+            PostMessage(hwnd, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
+            return true;
+        }, IntPtr.Zero);
+    }
+
+    /// <summary>
+    /// 随包 / 本机那份识别模型是不是被透明加密了（上游实测踩过：模型文件被透明加密，Tesseract 一跑就错，
+    /// 而且报错很难懂）。tessdata 目录不存在时交给 Tesseract 用它自己的默认目录，这里不管。
+    /// </summary>
+    internal static bool TessdataUnusable(string tessExe, out string reason)
+    {
+        reason = "";
+        try
+        {
+            var dir = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(tessExe)!, "..", "tessdata"));
+            if (!Directory.Exists(dir)) return false;
+            foreach (var name in new[] { "chi_sim.traineddata", "eng.traineddata" })
+            {
+                var path = Path.Combine(dir, name);
+                if (!File.Exists(path)) continue;
+                Span<byte> head = stackalloc byte[4];
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                if (fs.Read(head) < 4) continue;
+                if (head.SequenceEqual(new byte[] { 0x17, 0xDA, 0x5F, 0xA0 }))
+                {
+                    reason = "ocr_setup_broken: 识别模型 " + name + " 被透明加密了（多半是解压时被加密软件一并加密），Tesseract 用不了。" +
+                             "请换一个解压工具重新解压，或把 LanDocShare 所在目录加入加密软件的例外";
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            // 读不到就当没问题，交给 Tesseract 自己报
+        }
+        return false;
+    }
+
+    private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hwnd, StringBuilder className, int maxCount);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hwnd);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
 
     private static void KillProcessTree(Process? proc)
     {
@@ -213,21 +340,101 @@ public static class PdfAndOcrEngine
         return !Directory.Exists(dir);
     }
 
-    private static (string Text, bool HasImagesInEarlyPages, int PageCount, string? LimitReason) ExtractPlainPdfWithPdfPig(string filePath, CancellationToken ct)
+    /// <summary>
+    /// 明文 PDF 的取字顺序：
+    ///   1) PdfPig（快，保留版面换行）。某一页字体有问题只丢那一页，不再把整份文档判成空白。
+    ///   2) PdfPig 出过错、或取到的字太少 → 再用 PDFium 取一遍，谁取到的字多用谁。两步都不落临时文件。
+    ///   3) 还不够 → 扫描件 OCR（开启时）。此前只有「前 3 页有图片」才肯做 OCR，
+    ///      文字转曲的 PDF、字体损坏的 PDF 因此被直接判成「空白或纯图形」。
+    /// </summary>
+    private static PdfExtractResult ExtractPlainPdf(string filePath, WorkspaceConfig cfg, CancellationToken ct)
+    {
+        var pig = ExtractTextWithPdfPig(filePath, ct);
+        if (pig.LimitReason is not null)
+            return new PdfExtractResult("", "skipped", pig.LimitReason);
+
+        string best = pig.Text;
+        string via = "pdfpig";
+        int pageCount = pig.PageCount;
+        string? alternativeError = null;
+
+        if (pig.HadError || pig.Text.Trim().Length < MinPdfTextChars)
+        {
+            var alternative = PdfiumText.Extract(filePath, MaxPdfPages, ct);
+            alternativeError = alternative.Error;
+            if (pageCount <= 0 && alternative.PageCount > 0) pageCount = alternative.PageCount;
+            if (alternative.Text.Trim().Length > best.Trim().Length)
+            {
+                best = alternative.Text;
+                via = "pdfium";
+            }
+        }
+
+        if (best.Trim().Length >= MinPdfTextChars)
+            return new PdfExtractResult(best, via);
+
+        if (alternativeError == "password_protected")
+            return new PdfExtractResult("", "skipped", "password_protected");
+
+        if (cfg.OcrScannedPdfs && pageCount > 0)
+        {
+            var (ocrText, ocrSkip) = RunScannedPdfOcrAsync(filePath, cfg.OcrDpi, cfg.OcrMaxPages, ct, hintHasImages: pig.HasImages).GetAwaiter().GetResult();
+            if (!string.IsNullOrWhiteSpace(ocrText))
+                return new PdfExtractResult(ocrText!, "ocr");
+            if (ocrSkip is not null)
+                return new PdfExtractResult("", "skipped", ocrSkip);
+        }
+
+        // 都没取到：把原因说清楚，不再一律叫「空白」
+        bool anyOcrAvailable = FileProbe.HasWindowsChineseOcr() || FileProbe.FindTesseractExe() is not null;
+        if (pig.HadError)
+        {
+            string detail = alternativeError ?? "PDFium 同样没有读到文字";
+            return new PdfExtractResult("", "skipped", $"pdf_parse_failed: PDF 文字层读不出来（PdfPig 读字体时出错；{detail}）");
+        }
+        if (cfg.OcrScannedPdfs && !anyOcrAvailable)
+            return new PdfExtractResult("", "skipped", "no_ocr");
+        return new PdfExtractResult("", "skipped", "no_text_layer");
+    }
+
+    /// <summary>把「原因码: 细节」原样交给失败清单。此前包成 InvalidOperationException，超过 60 字的原因在清单里只剩一个类型名。</summary>
+    public static Exception ToRejection(string reason)
+    {
+        int split = reason.IndexOf(": ", StringComparison.Ordinal);
+        if (split > 0)
+            return new DocumentRejectedException(reason[..split], reason[(split + 2)..]);   // Message 就是原字符串
+        return new InvalidOperationException(reason);
+    }
+
+    private static string DescribePdfiumFailure(Exception ex)
+    {
+        if (ex is PdfPasswordProtectedException)
+            return "password_protected";
+        if (ex is PdfInvalidFormatException)
+            return "ocr_render_failed: PDFium 认为这不是有效的 PDF（文件可能已损坏，或解密后的副本仍是密文）";
+        if (ex is PdfCannotOpenFileException)
+            return "ocr_render_failed: PDFium 无法打开这个文件";
+        return $"ocr_render_failed: PDFium 无法打开/渲染（{ex.GetType().Name}）";
+    }
+
+    private sealed record PdfPigScan(string Text, bool HasImages, int PageCount, string? LimitReason, bool HadError);
+
+    private static PdfPigScan ExtractTextWithPdfPig(string filePath, CancellationToken ct)
     {
         try
         {
             var size = new FileInfo(filePath).Length;
             if (size > MaxPdfInputBytes)
-                return ("", false, 0, $"too_large: PDF {size / (1024 * 1024)} MB 超过文字层抽取上限 {MaxPdfInputBytes / (1024 * 1024)} MB");
+                return new PdfPigScan("", false, 0, $"too_large: PDF {size / (1024 * 1024)} MB 超过文字层抽取上限 {MaxPdfInputBytes / (1024 * 1024)} MB", false);
 
             using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             using var doc = PdfDocument.Open(fs);
             if (doc.NumberOfPages > MaxPdfPages)
-                return ("", false, doc.NumberOfPages, $"too_many_pages: PDF 共 {doc.NumberOfPages} 页，超过上限 {MaxPdfPages} 页");
+                return new PdfPigScan("", false, doc.NumberOfPages, $"too_many_pages: PDF 共 {doc.NumberOfPages} 页，超过上限 {MaxPdfPages} 页", false);
 
             var pages = new List<string>(doc.NumberOfPages);
             bool hasImages = false;
+            bool hadError = false;
             int idx = 0;
             foreach (var page in doc.GetPages())
             {
@@ -236,26 +443,39 @@ public static class PdfAndOcrEngine
                 {
                     try { hasImages = page.GetImages().Any(); } catch { }
                 }
-                var t = page.Text;
-                if (!string.IsNullOrWhiteSpace(t))
-                    pages.Add(t.Trim());
+                // 逐页隔离：WPS / 方正导出的 PDF 常带缺表的子集字体，PdfPig 一抛异常，此前整份文档的文字全丢
+                try
+                {
+                    var t = page.Text;
+                    if (!string.IsNullOrWhiteSpace(t))
+                        pages.Add(t.Trim());
+                }
+                catch (OperationCanceledException) { throw; }
+                catch { hadError = true; }
                 idx++;
             }
-            return (string.Join("\n\n", pages), hasImages, doc.NumberOfPages, null);
+            return new PdfPigScan(string.Join("\n\n", pages), hasImages, doc.NumberOfPages, null, hadError);
         }
         catch (OperationCanceledException) { throw; }
         catch
         {
-            return ("", false, 0, null);
+            // 打开或遍历就失败：交给后面的 PDFium / OCR 兜底
+            return new PdfPigScan("", false, 0, null, true);
         }
     }
+
+    /// <summary>单份扫描件的 OCR 时间预算（秒）。到点就停，已识别的页照常入库；此前没有上限，慢的 OCR 引擎能把一篇拖十几分钟。</summary>
+    public static int OcrTimeBudgetSeconds { get; set; } = 100;
 
     public sealed record OcrOutcome(string? Text, string? SkipReason);
 
     public static OcrOutcome RunScannedPdfOcr(string pdfPath, int dpi = 250, int maxPages = 60, CancellationToken ct = default)
         => RunScannedPdfOcrAsync(pdfPath, dpi, maxPages, ct).GetAwaiter().GetResult();
 
-    public static async Task<OcrOutcome> RunScannedPdfOcrAsync(string pdfPath, int dpi = 250, int maxPages = 60, CancellationToken ct = default)
+    /// <param name="hintHasImages">
+    /// 文字层探测时前几页有没有图片。没有图片且前两页都识别不出字，就不再把剩下的页都渲染一遍（多半是空白页或纯线条图）。
+    /// </param>
+    public static async Task<OcrOutcome> RunScannedPdfOcrAsync(string pdfPath, int dpi = 250, int maxPages = 60, CancellationToken ct = default, bool hintHasImages = true)
     {
         var size = new FileInfo(pdfPath).Length;
         if (size > MaxOcrInputBytes)
@@ -265,76 +485,150 @@ public static class PdfAndOcrEngine
         string? tessExe = winOcr is null ? FileProbe.FindTesseractExe() : null;
         if (winOcr is null && tessExe is null)
             return new OcrOutcome(null, null);
+        if (winOcr is null && tessExe is not null && TessdataUnusable(tessExe, out string brokenModels))
+            return new OcrOutcome(null, brokenModels);
+        string engineName = winOcr is not null ? "Windows OCR" : "Tesseract";
 
-        // 先按页数上限截断，再让原生渲染器接触文件
+        // 必须用 Stream 重载。PDFtoImage 5.x 的 string 重载要的是 Base64 字符串而不是路径：
+        // 1.2.26 把路径传了进去，所有扫描件的 OCR 第一步就抛 FormatException，全部记成 ocr_render_failed。
+        using var pdfStream = new FileStream(pdfPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         IList<System.Drawing.SizeF> sizes;
         try
         {
-            sizes = PDFtoImage.Conversion.GetPageSizes(pdfPath);
+            pdfStream.Position = 0;
+            sizes = PDFtoImage.Conversion.GetPageSizes(pdfStream, leaveOpen: true);
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
-            return new OcrOutcome(null, $"ocr_render_failed: PDFium 无法打开/渲染（{ex.GetType().Name}）");
+            return new OcrOutcome(null, DescribePdfiumFailure(ex));
         }
 
         int totalPages = sizes.Count;
         int pagesToTry = Math.Min(totalPages, Math.Max(1, maxPages));
-        var pageTextPairs = new List<(int PageNumber, string Text)>();
 
+        // 每页的有效 DPI 可能不同（大页要降 DPI）：按 DPI 分组，同一组只加载一次文档
+        var groups = new Dictionary<int, List<int>>();
         for (int i = 0; i < pagesToTry; i++)
         {
-            ct.ThrowIfCancellationRequested();
-            byte[] pngBytes;
+            int dpiEff = ComputeEffectiveDpi(dpi, sizes[i].Width, sizes[i].Height);
+            if (!groups.TryGetValue(dpiEff, out var list))
+                groups[dpiEff] = list = [];
+            list.Add(i);
+        }
+        // 含第 1 页的那一组先做，这样「前两页都识别不出字就停」的判断是按阅读顺序做的
+        var orderedGroups = groups.OrderBy(g => g.Value[0]).ToList();
+
+        var pageTextPairs = new List<(int PageNumber, string Text)>();
+        var sw = Stopwatch.StartNew();
+        int lastHandledPage = -1;
+        bool stoppedEarly = false;
+        string? engineError = null;
+
+        foreach (var (groupDpi, pages) in orderedGroups)
+        {
+            if (stoppedEarly) break;
+
+            IEnumerable<SKBitmap> bitmaps;
             try
             {
-                var pageSize = sizes[i];
-                double maxPt = Math.Max(pageSize.Width, pageSize.Height);
-                // 渲染尺寸上限：页太大就降 DPI（PDF 页尺寸以 72 dpi 的 point 计），避免超大位图占满内存
-                int dpiEff = ComputeEffectiveDpi(dpi, pageSize.Width, pageSize.Height);
-                using var bmp = PDFtoImage.Conversion.ToImage(pdfPath, page: i,
-                    options: new RenderOptions
-                    {
-                        Dpi = dpiEff,
-                        BackgroundColor = SKColors.White,
-                        WithAnnotations = false,
-                        WithFormFill = false
-                    });
-                if (bmp is null || bmp.Width <= 0 || bmp.Height <= 0)
-                    continue;
-                pngBytes = EncodePng(bmp);
+                pdfStream.Position = 0;
+                bitmaps = PDFtoImage.Conversion.ToImages(pdfStream, pages, leaveOpen: true, password: null, new RenderOptions
+                {
+                    Dpi = groupDpi,
+                    BackgroundColor = SKColors.White,
+                    WithAnnotations = false,
+                    WithFormFill = false
+                });
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
-                return new OcrOutcome(null, $"ocr_render_failed: 第 {i + 1} 页渲染失败（{ex.GetType().Name}）");
+                return new OcrOutcome(null, DescribePdfiumFailure(ex));
             }
 
-            string recognized = "";
-            if (winOcr is not null)
+            int handledInGroup = 0;
+            try
             {
-                recognized = await RecognizePngWithWinRtAsync(winOcr, pngBytes);
-            }
-            else if (tessExe is not null)
-            {
-                recognized = RecognizePngWithTesseract(tessExe, pngBytes);
-            }
+                // 惰性序列：某一页渲染失败，要到迭代到那一页时才冒出来
+                foreach (var bmp in bitmaps)
+                {
+                    using (bmp)
+                    {
+                        int pageIndex = pages[handledInGroup++];
+                        ct.ThrowIfCancellationRequested();
+                        lastHandledPage = Math.Max(lastHandledPage, pageIndex);
 
-            var cleaned = TidyOcrText(recognized);
-            if (!string.IsNullOrWhiteSpace(cleaned))
+                        if (sw.Elapsed.TotalSeconds > OcrTimeBudgetSeconds)
+                        {
+                            stoppedEarly = true;
+                            break;
+                        }
+                        if (bmp is null || bmp.Width <= 0 || bmp.Height <= 0)
+                            continue;
+
+                        byte[] pngBytes;
+                        try { pngBytes = EncodePng(bmp); }
+                        catch (Exception ex)
+                        {
+                            return new OcrOutcome(null, $"ocr_render_failed: 第 {pageIndex + 1} 页编码失败（{ex.GetType().Name}）");
+                        }
+
+                        string recognized = "";
+                        try
+                        {
+                            recognized = winOcr is not null
+                                ? await RecognizePngWithWinRtAsync(winOcr, pngBytes)
+                                : RecognizePngWithTesseract(tessExe!, pngBytes);
+                        }
+                        catch (OperationCanceledException) { throw; }
+                        catch (Exception ex)
+                        {
+                            // 识别引擎在这一页上出错：记一笔，别的页照常识别
+                            engineError ??= $"{engineName} 在第 {pageIndex + 1} 页出错（{ex.GetType().Name}）";
+                        }
+
+                        var cleaned = TidyOcrText(recognized);
+                        if (!string.IsNullOrWhiteSpace(cleaned))
+                        {
+                            // 保留原始 1-based 页码，中间空白页跳过但绝不重编错位！
+                            pageTextPairs.Add((pageIndex + 1, cleaned));
+                        }
+
+                        // 文件里本来就没有图片、前两页又都识别不出字：多半是空白页或纯线条图，不必把剩下的页都渲染一遍
+                        if (!hintHasImages && pageIndex >= 1 && pageTextPairs.Count == 0)
+                        {
+                            stoppedEarly = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
             {
-                // 保留原始 1-based 页码，中间空白页跳过但绝不重编错位！
-                pageTextPairs.Add((i + 1, cleaned));
+                return new OcrOutcome(null, DescribePdfiumFailure(ex));
             }
         }
 
-        var joinedBody = string.Join("\n\n", pageTextPairs.Select(p => $"<!-- page {p.PageNumber} -->\n{p.Text}"));
+        if (pageTextPairs.Count == 0)
+        {
+            if (stoppedEarly && sw.Elapsed.TotalSeconds > OcrTimeBudgetSeconds)
+                return new OcrOutcome(null, $"ocr_render_failed: {engineName} 超过 {OcrTimeBudgetSeconds} 秒仍未识别出第 1 页" + (engineError is null ? "" : "；" + engineError));
+            if (engineError is not null)
+                return new OcrOutcome(null, "ocr_failed: " + engineError);
+            return new OcrOutcome(null, null);
+        }
+
+        var joinedBody = string.Join("\n\n", pageTextPairs.OrderBy(p => p.PageNumber).Select(p => $"<!-- page {p.PageNumber} -->\n{p.Text}"));
         if (joinedBody.Length < 20)
             return new OcrOutcome(null, null);
 
         var header = OcrHeaderNotice;
         if (totalPages > pagesToTry)
             header += $"（只识别了前 {pagesToTry} 页，共 {totalPages} 页）";
+        else if (stoppedEarly && lastHandledPage + 1 < pagesToTry)
+            header += $"（耗时所限，只识别了前 {lastHandledPage + 1} 页，共 {totalPages} 页）";
 
         return new OcrOutcome($"{header}\n\n{joinedBody}", null);
     }
@@ -419,7 +713,7 @@ public static class PdfAndOcrEngine
         return string.Join("\n", result.Lines.Select(l => l.Text));
     }
 
-    /// <summary>Tesseract 兜底：超时 Kill 进程树；stdout/stderr 异步读空防管道阻塞；临时目录 finally 删除。</summary>
+    /// <summary>Tesseract 兜底：结果写 stdout；超时 Kill 进程树；stdout/stderr 异步读空防管道阻塞；临时目录 finally 删除。</summary>
     public static string RecognizePngWithTesseract(string tessExe, byte[] pngBytes)
     {
         var tmpDir = Path.Combine(Path.GetTempPath(), $"landoc_tess_{Guid.NewGuid():N}");
@@ -428,7 +722,6 @@ public static class PdfAndOcrEngine
         try
         {
             var imgPath = Path.Combine(tmpDir, "page.png");
-            var outBase = Path.Combine(tmpDir, "out");
             File.WriteAllBytes(imgPath, pngBytes);
 
             var psi = new ProcessStartInfo
@@ -437,10 +730,13 @@ public static class PdfAndOcrEngine
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardError = true,
-                RedirectStandardOutput = true
+                RedirectStandardOutput = true,
+                StandardOutputEncoding = Encoding.UTF8     // Tesseract 往 stdout 写的是 UTF-8；不指定的话按控制台代码页（GBK）解码会乱码
             };
             psi.ArgumentList.Add(imgPath);
-            psi.ArgumentList.Add(outBase);
+            // 结果直接写 stdout。以前是让它先落一个临时 txt 再读：实测程序装在加密软件不信任的目录下时，
+            // tesseract.exe 创建 .txt 会被拒（Permission denied），而写 stdout 不受影响（2026-11-30）。
+            psi.ArgumentList.Add("stdout");
             psi.ArgumentList.Add("-l");
             psi.ArgumentList.Add("chi_sim+eng");
             psi.ArgumentList.Add("--psm");
@@ -464,8 +760,7 @@ public static class PdfAndOcrEngine
             if (!exited) return "";
             try { Task.WhenAll(outTask, errTask).Wait(TimeSpan.FromSeconds(2)); } catch { }
 
-            var txtFile = outBase + ".txt";
-            return File.Exists(txtFile) ? File.ReadAllText(txtFile, Encoding.UTF8) : "";
+            return outTask.IsCompletedSuccessfully ? outTask.Result.Trim() : "";
         }
         catch
         {

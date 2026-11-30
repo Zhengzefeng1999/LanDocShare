@@ -75,6 +75,14 @@ public sealed class LibraryIndexingCoordinator : IDisposable
     private readonly CancellationTokenSource _cts = new();
 
     private volatile bool _forceImmediateRun;
+    /// <summary>挂载库是否已经同步过（启动后第一次要同步；之后只在显式扫描或源文件变动时同步）。</summary>
+    private volatile bool _mountSyncedOnce;
+    /// <summary>监听到源文件 / 索引有变动：直到真的同步过一次才清。队列本身 1.2 秒就清空了，不能直接拿它判断。</summary>
+    private volatile bool _mountDirty;
+    /// <summary>被单独点「重试」的库：下一轮只对它们跑一遍（非强制），不牵连别的库。</summary>
+    private readonly ConcurrentDictionary<string, byte> _pendingRetryLibs = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>本轮扫描因为 Office 卡住而提前结束的原因（worker 循环用它改写「已完成」的提示，避免误报「已是最新」）。</summary>
+    private string? _passAbortedReason;
     private volatile bool _abortCurrentRun;
     private readonly object _watcherLock = new();
     private readonly object _reloadLock = new();
@@ -257,6 +265,33 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         _forceImmediateRun = true;
         _wakeWorker.Set();
     }
+
+    /// <summary>
+    /// 只重试指定库的转换失败项：清掉这个库的失败标记（单篇或全部），再让后台对这一个库跑一轮非强制扫描。
+    /// 不碰别的库——此前重试走的是全局扫描，挂载库会被顺带强制整库重读一遍。
+    /// </summary>
+    public void RetryFailures(string libId, string? relPath = null)
+    {
+        if (string.IsNullOrWhiteSpace(libId) || !_indices.TryGetValue(libId, out var idx)) return;
+        if (idx.Profile.Mode == LibraryMode.MountedIndex) return;   // 挂载库没有转换失败，忽略
+        idx.ClearFailureForRetry(string.IsNullOrWhiteSpace(relPath) ? null : relPath);
+        _pendingRetryLibs[libId] = 1;
+        _wakeWorker.Set();
+        RefreshSnapshotForLibrary(idx);
+    }
+
+    /// <summary>
+    /// 只扫这一个库（用户在某张卡片上点「立即更新」）：不碰其它库。挂载库也只做一次增量同步。
+    /// </summary>
+    public void ScanLibrary(string libId)
+    {
+        if (string.IsNullOrWhiteSpace(libId) || !_indices.ContainsKey(libId)) return;
+        _pendingRetryLibs[libId] = 1;
+        _wakeWorker.Set();
+    }
+
+    /// <summary>这一轮是否「定向」（有人点名了某几个库）。</summary>
+    private bool HasNamedLibraries => !_pendingRetryLibs.IsEmpty;
 
     public void StopCurrentScan()
     {
@@ -457,6 +492,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
 
     private void EnqueueFsEvent(string libId, string fullPath, bool deleted, string directory, bool mounted, string? databaseName)
     {
+        _mountDirty = true;   // 有源文件 / 索引变动：挂载库下一轮要同步一次
         try
         {
             if (string.IsNullOrEmpty(fullPath)) return;
@@ -550,8 +586,9 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             // documents.rel_path 的键就是 UpsertDocument 收到的相对路径；有的库对转换件补了 .md 后缀，两种都认
             string? key = known.ContainsKey(rel) ? rel : (known.ContainsKey(rel + ".md") ? rel + ".md" : null);
             if (key is null) return false;
-            var remaining = known.Keys.Where(k => !k.Equals(key, StringComparison.OrdinalIgnoreCase)).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            idx.UpdateMissingAndWithdrawnFlags(remaining, idx.Profile);
+            // 只标这一篇。此前把「其余所有已知文档」当作一次完整扫描结果交给 UpdateMissingAndWithdrawnFlags：
+            // 那些本来已经标了缺失的文档也在集合里，于是被当成「在盘上」，缺失标记全被清掉（复审 R6）。
+            idx.MarkSourceMissing(key, known[key].SourcePath);
             return true;
         }
         catch
@@ -648,20 +685,32 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                 var cfg = _getConfig();
                 bool forced = _forceImmediateRun;
                 _forceImmediateRun = false;
-                _abortCurrentRun = false;
+                // 这里【不能】清 _abortCurrentRun：那是用户点「停止扫描」的信号。一轮扫描可能要几分钟，
+                // 中间每次轮询都把它清零，等于「停止」按钮时灵时不灵。改到一轮结束（下面）再清。
+                if (forced) _abortCurrentRun = false;
 
                 if (!cfg.Paused)
                 {
-                    // 1) 挂载已有知识库（MountedIndex）无需启动 Office/OCR，不受“空闲转换”限制，启动后立即在后台增量同步
+                    // 1) 挂载已有知识库（MountedIndex）无需启动 Office/OCR，不受空闲转换限制。
+                    //    只在三种情况下同步：用户点了「立即扫描更新」、启动后第一次、监听到源文件/索引有变动。
+                    //    此前是每轮定时轮询（30 秒）都同步一次、且带 force（强制重读正文）：1.4 万篇的库因此每半分钟
+                    //    被整库重读一遍，连带把「重试一篇失败的文档」也拖成整库重扫（2026-11-30 用户实测）。
+                    bool directed = HasNamedLibraries;   // 有人点名了某几个库：这一轮只碰它们
+                    bool mountDirty = _mountDirty;
+                    bool runMountPass = forced || !_mountSyncedOnce || mountDirty;
                     _abortCts?.Dispose();
                     _abortCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     var mountToken = _abortCts.Token;
-                    foreach (var (_, idx) in _indices)
+                    foreach (var (_, idx) in (runMountPass ? _indices : []))
                     {
                         if (_abortCurrentRun || ct.IsCancellationRequested) break;
                         if (idx.Profile.Mode != LibraryMode.MountedIndex) continue;
+                        // 定向扫描（某张卡片的「立即更新」/ 某条失败的重试）：没点名的挂载库完全不动
+                        if (directed && !_pendingRetryLibs.ContainsKey(idx.Profile.Id)) continue;
                         try
                         {
+                        // 默认 5 分钟节流（只看 index.db 的 100 字节头）：显式扫描或监听到变动时才不受节流。
+                        // 这样挂载库不会因为下面某个自建库有文件改动，被每 30 秒轮询一次整库重读。
                         idx.RefreshMountedLibrary((done, total, curRel) =>
                         {
                             _progress[idx.Profile.Id] = new LibraryRuntimeProgress(
@@ -679,7 +728,9 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                                 curRel,
                                 $"正在无损同步已有知识库索引（{done}/{total}，原 index.db 0 改动）…");
                             StateChanged?.Invoke();
-                        }, force: forced, ct: mountToken);
+                        // 只有右上角「立即扫描更新」才整库重读；监听到变动、或卡片上的「立即更新」都只做增量
+                        }, force: forced && idx.IsMountSyncDue(TimeSpan.Zero), ct: mountToken);
+                        if (directed) _pendingRetryLibs.TryRemove(idx.Profile.Id, out _);
                         }
                         catch (OperationCanceledException)
                         {
@@ -696,7 +747,10 @@ public sealed class LibraryIndexingCoordinator : IDisposable
 
                     // 2) 自建库（SourceFolders）按空闲或强制策略执行重型转换
                     bool canRunHeavy = forced || !cfg.IdleOnlyHeavyConversion || SystemIdleDetector.IsUserIdleOrLocked(cfg.IdleMinutes);
-                    if (canRunHeavy)
+                    // 轮询本身不跑自建库的一轮：只在「显式扫描」「有文件变动」「有人点了重试」时才跑。
+                    // 否则每次 30 秒轮询都会把所有自建库全量 diff 一遍（目录大的库同样很慢）。
+                    bool anySourceWork = forced || mountDirty || directed;
+                    if (canRunHeavy && anySourceWork)
                     {
                         int totalConverted = 0;
                         CancellationToken passToken;
@@ -707,9 +761,13 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                         {
                             if (_abortCurrentRun || ct.IsCancellationRequested) break;
                             if (idx.Profile.Mode == LibraryMode.MountedIndex) continue;
+                            // 这一轮要跑这个库吗：显式扫描 / 有文件变动 / 这个库刚被点过重试
+                            bool named = _pendingRetryLibs.TryRemove(idx.Profile.Id, out _);
+                            if (directed ? !named : (!forced && !mountDirty)) continue;
                             // 单库故障必须隔离：一个库扫描抛异常不能让其余库和后台线程一起死掉
                             try
                             {
+                                // 重试的库用非强制：失败标记已清，diff 会自己挑出那些文件；强制会让它整库重读
                                 totalConverted += RunSourceLibraryPass(idx, cfg, forced, passToken);
                             }
                             catch (OperationCanceledException) { break; }
@@ -721,12 +779,20 @@ public sealed class LibraryIndexingCoordinator : IDisposable
 
                         if (forced)
                         {
-                            NotificationRequested?.Invoke(totalConverted > 0
+                            if (_passAbortedReason is not null)
+                            {
+                                NotificationRequested?.Invoke("索引更新提前结束：" + _passAbortedReason);
+                                _passAbortedReason = null;
+                            }
+                            else NotificationRequested?.Invoke(totalConverted > 0
                                 ? $"已完成索引更新：新增/更新 {totalConverted} 篇文档"
                                 : (_abortCurrentRun ? "已停止建库，已收录文档照常可查" : "知识库已是最新，没有待转换的新文档"));
                         }
                         StateChanged?.Invoke();
                     }
+                    if (runMountPass && !directed) _mountDirty = false;   // 普通轮询里同步过才清；定向那一轮不算
+                    _mountSyncedOnce = true;
+                    _abortCurrentRun = false;   // 一轮跑完（或没有要跑的），「停止」的信号到此作废
                 }
             }
             catch (OperationCanceledException) { break; }
@@ -827,10 +893,21 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                     idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, "password_protected");
                     ResetDeadComSessions(ref writerCom, ref pptCom, ref pdfCom);
                 }
-                catch (DocumentConversionTimeoutException)
+                catch (DocumentConversionTimeoutException ex)
                 {
-                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, "timeout");
+                    // 原因写清楚是哪一种（卡在弹窗 / 没响应 / 文档太大），不再只有一句「超过 120 秒」
+                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, $"timeout: {ex.Message}");
                     ResetDeadComSessions(ref writerCom, ref pptCom, ref pdfCom);
+                }
+                catch (OfficeComStuckException ex)
+                {
+                    // Office 实例附着在用户已开的 WPS / Word 上并且卡住了：杀不掉，后面每一篇都会白等一个超时。
+                    // 这一篇记失败并说明原因，本轮其余需要 Office 的文档先不碰（没记失败，下次扫描自动再试）。
+                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, ex.Message);
+                    _passAbortedReason = ex.Message;
+                    LastScanError = ex.Message;
+                    ResetDeadComSessions(ref writerCom, ref pptCom, ref pdfCom);
+                    break;
                 }
                 catch (OfficeComCrashedException)
                 {
@@ -900,7 +977,8 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         {
             if (kind == FileContentKind.Encrypted)
             {
-                RejectIfMacroBearing(fullPath);
+                // 含宏不再跳过（见 DescribeMacroBearing 的说明）：只记下命中的存储名，正文照常提取
+                NoteMacroBearing(fullPath);
                 writerSession ??= new StaComSession(["KWPS.Application", "Word.Application"], ["wps", "WINWORD"]);
                 var xml = writerSession.ExtractWordFlatOpcXml(fullPath, TimeSpan.FromSeconds(60), ct);
                 return OpenXmlConverters.ConvertDocxBytesToMarkdown(OpenXmlConverters.RebuildDocxFromFlatOpcXml(xml));
@@ -914,7 +992,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             if (!needCom)
                 return OpenXmlConverters.ConvertDocxBytesToMarkdown(File.ReadAllBytes(fullPath));
 
-            RejectIfMacroBearing(fullPath);
+            NoteMacroBearing(fullPath);
             writerSession ??= new StaComSession(["KWPS.Application", "Word.Application"], ["wps", "WINWORD"]);
             var flatXml = writerSession.ExtractWordFlatOpcXml(fullPath, TimeSpan.FromSeconds(120), ct);
             var docxBytes = OpenXmlConverters.RebuildDocxFromFlatOpcXml(flatXml);
@@ -927,7 +1005,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             if (!needCom)
                 return OpenXmlConverters.ConvertPlainPptxToMarkdown(fullPath);
 
-            RejectIfMacroBearing(fullPath);
+            NoteMacroBearing(fullPath);
             pptSession ??= new StaComSession(["KWPP.Application", "PowerPoint.Application"], ["wpp", "POWERPNT"]);
             return pptSession.ExtractPresentationMarkdown(fullPath, TimeSpan.FromSeconds(120), ct);
         }
@@ -945,19 +1023,45 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             }
             var res = PdfAndOcrEngine.ExtractPdf(fullPath, cfg, pdfSession, ct);
             if (!string.IsNullOrEmpty(res.ErrorReason))
-                throw new InvalidOperationException(res.ErrorReason);
+                throw PdfAndOcrEngine.ToRejection(res.ErrorReason);   // 原因与细节原样进失败清单，不再被截成一个类型名
             return res.Text;
         }
 
         throw new NotSupportedException("unsupported_extension");
     }
 
-    /// <summary>D-1：OLE 复合文档（.doc/.ppt/.wps/.dps 或伪装的 .docx）含 VBA 存储 → 不交给 Office，记 macro_suspicious。</summary>
-    private static void RejectIfMacroBearing(string fullPath)
+    /// <summary>
+    /// D-1 原规则是「OLE 复合文档含 VBA 存储 → 直接跳过」。实测（2026-11-30）：用户那份 .doc 里是 Word 的
+    /// "Macros" 工程（很可能被宏病毒感染），但正文完全正常，一律跳过等于把正常文档也丢了。
+    /// 现在改为「照常提取正文，但绝不执行宏」：
+    ///   · Office COM 实例的 AutomationSecurity = msoAutomationSecurityForceDisable（见 OfficeComHardening.Apply）
+    ///   · AutomationSecurity 之外的兜底：VBA 工程不可信、以宏禁用方式打开、文件以只读方式打开
+    ///   · 只读、不改原文件；提取的是正文（WordOpenXML / 纯文本），不触碰宏代码
+    /// 命中的存储名写入失败原因/日志，便于事后复核。
+    /// </summary>
+    /// <summary>
+    /// 命中宏存储时记一笔，但不阻止提取。所属的 ConvertSingleDocument 是静态方法，这里同样静态：
+    /// 写一行到程序数据目录的 logs/macro-documents.log（不碰 coordinator 的实例状态）。
+    /// </summary>
+    private static void NoteMacroBearing(string fullPath)
     {
-        if (!FileProbe.HasOleHeader(fullPath)) return;
-        if (FileProbe.ContainsVbaStorage(fullPath))
-            throw new DocumentRejectedException("macro_suspicious", "文档含宏，已跳过，请在 Office 中另存为无宏版本");
+        var macros = DescribeMacroBearing(fullPath);
+        if (macros is null) return;
+        try
+        {
+            var dir = Path.Combine(AppContext.BaseDirectory, "logs");
+            Directory.CreateDirectory(dir);
+            var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss}\t{macros}\t{fullPath}\r\n";
+            File.AppendAllText(Path.Combine(dir, "macro-documents.log"), line, Encoding.UTF8);
+        }
+        catch { }
+    }
+
+    private static string? DescribeMacroBearing(string fullPath)
+    {
+        if (!FileProbe.HasOleHeader(fullPath)) return null;
+        var hits = FileProbe.FindVbaStorageNames(fullPath);
+        return hits.Count == 0 ? null : string.Join(",", hits);
     }
 
     private static void ResetDeadComSessions(ref StaComSession? w, ref StaComSession? p, ref StaComSession? a)
@@ -984,10 +1088,14 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         }
         if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
         {
-            if (bytes.Length >= 4 && bytes[2] == 0x00 && bytes[3] == 0x00)
-                return new UTF32Encoding(bigEndian: true, byteOrderMark: false).GetString(bytes[4..]);   // 00 00 FE FF = UTF-32 BE
+            // FE FF = UTF-16 BE（UTF-32 BE 的 BOM 是 00 00 FE FF，已在上面处理）
             return Encoding.BigEndianUnicode.GetString(bytes[2..]);
         }
+
+        // UTF-32 BE：BOM 是 00 00 FE FF。此前写成了检查 FE FF 00 00（那是 UTF-16 BE BOM 后面跟一个 NUL 字符），
+        // 真正的 UTF-32 BE 文件根本匹配不上，掉进下面的宽松解码变成乱码（复审 R6）。
+        if (bytes.Length >= 4 && bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] == 0xFE && bytes[3] == 0xFF)
+            return new UTF32Encoding(bigEndian: true, byteOrderMark: false).GetString(bytes[4..]);
 
         var utf8 = new UTF8Encoding(false, throwOnInvalidBytes: true);
         try { return utf8.GetString(bytes); }

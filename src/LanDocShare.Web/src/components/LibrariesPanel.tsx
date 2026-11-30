@@ -20,14 +20,32 @@ interface Props {
 
 const REASON_LABELS: Record<string, string> = {
   password_protected: '文档带打开口令（加密锁）',
-  no_office: '本机未检测到可用 WPS/Word COM',
-  no_reader: '透明加密 PDF 需安装 Adobe Acrobat',
-  no_ocr: '扫描件 PDF（本机缺少中文 OCR 包）',
+  no_office: '透明加密的 Office 文档需要 WPS 或 Word，本机未检测到',
+  no_reader: '透明加密的 PDF 读不了',
+  no_ocr: '扫描件 PDF（本机缺少中文 OCR 语言包）',
   no_text_layer: '空白或纯图形 PDF（无有效文字）',
-  timeout: '单篇解析超过 120 秒超时',
+  pdf_parse_failed: 'PDF 文字层读不出来',
+  ocr_render_failed: '扫描件 OCR 失败',
+  ocr_failed: '扫描件 OCR 失败',
+  timeout: 'Office 转换超时或卡住',
+  office_stuck: 'Office（WPS/Word）卡住了',
   unreadable: '源文件无法读取或为 0 字节',
   empty_text: '文档未提取出有效正文',
 };
+
+/**
+ * 失败原因多半是「原因码: 细节」：认得的原因码显示成一句人话，细节跟在后面；认不出的原样显示。
+ * 以前只做整串精确匹配，原因后面带一点说明就匹配不上，「超过 120 秒」这类标签也对不上实际情况。
+ */
+function describeFailureReason(reason: string | null | undefined): string {
+  const raw = String(reason ?? '');
+  const colon = raw.indexOf(': ');
+  const code = colon > 0 ? raw.slice(0, colon) : raw;
+  const detail = colon > 0 ? raw.slice(colon + 2).trim() : '';
+  const label = lookupOwn(REASON_LABELS, code, '');
+  if (!label) return raw;
+  return detail ? `${label}：${detail}` : label;
+}
 
 const SCOPE_LABELS: Record<'Department' | 'LocalOnly', string> = {
   LocalOnly: '仅本机自用',
@@ -45,6 +63,10 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
   const [folderInput, setFolderInput] = useState('');
   const [dbInspect, setDbInspect] = useState<{ count: number; hint: string; error: string } | null>(null);
   const [saving, setSaving] = useState(false);
+  // 正在「只更新这一个库」的库 id（按钮显示转圈）
+  const [scanningOne, setScanningOne] = useState<string | null>(null);
+  // 单库更新的跟踪状态（用于在结束时给出「已完成」提示）
+  const [scanProgress, setScanProgress] = useState<{ libId: string; name: string; startedAt: number; beforeVisible: number } | null>(null);
   // 「停止扫描」后要等当前批次真正退出，期间按钮显示「正在停止…」并禁用（复审第五轮 #5）
   const [stoppingScan, setStoppingScan] = useState(false);
   const [expandedFailures, setExpandedFailures] = useState<Record<string, boolean>>({});
@@ -205,6 +227,59 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     }
   };
 
+  // 只更新这一个知识库（不碰其它库）
+  /**
+   * 只更新这一个知识库。
+   * 点完必须能看到「完成」：记下开始时的状态，之后每 2 秒看一次 dashboard 传下来的进度，
+   * 等这个库不再是「正在转换」、且已处理篇数不再变化就报完成。
+   */
+  const scanOne = async (item: { profile: LibraryProfile }, setId: (v: string | null) => void) => {
+    setId(item.profile.id);
+    const startedAt = Date.now();
+    const before = dashboard.libraries.find((x) => x.profile.id === item.profile.id)?.progress;
+    const beforeVisible = before?.visibleDocs ?? 0;
+    try {
+      await apiFetch('/api/v2/admin/libraries/scan-one', {
+        method: 'POST',
+        body: JSON.stringify({ libId: item.profile.id }),
+      });
+      onNotify('已开始更新「' + item.profile.name + '」（只更新这个知识库）');
+      onRefresh();
+      setScanProgress({ libId: item.profile.id, name: item.profile.name, startedAt, beforeVisible });
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '更新失败');
+      setId(null);
+    }
+  };
+
+  // 单库更新的进度跟踪：dashboard 每 3 秒由外层刷新一次，这里只读它，不再自己发请求
+  React.useEffect(() => {
+    if (!scanProgress) return;
+    const lib = dashboard.libraries.find((x) => x.profile.id === scanProgress.libId);
+    const p = lib?.progress;
+    const elapsed = Date.now() - scanProgress.startedAt;
+    if (!p) {
+      setScanProgress(null);
+      setScanningOne(null);
+      onNotify('「' + scanProgress.name + '」已从列表消失，更新中止');
+      return;
+    }
+    const converting = p.phase === 'converting';
+    const processed = (p.totalDocs ?? 0) > 0 && (p.pendingDocs ?? 0) === 0;
+    if (!converting && (processed || elapsed > 4000)) {
+      const gained = Math.max(0, (p.visibleDocs ?? 0) - scanProgress.beforeVisible);
+      onNotify('「' + scanProgress.name + '」已完成更新' + (gained > 0 ? '：新增/更新 ' + gained + ' 篇' : '，没有待处理的新文档'));
+      setScanProgress(null);
+      setScanningOne(null);
+      return;
+    }
+    if (elapsed > 6 * 60 * 1000) {
+      onNotify('「' + scanProgress.name + '」仍在更新中（文档多时会久一些），可以稍后看这张卡片的状态');
+      setScanProgress(null);
+      setScanningOne(null);
+    }
+  }, [dashboard, scanProgress]);
+
   const toggleScan = async (action: 'start' | 'stop') => {
     if (action === 'stop') setStoppingScan(true);
     try {
@@ -263,7 +338,9 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
         method: 'POST',
         body: JSON.stringify({ libId, action, relPath }),
       });
-      onNotify(action === 'ignore' ? '已忽略该条异常文件' : '已重新加入转换队列');
+      onNotify(action === 'ignore'
+        ? '已忽略该条异常文件'
+        : '已重新加入转换队列（只重试「' + (dashboard.libraries.find((x) => x.profile.id === libId)?.profile.name ?? '这个知识库') + '」，其它知识库不受影响）');
       onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '操作失败');
@@ -383,6 +460,16 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                   )}
                   <button
                     type="button"
+                    disabled={scanningOne === profile.id}
+                    onClick={() => scanOne(item, setScanningOne)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                    title="只更新这个知识库，其它知识库不受影响"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${scanningOne === profile.id ? 'animate-spin' : ''}`} />
+                    {scanningOne === profile.id ? '更新中…' : '立即更新'}
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => {
                       setDbInspect(null);
                       syncAutoFilledFromProfile(profile);
@@ -483,7 +570,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                         <div className="min-w-0 flex-1">
                           <div className="truncate font-mono text-slate-800 dark:text-zinc-200">{f.relPath}</div>
                           <div className="text-amber-700 dark:text-amber-400">
-                            原因：{lookupOwn(REASON_LABELS, f.reason, f.reason)}（已试 {f.attempts} 次 · {f.lastTry}）
+                            原因：{describeFailureReason(f.reason)}（已试 {f.attempts} 次 · {f.lastTry}）
                           </div>
                         </div>
                         <div className="flex items-center gap-2">

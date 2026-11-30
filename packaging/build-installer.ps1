@@ -195,8 +195,9 @@ if ($backslashEntries -ne 0) { Fail '下载用 zip 里有反斜杠路径的条�
 if ($duplicateEntries.Count -ne 0) { Fail ("下载用 zip 里有重名条目（解压时会被覆盖或重复询问）：{0}" -f (($duplicateEntries | ForEach-Object { $_.Name }) -join ', ')) }
 if (-not ($fileEntries | Where-Object { $_.FullName -eq 'LanDocShare/使用说明.txt' })) { Fail '下载用 zip 里没有 LanDocShare/使用说明.txt。' }
 if ($topLevel.Count -ne 1 -or $topLevel[0] -ne 'LanDocShare') { Fail "下载用 zip 的结构不对：顶层应当只有 LanDocShare 一个文件夹，实际是 $($topLevel -join ', ')。" }
-# 发布包自带的使用说明不进 zip（换成模板生成的那份），所以一减一加，总数仍等于发布包的文件数
-if ($fileEntries.Count -ne $payloadFiles.Count) { Fail "下载用 zip 的文件数不对：应当是 $($payloadFiles.Count)（发布包文件数，其中使用说明换成模板生成的那份），实际是 $($fileEntries.Count)。" }
+# 发布包自带的使用说明不进 zip（换成模板生成的那份）：发布包里有它 → 一减一加，总数不变；没有 → 多一份说明
+$expectedEntries = $payloadFiles.Count - [int](Test-Path -LiteralPath (Join-Path $payloadDir '使用说明.txt')) + 1
+if ($fileEntries.Count -ne $expectedEntries) { Fail "下载用 zip 的文件数不对：应当是 $expectedEntries（发布包 $($payloadFiles.Count) 个文件，使用说明换成模板生成的那份），实际是 $($fileEntries.Count)。" }
 
 # ---------------------------------------------------------------- 自检
 #

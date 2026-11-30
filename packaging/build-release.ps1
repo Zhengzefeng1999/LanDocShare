@@ -31,8 +31,8 @@ if ($WithFlavor) {
 # ---- 版本号：三处必须一致（脚本字面量 / Directory.Build.props / AppConstants.Version）----
 # 踩过的坑（2026-11-29）：改完代码忘了升版本号，中心发布的版本号与已装机器相同，
 # 结果「已装机器永远看不到更新」，只能手工换包。这里硬拦：同一版本号不允许重新打包。
-$newVersion = "1.2.28"
-$manifestVersion = "1.2.28"
+$newVersion = "1.2.29"
+$manifestVersion = "1.2.29"
 if ($manifestVersion -ne $newVersion) { throw "脚本内部版本号不一致：`$newVersion=$newVersion，清单 version=$manifestVersion" }
 $propsText = Get-Content -LiteralPath (Join-Path $root "Directory.Build.props") -Raw
 $mProps = [regex]::Match($propsText, '<VersionPrefix>\s*([0-9]+\.[0-9]+\.[0-9]+)\s*</VersionPrefix>')
@@ -92,6 +92,8 @@ if ($PublishStaged) {
     $sv = ([string]((Get-Content -LiteralPath $sManifest -Raw) | ConvertFrom-Json).version).Trim()
     Publish-Package $sZip $sManifest
     Write-Host "发布完成: v$sv" -ForegroundColor Green
+    Write-Host "提示：这种「只发布离线签好名的包」的方式不会重新发布便携版更新包（LanDocShare-portable.zip / latest-portable.json 保持原样）。" -ForegroundColor Yellow
+    Write-Host "      便携版更新包要用带发版私钥的机器跑一次完整打包，或单独执行：python packaging\release_key_tool.py --key-file <私钥.pem> sign distribution\latest-portable.json" -ForegroundColor Yellow
     return
 }
 
@@ -144,6 +146,10 @@ dotnet publish "$root\src\LanDocShare.Desktop\LanDocShare.Desktop.csproj" `
     -o $pubDir `
     --nologo
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败！正式发布目录未被改动。" }
+
+# 随包组件（Tesseract + 中英文模型 + 解密辅助工具）：出包前确认它们在、而且真的能用。
+# 上游踩过的坑：开发机上装着 Tesseract，随包那份缺了 DLL 也借系统里那份顶住，到同事机器上才发现跑不起来。
+& (Join-Path $PSScriptRoot 'verify-bundled-tools.ps1') -Dir $pubDir -AllowMissing:$Local
 # 第三方原生库（如 SkiaSharp）会自带 .pdb 进发布目录；带着它等于额外奉送符号信息（CHANGELOG v1.2.19 承诺过安装包不带 PDB）
 Get-ChildItem -LiteralPath $pubDir -Recurse -Filter *.pdb | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
 
@@ -201,9 +207,15 @@ if ($NotesFile -and (Test-Path $NotesFile)) {
 } else {
     # 面向普通用户的更新说明：只写「这次修了什么、要不要动」，历史流水在 CHANGELOG.md
     $notes = @(
-        "修复：工作台里点「立即更新并重启」没有任何反应（确认框被静默关掉了）",
-        "修复：便携版现在也能通过工作台一键更新（中心同时发布便携版更新包）",
-        "改进：更新失败的原因会留在弹窗里，不再只闪一下就消失"
+        "修复：扫描件 PDF 的 OCR 从 1.2.26 起一直失败（ocr_render_failed），现在能识别了",
+        "修复：有文字的 PDF 被判成「空白或纯图形」不再发生（WPS 导出的文件常见）",
+        "修复：一个知识库正在同步时，新建或保存知识库不再卡在「保存中」",
+        "修复：点「重试」只重试那个知识库，不再牵连别的知识库整库重扫；挂载的知识库也不再反复解析",
+        "修复：单篇转换「超过 120 秒超时」不再一刀切，卡在弹窗上的十几秒就能判出来并写明原因",
+        "新增：包里自带扫描件 OCR 的后备引擎，系统没有中文 OCR 的机器也能识别扫描件",
+        "新增：没装 Acrobat 的机器也能读透明加密的 PDF",
+        "修复：从顶部横幅点「立即更新」失败时会提示原因；联合检索不再整次报错",
+        "注意：安装后目录会多出约 31 MB（OCR 引擎和语言模型）"
     )
 }
 $manifestTable = @{

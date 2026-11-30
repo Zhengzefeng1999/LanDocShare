@@ -1,0 +1,158 @@
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace LanDocShare.Converters;
+
+/// <summary>
+/// 用随包发布的 pdfium.dll 直接取 PDF 的文字层。
+///
+/// 为什么要它：PdfPig 遇到有问题的内嵌字体就抛异常（2026-11-30 用户实测：WPS 导出的 PDF 里有个字体缺 head 表，
+/// 报 InvalidFontFormatException），此前整份文档因此被当成「空白或纯图形」。PDFium 对这类文件耐造得多
+/// （上游 Python 版用 MuPDF 也是同理），而且本来就是扫描件 OCR 用的渲染引擎，不需要再带别的原生库。
+///
+/// 做法：PDFtoImage 只封装了渲染，没封装取字，这里直接调 PDFium 的公开 C 接口（fpdf_text.h）。
+///   · 原生库名与 PDFtoImage 的声明一致（"pdfium"），默认探测会绑到同一个模块，不会加载第二份。
+///   · 文档句柄存活期间 PDFium 一直引用传入的内存，所以整份文件读进内存后用 GCHandle 钉住，关句柄后再放开。
+///   · 只做取字，不落任何临时文件。
+/// </summary>
+internal static class PdfiumText
+{
+    [DllImport("pdfium", ExactSpelling = true)]
+    private static extern IntPtr FPDF_LoadMemDocument64(IntPtr data, nuint size, string? password);
+
+    [DllImport("pdfium", ExactSpelling = true)]
+    private static extern void FPDF_CloseDocument(IntPtr document);
+
+    [DllImport("pdfium", ExactSpelling = true)]
+    private static extern int FPDF_GetPageCount(IntPtr document);
+
+    [DllImport("pdfium", ExactSpelling = true)]
+    private static extern uint FPDF_GetLastError();
+
+    /// <summary>PDFium 的库级初始化。PDFtoImage 自己的入口会调，但我们可能比它更早用到 pdfium.dll，所以这里也调一次（幂等）。</summary>
+    [DllImport("pdfium", ExactSpelling = true)]
+    private static extern void FPDF_InitLibrary();
+
+    private static int _initialized;
+
+    private static void EnsureInitialized()
+    {
+        if (Interlocked.Exchange(ref _initialized, 1) == 0)
+        {
+            try { FPDF_InitLibrary(); }
+            catch (EntryPointNotFoundException) { }
+        }
+    }
+
+    [DllImport("pdfium", ExactSpelling = true)]
+    private static extern IntPtr FPDF_LoadPage(IntPtr document, int page_index);
+
+    [DllImport("pdfium", ExactSpelling = true)]
+    private static extern void FPDF_ClosePage(IntPtr page);
+
+    [DllImport("pdfium", ExactSpelling = true)]
+    private static extern IntPtr FPDFText_LoadPage(IntPtr page);
+
+    [DllImport("pdfium", ExactSpelling = true)]
+    private static extern void FPDFText_ClosePage(IntPtr text_page);
+
+    [DllImport("pdfium", ExactSpelling = true)]
+    private static extern int FPDFText_CountChars(IntPtr text_page);
+
+    /// <summary>按 UTF-16LE 写入 result，返回值含结尾的 NUL；失败返回 0。</summary>
+    [DllImport("pdfium", ExactSpelling = true)]
+    private static extern int FPDFText_GetText(IntPtr text_page, int start_index, int count, [Out] ushort[] result);
+
+    // PDFium 按字形间距插空格，标题类的字间距会把「购买方」拆成「购  买  方」；索引要按连续汉字匹配，所以把汉字之间的空白去掉
+    private static readonly Regex SpaceBetweenCjk = new(@"(?<=[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3000-\u303f\uff00-\uffef])[ \t]+(?=[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3000-\u303f\uff00-\uffef])", RegexOptions.Compiled);
+
+    public sealed record Outcome(string Text, int PageCount, string? Error);
+
+    /// <summary>
+    /// 取整份 PDF 的文字。失败时 Text 为空、Error 写可读原因（给失败清单用）。
+    /// 页数超过 <paramref name="maxPages"/> 的只取前 maxPages 页（与文字层抽取的页数上限一致）。
+    /// </summary>
+    public static Outcome Extract(string filePath, int maxPages, CancellationToken ct)
+    {
+        byte[] bytes;
+        try
+        {
+            bytes = File.ReadAllBytes(filePath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return new Outcome("", 0, "unreadable");
+        }
+
+        var text = new StringBuilder();
+        int pageCount;
+        EnsureInitialized();
+        var pin = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+        var document = IntPtr.Zero;
+        try
+        {
+            document = FPDF_LoadMemDocument64(pin.AddrOfPinnedObject(), (nuint)bytes.Length, null);
+            if (document == IntPtr.Zero)
+            {
+                uint err = FPDF_GetLastError();
+                // FPDF_ERR_PASSWORD = 4：带打开口令
+                return new Outcome("", 0, err == 4
+                    ? "password_protected"
+                    : $"pdfium_open_failed: PDFium 无法打开（错误码 {err}）");
+            }
+
+            pageCount = FPDF_GetPageCount(document);
+            int limit = Math.Min(pageCount, Math.Max(1, maxPages));
+            for (int i = 0; i < limit; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var page = FPDF_LoadPage(document, i);
+                if (page == IntPtr.Zero) continue;
+                try
+                {
+                    var textPage = FPDFText_LoadPage(page);
+                    if (textPage == IntPtr.Zero) continue;
+                    try
+                    {
+                        int count = FPDFText_CountChars(textPage);
+                        if (count <= 0) continue;
+                        var buffer = new ushort[count + 1];
+                        int written = FPDFText_GetText(textPage, 0, count, buffer);
+                        if (written <= 1) continue;
+                        var pageText = Encoding.Unicode.GetString(MemoryMarshal.AsBytes(buffer.AsSpan(0, written - 1)).ToArray());
+                        pageText = Tidy(pageText);
+                        if (pageText.Length == 0) continue;
+                        if (text.Length > 0) text.Append("\n\n");
+                        text.Append(pageText);
+                    }
+                    finally { FPDFText_ClosePage(textPage); }
+                }
+                finally { FPDF_ClosePage(page); }
+            }
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            // 原生调用把异常码抛成托管异常（SEHException 等）：取到多少算多少，原因留给调用方合并判断
+            return new Outcome(text.ToString(), 0, $"pdfium_text_failed: PDFium 取字中断（{ex.GetType().Name}）");
+        }
+        finally
+        {
+            if (document != IntPtr.Zero) FPDF_CloseDocument(document);
+            pin.Free();
+        }
+        return new Outcome(text.ToString(), pageCount, null);
+    }
+
+    /// <summary>去掉汉字之间的空白、多余空行；ASCII 单词之间保留一个空格。</summary>
+    public static string Tidy(string raw)
+    {
+        if (string.IsNullOrEmpty(raw)) return "";
+        var s = raw.Replace("\r\n", "\n").Replace('\r', '\n').Replace('\u00A0', ' ');
+        s = s.Replace("\n\n", "\n");
+        s = SpaceBetweenCjk.Replace(s, "");
+        s = Regex.Replace(s, @"[ \t]+", " ");
+        return string.Join("\n", s.Split('\n').Select(l => l.Trim())).Trim();
+    }
+}

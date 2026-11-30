@@ -303,7 +303,8 @@ Publish-Portable-Package
 # ---- 安装包 + 给人下载的带文件夹 zip（v1.2.28 起）----
 # 用刚发布的便携版做；这两个不进更新通道（更新通道还是 LanDocShare.zip 和 LanDocShare-portable.zip）。
 # 做不出来只提示：不影响已经发布成功的更新包，装好 Inno Setup 后可以用 build-installer.ps1 单独补。
-if (-not $NoInstaller) {
+# -Local 本地构建不出安装包：distribution 里的便携包可能是上一版的，版本号又没变，会把已经发布的安装包和 zip 覆盖掉。
+if (-not $NoInstaller -and -not $Local) {
     $installerScript = Join-Path $PSScriptRoot 'build-installer.ps1'
     $installerFailed = $false
     try {

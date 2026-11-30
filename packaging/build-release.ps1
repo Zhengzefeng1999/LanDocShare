@@ -30,8 +30,8 @@ if ($WithFlavor) {
 # ---- 版本号：三处必须一致（脚本字面量 / Directory.Build.props / AppConstants.Version）----
 # 踩过的坑（2026-11-29）：改完代码忘了升版本号，中心发布的版本号与已装机器相同，
 # 结果「已装机器永远看不到更新」，只能手工换包。这里硬拦：同一版本号不允许重新打包。
-$newVersion = "1.2.26"
-$manifestVersion = "1.2.26"
+$newVersion = "1.2.27"
+$manifestVersion = "1.2.27"
 if ($manifestVersion -ne $newVersion) { throw "脚本内部版本号不一致：`$newVersion=$newVersion，清单 version=$manifestVersion" }
 $propsText = Get-Content -LiteralPath (Join-Path $root "Directory.Build.props") -Raw
 $mProps = [regex]::Match($propsText, '<VersionPrefix>\s*([0-9]+\.[0-9]+\.[0-9]+)\s*</VersionPrefix>')
@@ -182,14 +182,13 @@ if ($NotesFile -and (Test-Path $NotesFile)) {
 } else {
     # 面向普通用户的更新说明：只写「这次修了什么、要不要动」，历史流水在 CHANGELOG.md
     $notes = @(
-        "安全加固：建索引时不再运行文档里的宏、不自动取回外部链接；带宏的旧版文档会被跳过并在失败清单里说明",
-        "安全加固：只有本机工作台能管理本机知识库，其它程序不能冒充；扫描件识别换了新的 PDF 引擎",
-        "登记中心：用固定 IP 登录的账号是只读身份，需要管理功能请向管理员要激活码绑定设备",
-        "审计页能看到 AI 助手和联合检索的查询记录；修复多库审计第一页不能翻页、只改库名可能换掉正文目录等问题"
+        "修复：升级后在办公 Wi-Fi 上（没有登记固定 IP）的笔记本可能登录不上或被要求重新输入激活码",
+        "修复：联合检索里响应较慢的同事库会一直显示「未响应」",
+        "改进：联合检索的「未响应」会说明原因（响应超时 / 连接不上 / 拒绝访问 / 对方报错）"
     )
 }
 $manifest = @{
-    version = "1.2.26"
+    version = "1.2.27"
     file = "LanDocShare.zip"
     sha256 = $sha
     size = $size

@@ -72,35 +72,66 @@ public sealed record FederatedSearchResponse(
 /// </summary>
 public sealed class LatencyBook
 {
-    private readonly ConcurrentDictionary<string, (double EwmaMs, int Strikes, long LastFailUnix)> _stats = new();
+    private readonly ConcurrentDictionary<string, (double EwmaMs, int Timeouts, int ConnectFails, long LastFailUnix)> _stats = new();
 
+    /// <summary>没打过交道的库的首次预算。1.2.26 及以前是 1.2 s：现网有一个库对普通查询稳定要 0.9 s，卡在预算边缘。</summary>
+    public const double InitialMs = 2000;
+    /// <summary>预算上限（整体预算见 OverallSearchBudget）。</summary>
+    public const double MaxMs = 2500;
+    /// <summary>「连都连不上」的库（进程没起/端口不通）的最小预算：快速跳过，不拖慢整次检索。</summary>
+    public const double MinMs = 600;
+    private const double ResetAfterSeconds = 600;
+
+    /// <summary>
+    /// 1.2.27 起「超时」和「连不上」分开对待（现网踩到的坑：一个稳定要 0.9 s 的库一次超时后预算被减半到 0.6 s，
+    /// 之后 10 分钟内永远来不及应答，联合检索里一直显示未响应）：
+    /// 超时 = 对方活着只是慢 → 下次给更多时间（逐步放宽到上限）；连不上 = 对方多半没起 → 缩小预算快速跳过。
+    /// </summary>
     public TimeSpan GetTimeoutFor(string url)
     {
         if (!_stats.TryGetValue(url, out var entry))
-            return TimeSpan.FromMilliseconds(1200);
+            return TimeSpan.FromMilliseconds(InitialMs);
 
-        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        if (entry.Strikes > 0)
+        if (entry.EwmaMs > 0 && entry.LastFailUnix == 0)
+            return TimeSpan.FromMilliseconds(Math.Clamp(entry.EwmaMs * 3.0, 1000.0, MaxMs));
+
+        if (entry.LastFailUnix > 0)
         {
-            if (now - entry.LastFailUnix >= 600) return TimeSpan.FromMilliseconds(1200);
-            var ms = Math.Max(600.0, 1200.0 / Math.Pow(2, entry.Strikes));
-            return TimeSpan.FromMilliseconds(ms);
+            if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() - entry.LastFailUnix >= ResetAfterSeconds)
+                return entry.EwmaMs > 0
+                    ? TimeSpan.FromMilliseconds(Math.Clamp(entry.EwmaMs * 3.0, 1000.0, MaxMs))
+                    : TimeSpan.FromMilliseconds(InitialMs);
+            if (entry.ConnectFails > 0)
+                return TimeSpan.FromMilliseconds(Math.Max(MinMs, InitialMs / Math.Pow(2, entry.ConnectFails)));
+            if (entry.Timeouts > 0)
+                return TimeSpan.FromMilliseconds(Math.Min(MaxMs, InitialMs * Math.Pow(1.25, entry.Timeouts)));
         }
 
-        if (entry.EwmaMs > 0)
-            return TimeSpan.FromMilliseconds(Math.Clamp(entry.EwmaMs * 3.0, 600.0, 2200.0));
-
-        return TimeSpan.FromMilliseconds(1200);
+        return TimeSpan.FromMilliseconds(InitialMs);
     }
 
-    public void Record(string url, double elapsedMs, bool ok)
+    /// <param name="connectFailed">true = 连接层失败（拒绝/无法路由/DNS）；false 且 ok=false = 连上了但在预算内没回（超时）。</param>
+    public void Record(string url, double elapsedMs, bool ok, bool connectFailed = false)
     {
         _stats.AddOrUpdate(
             url,
-            _ => ok ? (elapsedMs, 0, 0) : (0, 1, DateTimeOffset.UtcNow.ToUnixTimeSeconds()),
+            _ => ok ? (elapsedMs, 0, 0, 0) : Failure(default, elapsedMs, connectFailed),
             (_, prev) => ok
-                ? (prev.EwmaMs <= 0 ? elapsedMs : prev.EwmaMs * 0.7 + elapsedMs * 0.3, 0, 0)
-                : (prev.EwmaMs, prev.Strikes + 1, DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
+                ? (prev.EwmaMs <= 0 ? elapsedMs : prev.EwmaMs * 0.7 + elapsedMs * 0.3, 0, 0, 0)
+                : Failure(prev, elapsedMs, connectFailed));
+    }
+
+    private static (double EwmaMs, int Timeouts, int ConnectFails, long LastFailUnix) Failure(
+        (double EwmaMs, int Timeouts, int ConnectFails, long LastFailUnix) prev, double elapsedMs, bool connectFailed)
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        // 距上次失败超过重置窗口：重新开始计数，别把很久以前的一次失败一直记着
+        var stale = prev.LastFailUnix == 0 || now - prev.LastFailUnix >= ResetAfterSeconds;
+        int timeouts = stale ? 0 : prev.Timeouts;
+        int connectFails = stale ? 0 : prev.ConnectFails;
+        if (connectFailed) connectFails = Math.Min(connectFails + 1, 4);
+        else timeouts = Math.Min(timeouts + 1, 6);
+        return (prev.EwmaMs, timeouts, connectFails, now);
     }
 }
 
@@ -1102,8 +1133,9 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 if (!resp.IsSuccessStatusCode)
                 {
                     _latency.Record(lib.Url, itemSw.Elapsed.TotalMilliseconds, ok: true);
-                    // 复审 E-6(a)：对外不回显 HTTP <code>（端口探测 oracle），细节只进内部日志
-                    bag.Add((lib, false, false, UnreachableLabel, []));
+                    // 复审 E-6(a) 保留：不回显具体状态码（端口探测 oracle）；但 1.2.27 起给出粗粒度原因——
+                    // 1.2.26 把所有失败都写成「未响应」，现网排查时谁也说不清是超时还是被拒。
+                    bag.Add((lib, false, false, DescribeRemoteFailure(resp.StatusCode, null), []));
                     NoteRemoteError($"search {lib.OwnerName} {lib.Url} → HTTP {(int)resp.StatusCode}");
                     return;
                 }
@@ -1173,8 +1205,9 @@ public sealed class DiscoveryAndFederationService : IDisposable
             catch (Exception ex)
             {
                 itemSw.Stop();
-                _latency.Record(lib.Url, itemSw.Elapsed.TotalMilliseconds, ok: false);
-                bag.Add((lib, false, false, UnreachableLabel, []));
+                bool connectFailed = ex is HttpRequestException;
+                _latency.Record(lib.Url, itemSw.Elapsed.TotalMilliseconds, ok: false, connectFailed);
+                bag.Add((lib, false, false, DescribeRemoteFailure(null, ex), []));
                 NoteRemoteError($"search {lib.OwnerName} {lib.Url} → {(ex is OperationCanceledException ? "timeout/cancel" : ex.GetType().Name + ": " + ex.Message)}");
             }
         });
@@ -1239,11 +1272,29 @@ public sealed class DiscoveryAndFederationService : IDisposable
 
     private static double GetBestScore(IEnumerable<double> scores) => scores.Where(x => x < 0).DefaultIfEmpty(-1).Min();
 
-    /// <summary>联合检索对外统一的失败文案（不泄露 HTTP 状态码/超时/异常类型）。</summary>
+    /// <summary>联合检索对外统一的失败文案（兼容旧引用）。</summary>
     public const string UnreachableLabel = "未响应";
 
-    /// <summary>一次联合检索的总预算（含全部目标）；超过的目标按「未响应」处理。</summary>
-    public static readonly TimeSpan OverallSearchBudget = TimeSpan.FromSeconds(3);
+    /// <summary>
+    /// 联合检索失败的粗粒度原因（给使用者看；具体状态码与异常只进内部日志 RecentRemoteErrors，不对外回显）。
+    /// 1.2.26 一律显示「未响应」，现网排查「为什么只有这个库未响应」时无从判断。
+    /// </summary>
+    public static string DescribeRemoteFailure(System.Net.HttpStatusCode? status, Exception? ex)
+    {
+        if (status is not null)
+        {
+            if (status is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                return "拒绝访问（对方库不认这台机器）";
+            return "对方报错";
+        }
+        if (ex is OperationCanceledException) return "响应超时";
+        if (ex is HttpRequestException) return "连接不上";
+        if (ex is System.Text.Json.JsonException) return "返回内容无法解析";
+        return "未响应";
+    }
+
+    /// <summary>一次联合检索的总预算（含全部目标）；超过的目标按「未响应」处理。单库预算上限 2.5 s（见 LatencyBook），总预算留一点余量。</summary>
+    public static readonly TimeSpan OverallSearchBudget = TimeSpan.FromSeconds(4);
 
     private static double NormalizeScore(double score, double bestScore) => Math.Round(score < 0 ? Math.Clamp(score / bestScore, 0.05, 1.0) : 0.5, 4);
 

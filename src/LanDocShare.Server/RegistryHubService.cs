@@ -256,7 +256,8 @@ public sealed class RegistryHubStore
     }
 
     public RegisteredLibraryEntry Register(string peerIp, JsonElement payload,
-        IReadOnlyDictionary<string, string>? headers = null, string method = "POST", string pathAndQuery = "/register")
+        IReadOnlyDictionary<string, string>? headers = null, string method = "POST", string pathAndQuery = "/register",
+        string? bodySha256 = null)
     {
         int port = payload.TryGetProperty("port", out var pProp) && pProp.TryGetInt32(out var pv) ? pv : 0;
         if (port <= 0 || port >= 65536)
@@ -312,7 +313,7 @@ public sealed class RegistryHubStore
             if (namedUser is not null)
             {
                 verified = namedUser.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normIp) ||
-                           (headers is not null && VerifyUserDeviceHeadersUnsafe(namedUser, method, pathAndQuery, headers, out _));
+                           (headers is not null && VerifyUserDeviceHeadersUnsafe(namedUser, method, pathAndQuery, headers, out _, bodySha256));
             }
         }
         var entry = new RegisteredLibraryEntry
@@ -1082,7 +1083,8 @@ public sealed class RegistryHubStore
         IReadOnlyDictionary<string, string>? headers,
         string method,
         string pathAndQuery,
-        string hubUrl)
+        string hubUrl,
+        string? bodySha256 = null)
     {
         var normIp = NetworkUtils.NormalizeIp(clientIp);
         if (!_loginRateLimiter.Allow(normIp))
@@ -1166,7 +1168,7 @@ public sealed class RegistryHubStore
                     BindDeviceToUserUnsafe(user, deviceId, string.IsNullOrWhiteSpace(deviceLabel) ? "本机工作台" : deviceLabel, publicKeyPem, normIp, "Admin", allowKeyReplacement: true);
             }
             // 2) 已绑定漫游设备的 ECDSA 签名验证（办公 Wi-Fi 动态 IP 笔记本）
-            else if (VerifyUserDeviceHeadersUnsafe(user, method, pathAndQuery, headers, out var matchedDev))
+            else if (VerifyUserDeviceHeadersUnsafe(user, method, pathAndQuery, headers, out var matchedDev, bodySha256))
             {
                 authMode = "DeviceKey";
                 matchedDev!.LastIp = normIp;
@@ -1259,7 +1261,8 @@ public sealed class RegistryHubStore
         IReadOnlyDictionary<string, string>? headers,
         string method,
         string pathAndQuery,
-        string hubUrl)
+        string hubUrl,
+        string? bodySha256 = null)
     {
         var normIp = NetworkUtils.NormalizeIp(clientIp);
         // 复审 A-12：refresh 与登录一样走按来源 IP 的限流（否则绕过登录限流暴力探测会话）
@@ -1281,7 +1284,7 @@ public sealed class RegistryHubStore
             bool loopbackProven = NetworkUtils.IsLoopback(normIp) && IsLocalAdminToken(headers);
             string authMode;
             BoundDevice? keyDevice = null;
-            if (VerifyUserDeviceHeadersUnsafe(user, method, pathAndQuery, headers, out var matched) && matched is not null)
+            if (VerifyUserDeviceHeadersUnsafe(user, method, pathAndQuery, headers, out var matched, bodySha256) && matched is not null)
             {
                 authMode = "DeviceKey";
                 keyDevice = matched;
@@ -1868,6 +1871,10 @@ public static class RegistryHubServerHost
             using var ms = new MemoryStream();
             await ctx.Request.Body.CopyToAsync(ms, ctx.RequestAborted);
             var bytes = ms.ToArray();
+            // 请求体哈希按「去掉 UTF-8 BOM 之后的字节」计算：v2 请求签名是对字符串的 UTF-8 字节签的（不带 BOM），
+            // 某些客户端/代理会在正文前加 BOM，不去掉的话验签必然对不上（1.2.26 回归：登录/刷新静默退回按 IP 认证）
+            if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+                bytes = bytes[3..];
             return (Encoding.UTF8.GetString(bytes), Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
         }
 
@@ -2013,8 +2020,9 @@ public static class RegistryHubServerHost
             if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
             try
             {
-                using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
-                var entry = store.Register(ip, doc.RootElement, ExtractHeaders(ctx), ctx.Request.Method, ctx.Request.Path + ctx.Request.QueryString.Value);
+                var (bodyJson, bodySha) = await ReadRawBodyAsync(ctx);
+                using var doc = JsonDocument.Parse(bodyJson);
+                var entry = store.Register(ip, doc.RootElement, ExtractHeaders(ctx), ctx.Request.Method, ctx.Request.Path + ctx.Request.QueryString.Value, bodySha);
                 var (release, flavor) = store.GetPublishedReleaseWithFlavor(getConfig());
                 var latestVer = release.Available ? release.Version : AppConstants.Version;
                 bool upgrade = release.Available && SemVerHelper.Compare(latestVer, entry.Version) > 0;
@@ -2103,7 +2111,8 @@ public static class RegistryHubServerHost
         app.MapPost("/api/v2/auth/login", async (HttpContext ctx) =>
         {
             if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var (bodyJson, bodySha) = await ReadRawBodyAsync(ctx);
+            using var doc = JsonDocument.Parse(bodyJson);
             var root = doc.RootElement;
             var username = root.TryGetProperty("username", out var un) ? un.GetString() ?? "" : "";
             var deviceId = root.TryGetProperty("deviceId", out var di) ? di.GetString() ?? "" : "";
@@ -2116,7 +2125,7 @@ public static class RegistryHubServerHost
             var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
             var (ok, needsCode, msg, session) = store.AuthenticateUser(
                 ip, username, deviceId, pubKey, devLabel, activationCode,
-                ExtractHeaders(ctx), ctx.Request.Method, pathAndQuery, hubUrl);
+                ExtractHeaders(ctx), ctx.Request.Method, pathAndQuery, hubUrl, bodySha);
 
             if (!ok)
                 return Results.Json(new { ok = false, needsActivationCode = needsCode, currentIp = ip, error = msg }, statusCode: 401);
@@ -2133,7 +2142,8 @@ public static class RegistryHubServerHost
         app.MapPost("/api/v2/auth/refresh", async (HttpContext ctx) =>
         {
             if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var (bodyJson, bodySha) = await ReadRawBodyAsync(ctx);
+            using var doc = JsonDocument.Parse(bodyJson);
             var root = doc.RootElement;
             var username = root.TryGetProperty("username", out var un) ? un.GetString() ?? "" : "";
             var deviceId = root.TryGetProperty("deviceId", out var di) ? di.GetString() ?? "" : "";
@@ -2141,7 +2151,7 @@ public static class RegistryHubServerHost
             var hubUrl = string.IsNullOrWhiteSpace(hostHeader) ? $"http://127.0.0.1:{port}" : $"{ctx.Request.Scheme}://{hostHeader}";
             var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
 
-            var (ok, revoked, err, session) = store.RefreshUserSession(ip, username, deviceId, ExtractHeaders(ctx), ctx.Request.Method, pathAndQuery, hubUrl);
+            var (ok, revoked, err, session) = store.RefreshUserSession(ip, username, deviceId, ExtractHeaders(ctx), ctx.Request.Method, pathAndQuery, hubUrl, bodySha);
             if (!ok || session is null)
                 return Results.Json(new { ok = false, revoked, error = err }, statusCode: 403);
             return Results.Json(new { ok = true, session });

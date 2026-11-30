@@ -65,6 +65,8 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
   const [saving, setSaving] = useState(false);
   // 正在「只更新这一个库」的库 id（按钮显示转圈）
   const [scanningOne, setScanningOne] = useState<string | null>(null);
+  // 单库更新的跟踪状态（用于在结束时给出「已完成」提示）
+  const [scanProgress, setScanProgress] = useState<{ libId: string; name: string; startedAt: number; beforeVisible: number } | null>(null);
   // 「停止扫描」后要等当前批次真正退出，期间按钮显示「正在停止…」并禁用（复审第五轮 #5）
   const [stoppingScan, setStoppingScan] = useState(false);
   const [expandedFailures, setExpandedFailures] = useState<Record<string, boolean>>({});
@@ -226,8 +228,16 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
   };
 
   // 只更新这一个知识库（不碰其它库）
+  /**
+   * 只更新这一个知识库。
+   * 点完必须能看到「完成」：记下开始时的状态，之后每 2 秒看一次 dashboard 传下来的进度，
+   * 等这个库不再是「正在转换」、且已处理篇数不再变化就报完成。
+   */
   const scanOne = async (item: { profile: LibraryProfile }, setId: (v: string | null) => void) => {
     setId(item.profile.id);
+    const startedAt = Date.now();
+    const before = dashboard.libraries.find((x) => x.profile.id === item.profile.id)?.progress;
+    const beforeVisible = before?.visibleDocs ?? 0;
     try {
       await apiFetch('/api/v2/admin/libraries/scan-one', {
         method: 'POST',
@@ -235,12 +245,40 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
       });
       onNotify('已开始更新「' + item.profile.name + '」（只更新这个知识库）');
       onRefresh();
+      setScanProgress({ libId: item.profile.id, name: item.profile.name, startedAt, beforeVisible });
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '更新失败');
-    } finally {
       setId(null);
     }
   };
+
+  // 单库更新的进度跟踪：dashboard 每 3 秒由外层刷新一次，这里只读它，不再自己发请求
+  React.useEffect(() => {
+    if (!scanProgress) return;
+    const lib = dashboard.libraries.find((x) => x.profile.id === scanProgress.libId);
+    const p = lib?.progress;
+    const elapsed = Date.now() - scanProgress.startedAt;
+    if (!p) {
+      setScanProgress(null);
+      setScanningOne(null);
+      onNotify('「' + scanProgress.name + '」已从列表消失，更新中止');
+      return;
+    }
+    const converting = p.phase === 'converting';
+    const processed = (p.totalDocs ?? 0) > 0 && (p.pendingDocs ?? 0) === 0;
+    if (!converting && (processed || elapsed > 4000)) {
+      const gained = Math.max(0, (p.visibleDocs ?? 0) - scanProgress.beforeVisible);
+      onNotify('「' + scanProgress.name + '」已完成更新' + (gained > 0 ? '：新增/更新 ' + gained + ' 篇' : '，没有待处理的新文档'));
+      setScanProgress(null);
+      setScanningOne(null);
+      return;
+    }
+    if (elapsed > 6 * 60 * 1000) {
+      onNotify('「' + scanProgress.name + '」仍在更新中（文档多时会久一些），可以稍后看这张卡片的状态');
+      setScanProgress(null);
+      setScanningOne(null);
+    }
+  }, [dashboard, scanProgress]);
 
   const toggleScan = async (action: 'start' | 'stop') => {
     if (action === 'stop') setStoppingScan(true);

@@ -118,8 +118,7 @@ public static class PdfAndOcrEngine
         Process? proc = null;
         try
         {
-            var tempCopy = Path.Combine(tempDir, Path.GetFileName(filePath));
-            File.Copy(filePath, tempCopy, overwrite: true);
+            var tempCopy = CopyForDecryption(filePath, tempDir);
             proc = Process.Start(new ProcessStartInfo
             {
                 FileName = helperExe,
@@ -164,6 +163,26 @@ public static class PdfAndOcrEngine
             proc?.Dispose();
             DeleteDirectoryWithRetry(tempDir);
         }
+    }
+
+    /// <summary>
+    /// 把待解密的文件复制到工作目录，返回副本路径。**只动副本，源文件一个字节都不改。**
+    /// 必须去掉副本的只读属性：共享盘里的文档几乎都是只读的，File.Copy 会把只读属性一起带过去，
+    /// 解密工具要往副本里写明文就会「访问被拒绝」，最后什么也不产出——失败清单里就成了
+    /// helper_no_output（2026-11-30 实测两份加密 PDF 都是这个原因）。
+    /// </summary>
+    public static string CopyForDecryption(string source, string workDir)
+    {
+        Directory.CreateDirectory(workDir);
+        var copy = Path.Combine(workDir, Path.GetFileName(source));
+        File.Copy(source, copy, overwrite: true);
+        try
+        {
+            var info = new FileInfo(copy);
+            if (info.IsReadOnly) info.IsReadOnly = false;   // 只作用于副本
+        }
+        catch { }
+        return copy;
     }
 
     /// <summary>等解密辅助工具出结果的最长时间。</summary>

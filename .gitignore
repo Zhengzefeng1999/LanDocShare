@@ -44,3 +44,6 @@ workspace.json
 .bench*/
 __pycache__/
 *.tsbuildinfo
+
+# 随包可选组件（体积大；其中的解密工具属于单位内部工具）：不入库，由打包机本地提供，见 packaging/vendor-README.md
+packaging/vendor/

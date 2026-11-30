@@ -144,6 +144,10 @@ dotnet publish "$root\src\LanDocShare.Desktop\LanDocShare.Desktop.csproj" `
     -o $pubDir `
     --nologo
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败！正式发布目录未被改动。" }
+
+# 随包组件（Tesseract + 中英文模型 + 解密辅助工具）：出包前确认它们在、而且真的能用。
+# 上游踩过的坑：开发机上装着 Tesseract，随包那份缺了 DLL 也借系统里那份顶住，到同事机器上才发现跑不起来。
+& (Join-Path $PSScriptRoot 'verify-bundled-tools.ps1') -Dir $pubDir -AllowMissing:$Local
 # 第三方原生库（如 SkiaSharp）会自带 .pdb 进发布目录；带着它等于额外奉送符号信息（CHANGELOG v1.2.19 承诺过安装包不带 PDB）
 Get-ChildItem -LiteralPath $pubDir -Recurse -Filter *.pdb | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
 

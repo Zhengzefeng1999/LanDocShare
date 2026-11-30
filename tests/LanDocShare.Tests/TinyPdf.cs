@@ -97,7 +97,8 @@ internal static class TinyPdf
         File.WriteAllBytes(path, pdf.ToArray());
     }
 
-    private static SKTypeface LoadCjkTypeface()
+    /// <summary>系统里找一个带汉字字形的字体（微软雅黑 → 宋体 → 黑体 → 楷体），都没有就用默认字体。</summary>
+    internal static SKTypeface LoadCjkTypeface()
     {
         var fontsDir = Environment.GetFolderPath(Environment.SpecialFolder.Fonts);
         foreach (var name in new[] { "msyh.ttc", "msyh.ttf", "simsun.ttc", "simhei.ttf" })

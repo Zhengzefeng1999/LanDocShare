@@ -89,6 +89,9 @@ if (-not $mReadmeVersion.Success) { throw "读不到版本号：Directory.Build.
 $readmeText = [System.IO.File]::ReadAllText($readmeTemplate, [System.Text.Encoding]::UTF8).Replace('{VERSION}', $mReadmeVersion.Groups[1].Value)
 [System.IO.File]::WriteAllText((Join-Path $pubDir '使用说明.txt'), $readmeText, (New-Object System.Text.UTF8Encoding($true)))
 
+# 随包组件（Tesseract + 中英文模型 + 解密辅助工具）：出包前确认它们在、而且真的能用，缺了就中止
+& (Join-Path $PSScriptRoot 'verify-bundled-tools.ps1') -Dir $pubDir
+
 Write-Host "=== [5/5] 打包 ===" -ForegroundColor Cyan
 $distDir = "$root\distribution"
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null

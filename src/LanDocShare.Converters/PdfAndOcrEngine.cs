@@ -131,15 +131,26 @@ public static class PdfAndOcrEngine
             if (proc is null)
                 return new PdfExtractResult("", "skipped", "helper_failed: 辅助阅读器无法启动");
 
-            bool exited;
-            try { exited = proc.WaitForExit(120_000); }
-            catch (InvalidOperationException) { exited = true; }
+            // 不能只等它退出（2026-11-30 实测随包的这个工具）：它解完后不退出——把明文另存成「文件名1」、删掉原副本，
+            // 然后停在一个提示框上等人点确定。只等退出的话，每份加密 PDF 都会白等满 120 秒，屏幕上还挂着一个提示框。
+            // 改成盯着副本目录：明文一出现（原名，或加了 1 的新名）就收工，顺手把它弹的提示框关掉、把它结束掉。
+            // 「原地解密、解完自己退出」的别的版本同样适用。
+            string? plainCopy = WaitForDecryptedCopy(tempCopy, () => proc.HasExited, () => CloseDialogsOf(proc.Id), HelperTimeout, ct);
+            bool exitedByItself;
+            try { exitedByItself = proc.HasExited; }
+            catch (InvalidOperationException) { exitedByItself = true; }
             KillProcessTree(proc);
-            if (!exited)
-                return new PdfExtractResult("", "skipped", "helper_timeout: 辅助阅读器 120 秒未完成，已结束");
+            if (plainCopy is null)
+            {
+                return new PdfExtractResult("", "skipped", exitedByItself
+                    ? "helper_no_output: 辅助阅读器未产出可读副本"
+                    : $"helper_timeout: 辅助阅读器 {HelperTimeout.TotalSeconds:F0} 秒内没有解出明文，已结束");
+            }
 
-            if (FileProbe.Classify(tempCopy) == FileContentKind.Plain)
-                return ExtractPlainPdf(tempCopy, cfg, ct);
+            if (FileProbe.Classify(plainCopy) == FileContentKind.Plain)
+            {
+                return ExtractPlainPdf(plainCopy, cfg, ct);
+            }
             return new PdfExtractResult("", "skipped", "helper_no_output: 辅助阅读器未产出可读副本");
         }
         catch (OperationCanceledException) { throw; }
@@ -154,6 +165,131 @@ public static class PdfAndOcrEngine
             DeleteDirectoryWithRetry(tempDir);
         }
     }
+
+    /// <summary>等解密辅助工具出结果的最长时间。</summary>
+    public static readonly TimeSpan HelperTimeout = TimeSpan.FromSeconds(120);
+
+    /// <summary>
+    /// 等解密工具产出明文副本，返回明文副本的路径；工具自己退出了却没有明文、或超时，返回 null。
+    /// 两种工具都兼容：解完自己退出的；解完不退出、把明文另存成「文件名1」并停在提示框上的。
+    /// </summary>
+    public static string? WaitForDecryptedCopy(string tempCopy, Func<bool> hasExited, Action closeDialogs, TimeSpan timeout, CancellationToken ct)
+    {
+        var clock = Stopwatch.StartNew();
+        string? candidate = null;
+        long candidateSize = -1;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            bool exited;
+            try { exited = hasExited(); }
+            catch (InvalidOperationException) { exited = true; }
+            if (exited)
+                return PickPlainCopy(tempCopy, requireStable: false, ref candidate, ref candidateSize);
+
+            var ready = PickPlainCopy(tempCopy, requireStable: true, ref candidate, ref candidateSize);
+            if (ready is not null) return ready;
+            if (clock.Elapsed >= timeout) return null;
+
+            try { closeDialogs(); } catch { }
+            ct.WaitHandle.WaitOne(250);   // 「停止扫描」能立刻唤醒
+        }
+    }
+
+    /// <summary>
+    /// 找出已经是明文、而且写完了的副本。「文件名1」优先（原名那份在改名完成前还是密文）。
+    /// requireStable：工具还在跑的时候，文件能独占打开、且大小和上一次巡检一样，才算写完（避免读到写了一半的）。
+    /// </summary>
+    private static string? PickPlainCopy(string tempCopy, bool requireStable, ref string? candidate, ref long candidateSize)
+    {
+        foreach (var path in new[] { tempCopy + "1", tempCopy })
+        {
+            try
+            {
+                if (!File.Exists(path)) continue;
+                if (FileProbe.Classify(path) != FileContentKind.Plain) continue;
+                long size;
+                using (var probe = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+                    size = probe.Length;                       // 还被工具占着就打不开：说明没写完
+                if (!requireStable) return path;
+                if (candidate == path && candidateSize == size) return path;
+                candidate = path;
+                candidateSize = size;
+            }
+            catch (IOException) { continue; }
+            catch (UnauthorizedAccessException) { continue; }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// 把解密工具弹出的提示框关掉。只认「它的进程号 + 标准对话框类名 + 可见」的窗口，不会碰别的。
+    /// 这个框是它解完后报的「找不到文件」，点掉就行；它是本程序启动的进程，有权这么做。
+    /// </summary>
+    internal static void CloseDialogsOf(int pid)
+    {
+        EnumWindows((hwnd, _) =>
+        {
+            GetWindowThreadProcessId(hwnd, out uint owner);
+            if (owner != pid || !IsWindowVisible(hwnd)) return true;
+            var cls = new StringBuilder(64);
+            GetClassName(hwnd, cls, cls.Capacity);
+            if (cls.ToString() != "#32770") return true;
+            PostMessage(hwnd, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
+            return true;
+        }, IntPtr.Zero);
+    }
+
+    /// <summary>
+    /// 随包 / 本机那份识别模型是不是被透明加密了（上游实测踩过：模型文件被透明加密，Tesseract 一跑就错，
+    /// 而且报错很难懂）。tessdata 目录不存在时交给 Tesseract 用它自己的默认目录，这里不管。
+    /// </summary>
+    internal static bool TessdataUnusable(string tessExe, out string reason)
+    {
+        reason = "";
+        try
+        {
+            var dir = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(tessExe)!, "..", "tessdata"));
+            if (!Directory.Exists(dir)) return false;
+            foreach (var name in new[] { "chi_sim.traineddata", "eng.traineddata" })
+            {
+                var path = Path.Combine(dir, name);
+                if (!File.Exists(path)) continue;
+                Span<byte> head = stackalloc byte[4];
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                if (fs.Read(head) < 4) continue;
+                if (head.SequenceEqual(new byte[] { 0x17, 0xDA, 0x5F, 0xA0 }))
+                {
+                    reason = "ocr_setup_broken: 识别模型 " + name + " 被透明加密了（多半是解压时被加密软件一并加密），Tesseract 用不了。" +
+                             "请换一个解压工具重新解压，或把 LanDocShare 所在目录加入加密软件的例外";
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            // 读不到就当没问题，交给 Tesseract 自己报
+        }
+        return false;
+    }
+
+    private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hwnd, StringBuilder className, int maxCount);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hwnd);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
 
     private static void KillProcessTree(Process? proc)
     {
@@ -330,6 +466,8 @@ public static class PdfAndOcrEngine
         string? tessExe = winOcr is null ? FileProbe.FindTesseractExe() : null;
         if (winOcr is null && tessExe is null)
             return new OcrOutcome(null, null);
+        if (winOcr is null && tessExe is not null && TessdataUnusable(tessExe, out string brokenModels))
+            return new OcrOutcome(null, brokenModels);
         string engineName = winOcr is not null ? "Windows OCR" : "Tesseract";
 
         // 必须用 Stream 重载。PDFtoImage 5.x 的 string 重载要的是 Base64 字符串而不是路径：
@@ -556,7 +694,7 @@ public static class PdfAndOcrEngine
         return string.Join("\n", result.Lines.Select(l => l.Text));
     }
 
-    /// <summary>Tesseract 兜底：超时 Kill 进程树；stdout/stderr 异步读空防管道阻塞；临时目录 finally 删除。</summary>
+    /// <summary>Tesseract 兜底：结果写 stdout；超时 Kill 进程树；stdout/stderr 异步读空防管道阻塞；临时目录 finally 删除。</summary>
     public static string RecognizePngWithTesseract(string tessExe, byte[] pngBytes)
     {
         var tmpDir = Path.Combine(Path.GetTempPath(), $"landoc_tess_{Guid.NewGuid():N}");
@@ -565,7 +703,6 @@ public static class PdfAndOcrEngine
         try
         {
             var imgPath = Path.Combine(tmpDir, "page.png");
-            var outBase = Path.Combine(tmpDir, "out");
             File.WriteAllBytes(imgPath, pngBytes);
 
             var psi = new ProcessStartInfo
@@ -574,10 +711,13 @@ public static class PdfAndOcrEngine
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardError = true,
-                RedirectStandardOutput = true
+                RedirectStandardOutput = true,
+                StandardOutputEncoding = Encoding.UTF8     // Tesseract 往 stdout 写的是 UTF-8；不指定的话按控制台代码页（GBK）解码会乱码
             };
             psi.ArgumentList.Add(imgPath);
-            psi.ArgumentList.Add(outBase);
+            // 结果直接写 stdout。以前是让它先落一个临时 txt 再读：实测程序装在加密软件不信任的目录下时，
+            // tesseract.exe 创建 .txt 会被拒（Permission denied），而写 stdout 不受影响（2026-11-30）。
+            psi.ArgumentList.Add("stdout");
             psi.ArgumentList.Add("-l");
             psi.ArgumentList.Add("chi_sim+eng");
             psi.ArgumentList.Add("--psm");
@@ -601,8 +741,7 @@ public static class PdfAndOcrEngine
             if (!exited) return "";
             try { Task.WhenAll(outTask, errTask).Wait(TimeSpan.FromSeconds(2)); } catch { }
 
-            var txtFile = outBase + ".txt";
-            return File.Exists(txtFile) ? File.ReadAllText(txtFile, Encoding.UTF8) : "";
+            return outTask.IsCompletedSuccessfully ? outTask.Result.Trim() : "";
         }
         catch
         {

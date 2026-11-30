@@ -1345,6 +1345,19 @@ public static class LibraryServerBuilder
             return Results.Json(new { ok = true });
         });
 
+        // 只更新一张卡片对应的库（用户诉求：只想更新这一个知识库）
+        app.MapPost("/api/v2/admin/libraries/scan-one", async (HttpContext ctx) =>
+        {
+            if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
+            if (!HasJsonBody(ctx)) return JsonRequired();
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var libId = doc.RootElement.TryGetProperty("libId", out var lp) ? lp.GetString() : null;
+            var target = host.Coordinator.GetPrimaryOrById(libId);
+            if (target is null) return Results.Json(new { ok = false, error = "没有这个知识库" }, statusCode: 404);
+            host.Coordinator.ScanLibrary(target.Profile.Id);
+            return Results.Json(new { ok = true });
+        });
+
         app.MapPost("/api/v2/admin/libraries/scan", async (HttpContext ctx) =>
         {
             if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);

@@ -399,3 +399,99 @@ public sealed class RetryScopeTests : IDisposable
         Assert.True(idx.IsMountSyncDue(TimeSpan.Zero));
     }
 }
+
+/// <summary>
+/// 2026-11-30 第二轮反馈：
+/// ① 点「重试」后别的库也不该被扫；② 每张卡片要给「只更新这一个库」的按钮（SCAN_ONE）；
+/// ③ 含宏文档不再一律跳过（正文照常提取，绝不执行宏）。
+/// </summary>
+public sealed class ScopeAndMacroTests : IDisposable
+{
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "landoc-scope-" + Guid.NewGuid().ToString("N")[..8]);
+
+    public ScopeAndMacroTests() => Directory.CreateDirectory(_root);
+
+    public void Dispose()
+    {
+        SqliteConnection.ClearAllPools();
+        try { Directory.Delete(_root, recursive: true); } catch { }
+    }
+
+    private string ReadRepoFile(string relative)
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            var candidate = Path.Combine(dir.FullName, relative);
+            if (File.Exists(candidate)) return File.ReadAllText(candidate);
+            dir = dir.Parent;
+        }
+        throw new FileNotFoundException(relative);
+    }
+
+    [Fact]
+    public void ScanLibrary_QueuesOnlyThatLibrary_AndDoesNotArmGlobalScan()
+    {
+        var cfg = new WorkspaceConfig
+        {
+            OwnerName = "库主", EnableLanDiscovery = false, RegistryUrl = "",
+            Libraries =
+            [
+                new LibraryProfile { Id = "a", Name = "库A", Mode = LibraryMode.SourceFolders, DataDir = Path.Combine(_root, "a"), SourceFolders = [Directory.CreateDirectory(Path.Combine(_root, "sa")).FullName] },
+                new LibraryProfile { Id = "b", Name = "库B", Mode = LibraryMode.SourceFolders, DataDir = Path.Combine(_root, "b"), SourceFolders = [Directory.CreateDirectory(Path.Combine(_root, "sb")).FullName] }
+            ]
+        };
+        using var coord = new LibraryIndexingCoordinator(() => cfg);
+        var pending = (System.Collections.Concurrent.ConcurrentDictionary<string, byte>)typeof(LibraryIndexingCoordinator)
+            .GetField("_pendingRetryLibs", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(coord)!;
+        var forced = typeof(LibraryIndexingCoordinator).GetField("_forceImmediateRun", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        coord.ScanLibrary("a");
+        Assert.True(pending.ContainsKey("a"));
+        Assert.False(pending.ContainsKey("b"));
+        Assert.False((bool)forced.GetValue(coord)!);   // 不是全局扫描
+
+        // 「有没点名」的判断：只点 a 时是定向
+        var hasNamed = (bool)typeof(LibraryIndexingCoordinator).GetProperty("HasNamedLibraries", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(coord)!;
+        Assert.True(hasNamed);
+    }
+
+    [Fact]
+    public void ScanOneEndpoint_Exists_AndGlobalScanIsSeparate()
+    {
+        var src = ReadRepoFile(Path.Combine("src", "LanDocShare.Server", "LibraryServerBuilder.cs"));
+        Assert.Contains("/api/v2/admin/libraries/scan-one", src);
+        Assert.Contains("Coordinator.ScanLibrary(", src);
+        // 全局扫描端点仍然保留（右上角「立即扫描更新」用它）
+        Assert.Contains("/api/v2/admin/libraries/scan\"", src);
+    }
+
+    [Fact]
+    public void Frontend_HasPerLibraryUpdateButton()
+    {
+        var src = ReadRepoFile(Path.Combine("src", "LanDocShare.Web", "src", "components", "LibrariesPanel.tsx"));
+        Assert.Contains("/api/v2/admin/libraries/scan-one", src);
+        Assert.Contains("只更新这个知识库，其它知识库不受影响", src);
+    }
+
+    [Fact]
+    public void MacroBearingDocument_IsNotRejectedAnyMore()
+    {
+        var src = ReadRepoFile(Path.Combine("src", "LanDocShare.Converters", "LibraryIndexingCoordinator.cs"));
+        // 不再有「含宏即拒绝」的调用（方法已改成只记录）
+        Assert.DoesNotContain("RejectIfMacroBearing(fullPath)", src);
+        Assert.Contains("NoteMacroBearing(fullPath)", src);
+        Assert.Contains("DescribeMacroBearing", src);
+        // 宏禁用的关键设置还在（提取正文时绝不执行宏）
+        var com = ReadRepoFile(Path.Combine("src", "LanDocShare.Converters", "OfficeComSessions.cs"));
+        Assert.Contains("AutomationSecurity = MsoAutomationSecurityForceDisable", com);
+        Assert.Contains("ReadOnly: true", com);
+    }
+
+    [Fact]
+    public void MacroDetection_ReportsWhichStoragesHit()
+    {
+        var src = ReadRepoFile(Path.Combine("src", "LanDocShare.Converters", "FileProbeAndEnvironment.cs"));
+        Assert.Contains("FindVbaStorageNames", src);
+    }
+}

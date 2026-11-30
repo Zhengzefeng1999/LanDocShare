@@ -63,6 +63,8 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
   const [folderInput, setFolderInput] = useState('');
   const [dbInspect, setDbInspect] = useState<{ count: number; hint: string; error: string } | null>(null);
   const [saving, setSaving] = useState(false);
+  // 正在「只更新这一个库」的库 id（按钮显示转圈）
+  const [scanningOne, setScanningOne] = useState<string | null>(null);
   // 「停止扫描」后要等当前批次真正退出，期间按钮显示「正在停止…」并禁用（复审第五轮 #5）
   const [stoppingScan, setStoppingScan] = useState(false);
   const [expandedFailures, setExpandedFailures] = useState<Record<string, boolean>>({});
@@ -223,6 +225,23 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     }
   };
 
+  // 只更新这一个知识库（不碰其它库）
+  const scanOne = async (item: { profile: LibraryProfile }, setId: (v: string | null) => void) => {
+    setId(item.profile.id);
+    try {
+      await apiFetch('/api/v2/admin/libraries/scan-one', {
+        method: 'POST',
+        body: JSON.stringify({ libId: item.profile.id }),
+      });
+      onNotify('已开始更新「' + item.profile.name + '」（只更新这个知识库）');
+      onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '更新失败');
+    } finally {
+      setId(null);
+    }
+  };
+
   const toggleScan = async (action: 'start' | 'stop') => {
     if (action === 'stop') setStoppingScan(true);
     try {
@@ -283,7 +302,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
       });
       onNotify(action === 'ignore'
         ? '已忽略该条异常文件'
-        : '已重新加入转换队列（只重试这个知识库，其它知识库不受影响）');
+        : '已重新加入转换队列（只重试「' + (dashboard.libraries.find((x) => x.profile.id === libId)?.profile.name ?? '这个知识库') + '」，其它知识库不受影响）');
       onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '操作失败');
@@ -401,6 +420,16 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                       清理缺失源 ({progress.goneDocs} 篇)
                     </button>
                   )}
+                  <button
+                    type="button"
+                    disabled={scanningOne === profile.id}
+                    onClick={() => scanOne(item, setScanningOne)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                    title="只更新这个知识库，其它知识库不受影响"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${scanningOne === profile.id ? 'animate-spin' : ''}`} />
+                    {scanningOne === profile.id ? '更新中…' : '立即更新'}
+                  </button>
                   <button
                     type="button"
                     onClick={() => {

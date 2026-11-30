@@ -280,6 +280,19 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         RefreshSnapshotForLibrary(idx);
     }
 
+    /// <summary>
+    /// 只扫这一个库（用户在某张卡片上点「立即更新」）：不碰其它库。挂载库也只做一次增量同步。
+    /// </summary>
+    public void ScanLibrary(string libId)
+    {
+        if (string.IsNullOrWhiteSpace(libId) || !_indices.ContainsKey(libId)) return;
+        _pendingRetryLibs[libId] = 1;
+        _wakeWorker.Set();
+    }
+
+    /// <summary>这一轮是否「定向」（有人点名了某几个库）。</summary>
+    private bool HasNamedLibraries => !_pendingRetryLibs.IsEmpty;
+
     public void StopCurrentScan()
     {
         _forceImmediateRun = false;
@@ -682,6 +695,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                     //    只在三种情况下同步：用户点了「立即扫描更新」、启动后第一次、监听到源文件/索引有变动。
                     //    此前是每轮定时轮询（30 秒）都同步一次、且带 force（强制重读正文）：1.4 万篇的库因此每半分钟
                     //    被整库重读一遍，连带把「重试一篇失败的文档」也拖成整库重扫（2026-11-30 用户实测）。
+                    bool directed = HasNamedLibraries;   // 有人点名了某几个库：这一轮只碰它们
                     bool mountDirty = _mountDirty;
                     bool runMountPass = forced || !_mountSyncedOnce || mountDirty;
                     _abortCts?.Dispose();
@@ -691,6 +705,8 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                     {
                         if (_abortCurrentRun || ct.IsCancellationRequested) break;
                         if (idx.Profile.Mode != LibraryMode.MountedIndex) continue;
+                        // 定向扫描（某张卡片的「立即更新」/ 某条失败的重试）：没点名的挂载库完全不动
+                        if (directed && !_pendingRetryLibs.ContainsKey(idx.Profile.Id)) continue;
                         try
                         {
                         // 默认 5 分钟节流（只看 index.db 的 100 字节头）：显式扫描或监听到变动时才不受节流。
@@ -712,7 +728,9 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                                 curRel,
                                 $"正在无损同步已有知识库索引（{done}/{total}，原 index.db 0 改动）…");
                             StateChanged?.Invoke();
-                        }, force: (forced || mountDirty) && idx.IsMountSyncDue(TimeSpan.Zero), ct: mountToken);
+                        // 只有右上角「立即扫描更新」才整库重读；监听到变动、或卡片上的「立即更新」都只做增量
+                        }, force: forced && idx.IsMountSyncDue(TimeSpan.Zero), ct: mountToken);
+                        if (directed) _pendingRetryLibs.TryRemove(idx.Profile.Id, out _);
                         }
                         catch (OperationCanceledException)
                         {
@@ -731,7 +749,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                     bool canRunHeavy = forced || !cfg.IdleOnlyHeavyConversion || SystemIdleDetector.IsUserIdleOrLocked(cfg.IdleMinutes);
                     // 轮询本身不跑自建库的一轮：只在「显式扫描」「有文件变动」「有人点了重试」时才跑。
                     // 否则每次 30 秒轮询都会把所有自建库全量 diff 一遍（目录大的库同样很慢）。
-                    bool anySourceWork = forced || mountDirty || !_pendingRetryLibs.IsEmpty;
+                    bool anySourceWork = forced || mountDirty || directed;
                     if (canRunHeavy && anySourceWork)
                     {
                         int totalConverted = 0;
@@ -744,8 +762,8 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                             if (_abortCurrentRun || ct.IsCancellationRequested) break;
                             if (idx.Profile.Mode == LibraryMode.MountedIndex) continue;
                             // 这一轮要跑这个库吗：显式扫描 / 有文件变动 / 这个库刚被点过重试
-                            bool retried = _pendingRetryLibs.TryRemove(idx.Profile.Id, out _);
-                            if (!forced && !mountDirty && !retried) continue;
+                            bool named = _pendingRetryLibs.TryRemove(idx.Profile.Id, out _);
+                            if (directed ? !named : (!forced && !mountDirty)) continue;
                             // 单库故障必须隔离：一个库扫描抛异常不能让其余库和后台线程一起死掉
                             try
                             {
@@ -772,7 +790,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                         }
                         StateChanged?.Invoke();
                     }
-                    if (runMountPass) _mountDirty = false;   // 挂载库这一轮同步过了
+                    if (runMountPass && !directed) _mountDirty = false;   // 普通轮询里同步过才清；定向那一轮不算
                     _mountSyncedOnce = true;
                     _abortCurrentRun = false;   // 一轮跑完（或没有要跑的），「停止」的信号到此作废
                 }
@@ -959,7 +977,8 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         {
             if (kind == FileContentKind.Encrypted)
             {
-                RejectIfMacroBearing(fullPath);
+                // 含宏不再跳过（见 DescribeMacroBearing 的说明）：只记下命中的存储名，正文照常提取
+                NoteMacroBearing(fullPath);
                 writerSession ??= new StaComSession(["KWPS.Application", "Word.Application"], ["wps", "WINWORD"]);
                 var xml = writerSession.ExtractWordFlatOpcXml(fullPath, TimeSpan.FromSeconds(60), ct);
                 return OpenXmlConverters.ConvertDocxBytesToMarkdown(OpenXmlConverters.RebuildDocxFromFlatOpcXml(xml));
@@ -973,7 +992,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             if (!needCom)
                 return OpenXmlConverters.ConvertDocxBytesToMarkdown(File.ReadAllBytes(fullPath));
 
-            RejectIfMacroBearing(fullPath);
+            NoteMacroBearing(fullPath);
             writerSession ??= new StaComSession(["KWPS.Application", "Word.Application"], ["wps", "WINWORD"]);
             var flatXml = writerSession.ExtractWordFlatOpcXml(fullPath, TimeSpan.FromSeconds(120), ct);
             var docxBytes = OpenXmlConverters.RebuildDocxFromFlatOpcXml(flatXml);
@@ -986,7 +1005,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             if (!needCom)
                 return OpenXmlConverters.ConvertPlainPptxToMarkdown(fullPath);
 
-            RejectIfMacroBearing(fullPath);
+            NoteMacroBearing(fullPath);
             pptSession ??= new StaComSession(["KWPP.Application", "PowerPoint.Application"], ["wpp", "POWERPNT"]);
             return pptSession.ExtractPresentationMarkdown(fullPath, TimeSpan.FromSeconds(120), ct);
         }
@@ -1011,12 +1030,38 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         throw new NotSupportedException("unsupported_extension");
     }
 
-    /// <summary>D-1：OLE 复合文档（.doc/.ppt/.wps/.dps 或伪装的 .docx）含 VBA 存储 → 不交给 Office，记 macro_suspicious。</summary>
-    private static void RejectIfMacroBearing(string fullPath)
+    /// <summary>
+    /// D-1 原规则是「OLE 复合文档含 VBA 存储 → 直接跳过」。实测（2026-11-30）：用户那份 .doc 里是 Word 的
+    /// "Macros" 工程（很可能被宏病毒感染），但正文完全正常，一律跳过等于把正常文档也丢了。
+    /// 现在改为「照常提取正文，但绝不执行宏」：
+    ///   · Office COM 实例的 AutomationSecurity = msoAutomationSecurityForceDisable（见 OfficeComHardening.Apply）
+    ///   · AutomationSecurity 之外的兜底：VBA 工程不可信、以宏禁用方式打开、文件以只读方式打开
+    ///   · 只读、不改原文件；提取的是正文（WordOpenXML / 纯文本），不触碰宏代码
+    /// 命中的存储名写入失败原因/日志，便于事后复核。
+    /// </summary>
+    /// <summary>
+    /// 命中宏存储时记一笔，但不阻止提取。所属的 ConvertSingleDocument 是静态方法，这里同样静态：
+    /// 写一行到程序数据目录的 logs/macro-documents.log（不碰 coordinator 的实例状态）。
+    /// </summary>
+    private static void NoteMacroBearing(string fullPath)
     {
-        if (!FileProbe.HasOleHeader(fullPath)) return;
-        if (FileProbe.ContainsVbaStorage(fullPath))
-            throw new DocumentRejectedException("macro_suspicious", "文档含宏，已跳过，请在 Office 中另存为无宏版本");
+        var macros = DescribeMacroBearing(fullPath);
+        if (macros is null) return;
+        try
+        {
+            var dir = Path.Combine(AppContext.BaseDirectory, "logs");
+            Directory.CreateDirectory(dir);
+            var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss}\t{macros}\t{fullPath}\r\n";
+            File.AppendAllText(Path.Combine(dir, "macro-documents.log"), line, Encoding.UTF8);
+        }
+        catch { }
+    }
+
+    private static string? DescribeMacroBearing(string fullPath)
+    {
+        if (!FileProbe.HasOleHeader(fullPath)) return null;
+        var hits = FileProbe.FindVbaStorageNames(fullPath);
+        return hits.Count == 0 ? null : string.Join(",", hits);
     }
 
     private static void ResetDeadComSessions(ref StaComSession? w, ref StaComSession? p, ref StaComSession? a)

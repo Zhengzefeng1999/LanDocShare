@@ -495,8 +495,12 @@ public sealed class Round10ConverterTests : IDisposable
         }
         var failures = idx.ReadFailuresMap();
         Assert.StartsWith("too_large:", failures["e2e/huge.txt.md"].Reason);
-        Assert.Equal("macro_suspicious: 文档含宏，已跳过，请在 Office 中另存为无宏版本", failures["e2e/带宏.doc.md"].Reason);
-        Assert.Equal(1, idx.Stats(true));
+        // 2026-11-30 起「含宏不再一律跳过」：改为在「不执行宏」的前提下提取正文。
+        // 所以这条文档不该再以 macro_suspicious 出现在失败清单里；本例是个残缺的 CFB，
+        // 真去提取会失败（office_crashed / no_office 之类），但那属于「转换失败」而不是「因含宏被拒」。
+        Assert.False(failures.TryGetValue("e2e/带宏.doc.md", out var macroFailure)
+            && macroFailure.Reason.StartsWith("macro_suspicious", StringComparison.Ordinal),
+            "含宏文档不该再因含宏被拒绝");
     }
 
     private static void CreateSampleDocx(string path, string text)

@@ -61,6 +61,8 @@ export const App: React.FC = () => {
   const [showAllNotes, setShowAllNotes] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
+  // v1.2.28：更新失败的原因留在弹窗里（以前只闪 3.4 秒的提示条，用户以为「点了没反应」）
+  const [updateError, setUpdateError] = useState('');
 
   // 访客办公 Wi-Fi 配对码状态
 
@@ -327,12 +329,13 @@ export const App: React.FC = () => {
   const handleApplyUpdate = async () => {
     if (!confirm(`确定下载并升级到 v${updateInfo?.latestVersion} 吗？软件将在校验签名后自动重启（您的账号配置与本地知识库索引将完整保留）。`)) return;
     setApplyingUpdate(true);
+    setUpdateError('');
     try {
       const res = await apiFetch<{ ok: boolean; message: string }>('/api/v2/admin/update/apply', { method: 'POST', body: '{}' });
       notify(res.message || '正在应用更新并自动重启…');
       setUpdateModalOpen(false);
     } catch (err) {
-      notify(err instanceof Error ? err.message : '应用更新失败');
+      setUpdateError(err instanceof Error ? err.message : '应用更新失败');
     } finally {
       setApplyingUpdate(false);
     }
@@ -724,6 +727,12 @@ export const App: React.FC = () => {
                 更新不会影响你的账号与本地知识库索引。
               </p>
             </div>
+
+            {updateError && (
+              <p role="alert" className="mx-6 mb-3 rounded-lg bg-red-50 px-3 py-2 text-xs leading-relaxed text-red-700 dark:bg-red-950/40 dark:text-red-300">
+                更新没有开始：{updateError}
+              </p>
+            )}
 
             <div className="flex shrink-0 justify-end gap-2 border-t border-slate-100 px-6 py-4 dark:border-zinc-800">
               <button

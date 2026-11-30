@@ -158,7 +158,10 @@ public sealed class WorkbenchForm : Form
             var settings = _webView.CoreWebView2.Settings;
             settings.AreDevToolsEnabled = false;
             settings.AreDefaultContextMenusEnabled = false;
-            settings.AreDefaultScriptDialogsEnabled = false;
+            // 【不要关】工作台的「立即更新」「退出账号」「删除知识库」「从花名册删除」等都靠 window.confirm() 把关，
+            // 「加入授权名单」靠 window.prompt() 取名字。关掉之后 confirm() 直接返回 false、prompt() 返回 null，
+            // 这些按钮会静默失效——v1.2.26 关过一次，全员「点立即更新没反应」（v1.2.28 已恢复；有源码级回归测试把关）。
+            settings.AreDefaultScriptDialogsEnabled = true;
             settings.IsZoomControlEnabled = false;
             settings.AreBrowserAcceleratorKeysEnabled = false;
             settings.IsBuiltInErrorPageEnabled = false;

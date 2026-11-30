@@ -122,7 +122,9 @@ public sealed class UpdateService
             try
             {
                 var fetched = await FetchManifestAsync(regUrl, ct);
-                var manifest = fetched.Manifest;
+                bool selfContained = IsSelfContained(AppContext.BaseDirectory);
+                // v1.2.28：便携版（self-contained）安装用中心下发的便携版子清单，其余用标准清单
+                var (manifest, manifestFlavor) = fetched.Select(selfContained);
                 if (manifest is null || !manifest.Available)
                 {
                     lastErr = "中心尚未发布可更新安装包";
@@ -135,14 +137,14 @@ public sealed class UpdateService
                     continue;
                 }
 
-                if (!VerifyAnySignature(cfg, manifest.Version, manifest.Sha256, manifest.Size, manifest.Signature, manifest.ReleaseSignature, fetched.Flavor))
+                if (!VerifyAnySignature(cfg, manifest.Version, manifest.Sha256, manifest.Size, manifest.Signature, manifest.ReleaseSignature, manifestFlavor))
                 {
                     lastErr = "登记中心更新清单签名校验失败";
                     continue;
                 }
 
                 bool hasUpdate = SemVerHelper.Compare(manifest.Version, AppConstants.Version) > 0;
-                var flavorCheck = CheckFlavorCompat(fetched.Flavor, IsSelfContained(AppContext.BaseDirectory));
+                var flavorCheck = CheckFlavorCompat(manifestFlavor, selfContained);
                 lock (_stateLock)
                 {
                     _status.LatestVersion = manifest.Version;
@@ -201,11 +203,13 @@ public sealed class UpdateService
             ReleaseManifestDto? manifest = null;
             string manifestFlavor = "";
             string fetchErr = "";
+            bool selfContained = IsSelfContained(AppContext.BaseDirectory);
             foreach (var regUrl in candidates)
             {
                 try
                 {
-                    var (m, fl) = await FetchManifestAsync(regUrl, ct);
+                    var fetched = await FetchManifestAsync(regUrl, ct);
+                    var (m, fl) = fetched.Select(selfContained);
                     if (m is not null && m.Available &&
                         VerifyAnySignature(cfg, m.Version, m.Sha256, m.Size, m.Signature, m.ReleaseSignature, fl))
                     {
@@ -358,25 +362,43 @@ public sealed class UpdateService
         return (false, msg);
     }
 
-    private async Task<(ReleaseManifestDto? Manifest, string Flavor)> FetchManifestAsync(string regUrl, CancellationToken ct)
+    /// <summary>中心 /api/update 的两份清单：标准包（依赖运行时）与可选的便携版子清单（v1.2.28 起，flavor = self-contained）。</summary>
+    internal sealed record FetchedManifest(ReleaseManifestDto? Standard, string Flavor, ReleaseManifestDto? Portable, string PortableFlavor)
+    {
+        /// <summary>按自身安装形态选用哪一份。便携版安装优先用便携版子清单；中心没提供时退回标准清单（由形态校验给出手动更新提示）。</summary>
+        internal (ReleaseManifestDto? Manifest, string Flavor) Select(bool selfContained)
+            => selfContained && Portable is { Available: true } ? (Portable, PortableFlavor) : (Standard, Flavor);
+    }
+
+    private async Task<FetchedManifest> FetchManifestAsync(string regUrl, CancellationToken ct)
     {
         using var req = new HttpRequestMessage(HttpMethod.Get, $"{regUrl}/api/update");
         using var resp = await GetHttp().SendAsync(req, ct);
-        if (!resp.IsSuccessStatusCode) return (null, "");
+        if (!resp.IsSuccessStatusCode) return new FetchedManifest(null, "", null, "");
         var json = await resp.Content.ReadAsStringAsync(ct);
         var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
         var manifest = JsonSerializer.Deserialize<ReleaseManifestDto>(json, options);
-        if (manifest is null) return (null, "");
-        // flavor 由 pack/hub 分支写入清单（ReleaseManifestDto 不在本分支名下，这里单独读取；缺省 = 老中心 = 空串）
-        string flavor = "";
+        if (manifest is null) return new FetchedManifest(null, "", null, "");
+        // flavor 单独读取（DTO 里没有这个字段；缺省 = 老中心 = 空串）
+        string flavor = "", portableFlavor = "";
+        ReleaseManifestDto? portable = null;
         try
         {
             using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("flavor", out var fEl) && fEl.ValueKind == JsonValueKind.String)
-                flavor = fEl.GetString() ?? "";
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                if (doc.RootElement.TryGetProperty("flavor", out var fEl) && fEl.ValueKind == JsonValueKind.String)
+                    flavor = (fEl.GetString() ?? "").Trim();
+                if (doc.RootElement.TryGetProperty("portable", out var pEl) && pEl.ValueKind == JsonValueKind.Object)
+                {
+                    portable = JsonSerializer.Deserialize<ReleaseManifestDto>(pEl.GetRawText(), options);
+                    if (portable is not null && pEl.TryGetProperty("flavor", out var pfEl) && pfEl.ValueKind == JsonValueKind.String)
+                        portableFlavor = (pfEl.GetString() ?? "").Trim();
+                }
+            }
         }
         catch (JsonException) { }
-        return (manifest, flavor.Trim());
+        return new FetchedManifest(manifest, flavor, portable, portableFlavor);
     }
 
     /// <summary>自身安装形态：目录里带 coreclr.dll / hostpolicy.dll 即 self-contained（便携版），否则依赖框架。</summary>
@@ -394,13 +416,13 @@ public sealed class UpdateService
         {
             // 老中心不写 flavor：依赖框架的安装照旧；便携版不能冒险被 framework-dependent 包覆盖
             return selfContained
-                ? (false, "当前为便携版（self-contained），登记中心未提供发布形态信息，无法安全自动更新；请到 Releases 下载便携版手动覆盖。")
+                ? (false, "当前是便携版（自带运行时），而登记中心还没有提供便携版更新包（中心需升级到 1.2.28 并发布便携版）；请先到 GitHub Releases 下载便携版手动覆盖一次。")
                 : (true, "");
         }
         if (!NodeIdentityStore.IsValidReleaseFlavor(fl) || (fl != "fx-dependent" && fl != "self-contained"))
             return (false, $"更新清单的发布形态（flavor）无效：{fl}，已拒绝自动更新。");
         if ((fl == "self-contained") != selfContained)
-            return (false, $"此更新包（{fl}）与当前安装形态不匹配，请到 Releases 下载对应版本手动覆盖。");
+            return (false, $"此更新包（{fl}）与当前安装形态不匹配；请到 GitHub Releases 下载对应版本手动覆盖。");
         return (true, "");
     }
 

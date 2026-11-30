@@ -1737,6 +1737,90 @@ public sealed class RegistryHubStore
         return (manifest, flavor);
     }
 
+    /// <summary>与标准包同目录的便携版包名（打包脚本产出）。</summary>
+    public const string PortableZipFileName = "LanDocShare-portable.zip";
+    /// <summary>与标准包同目录的便携版清单（带发版签名，flavor = self-contained）。</summary>
+    public const string PortableManifestFileName = "latest-portable.json";
+
+    private (string CacheKey, ReleaseManifestDto? Manifest) _portableCache = ("", null);
+
+    /// <summary>
+    /// 便携版（self-contained，解压即用）的更新包。v1.2.28 起中心同时下发两种发布形态，客户端按自身安装形态选择；
+    /// 以前中心只有依赖运行时的标准包，便携版要么不能一键更新，要么被标准包覆盖后留下两套运行时。
+    /// 任一文件缺失、清单与实际文件不一致、或没有发版签名 → 返回 null（只提供标准包）。
+    /// </summary>
+    public ReleaseManifestDto? GetPublishedPortableRelease(WorkspaceConfig cfg)
+    {
+        string stdZip = ResolvePublishedPackagePath(cfg);
+        if (string.IsNullOrEmpty(stdZip)) return null;
+        var dir = Path.GetDirectoryName(stdZip)!;
+        string zipPath = Path.Combine(dir, PortableZipFileName);
+        string manifestPath = Path.Combine(dir, PortableManifestFileName);
+        if (!File.Exists(zipPath) || !File.Exists(manifestPath)) return null;
+
+        var zipInfo = new FileInfo(zipPath);
+        long jsonTicks = new FileInfo(manifestPath).LastWriteTimeUtc.Ticks;
+        var cacheKey = $"{zipPath}|{zipInfo.Length}|{zipInfo.LastWriteTimeUtc.Ticks}|{manifestPath}|{jsonTicks}";
+        lock (_releaseCacheLock)
+        {
+            if (_portableCache.CacheKey == cacheKey) return _portableCache.Manifest;
+        }
+
+        ReleaseManifestDto? result = null;
+        try
+        {
+            string version = "", sha256 = "", releasedAt = zipInfo.LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss"), releaseSignature = "", fingerprint = "";
+            var notes = new List<string>();
+            using (var doc = JsonDocument.Parse(File.ReadAllText(manifestPath, Encoding.UTF8)))
+            {
+                var root = doc.RootElement;
+                if (root.TryGetProperty("version", out var vp)) version = (vp.GetString() ?? "").Trim();
+                if (root.TryGetProperty("sha256", out var sp)) sha256 = (sp.GetString() ?? "").Trim().ToLowerInvariant();
+                if (root.TryGetProperty("released_at", out var rp) && !string.IsNullOrWhiteSpace(rp.GetString())) releasedAt = rp.GetString()!.Trim();
+                if (root.TryGetProperty("release_signature", out var rsp)) releaseSignature = (rsp.GetString() ?? "").Trim();
+                if (root.TryGetProperty("release_key_fingerprint", out var rkp)) fingerprint = (rkp.GetString() ?? "").Trim();
+                if (root.TryGetProperty("notes", out var np))
+                {
+                    if (np.ValueKind == JsonValueKind.Array)
+                        notes.AddRange(np.EnumerateArray().Select(x => x.GetString() ?? "").Where(s => !string.IsNullOrWhiteSpace(s)));
+                    else if (np.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(np.GetString()))
+                        notes.Add(np.GetString()!);
+                }
+            }
+            string actualSha;
+            using (var fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                actualSha = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+            long size = zipInfo.Length;
+            // 清单必须与实际文件一致且带发版签名：宁可不下发便携版更新，也不能下发一个客户端验不过的清单
+            if (version.Length > 0 && sha256.Length == 64 && string.Equals(sha256, actualSha, StringComparison.OrdinalIgnoreCase) && releaseSignature.Length > 0)
+            {
+                result = new ReleaseManifestDto
+                {
+                    Available = true,
+                    Version = version,
+                    Sha256 = actualSha,
+                    Size = size,
+                    ReleasedAt = releasedAt,
+                    Notes = notes,
+                    DownloadUrl = "/download-portable",
+                    HubDeviceId = _identity.DeviceId,
+                    // 中心身份签名把 flavor 一并签进去（与发版签名同规范串）
+                    Signature = _identity.SignReleaseManifest(version, actualSha, size, "self-contained"),
+                    ReleaseSignature = releaseSignature,
+                    ReleaseKeyFingerprint = fingerprint
+                };
+            }
+        }
+        catch
+        {
+            result = null;
+        }
+
+        lock (_releaseCacheLock)
+            _portableCache = (cacheKey, result);
+        return result;
+    }
+
     private static bool VerifyUserDeviceHeadersUnsafe(
         HubUserAccount user,
         string method,
@@ -1878,6 +1962,25 @@ public static class RegistryHubServerHost
             return (Encoding.UTF8.GetString(bytes), Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
         }
 
+        /// <summary>/api/update 里的便携版子清单（供 self-contained 安装使用）；老客户端不认识这个字段，直接忽略。</summary>
+        static object? PortablePayload(ReleaseManifestDto? m) =>
+            m is null ? null : new
+            {
+                ok = true,
+                available = m.Available,
+                version = m.Version,
+                sha256 = m.Sha256,
+                size = m.Size,
+                released_at = m.ReleasedAt,
+                notes = m.Notes,
+                download_url = m.DownloadUrl,
+                hubDeviceId = m.HubDeviceId,
+                signature = m.Signature,
+                releaseSignature = m.ReleaseSignature,
+                releaseKeyFingerprint = m.ReleaseKeyFingerprint,
+                flavor = "self-contained"
+            };
+
         bool GuardCidr(HttpContext ctx, out string clientIp)
         {
             clientIp = NetworkUtils.NormalizeIp(ctx.Connection.RemoteIpAddress?.ToString() ?? "127.0.0.1");
@@ -1975,7 +2078,9 @@ public static class RegistryHubServerHost
                 releaseSignature = release.ReleaseSignature,
                 releaseKeyFingerprint = release.ReleaseKeyFingerprint,
                 // 发布形态（第十轮 T9）：非空时已进 signature 的签名串，客户端须用 VerifyReleaseManifest(..., flavor) 验
-                flavor
+                flavor,
+                // 便携版（v1.2.28）：self-contained 安装按这一份更新；老客户端忽略该字段。没有便携版文件时为 null
+                portable = PortablePayload(store.GetPublishedPortableRelease(getConfig()))
             });
         });
 
@@ -2399,6 +2504,20 @@ public static class RegistryHubServerHost
             var pkg = store.ResolvePublishedPackagePath(getConfig());
             if (string.IsNullOrWhiteSpace(pkg) || !File.Exists(pkg))
                 return Results.Json(new { error = "package not available", hint = "中心尚未配置客户端安装包路径" }, statusCode: 404);
+            return Results.File(Path.GetFullPath(pkg), "application/zip", Path.GetFileName(pkg), enableRangeProcessing: true);
+        });
+
+        // 便携版更新包（v1.2.28）：与 /download 同样的来源限制，只是文件换成自带给运行时的那一份
+        app.MapGet("/download-portable", (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out _)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            // 只有「清单与实际文件一致、且带发版签名」时才给包（否则客户端拿到也验不过，等于白下载 92 MB）
+            if (store.GetPublishedPortableRelease(getConfig()) is null)
+                return Results.Json(new { error = "package not available", hint = "中心尚未发布便携版更新包" }, statusCode: 404);
+            var std = store.ResolvePublishedPackagePath(getConfig());
+            string? pkg = string.IsNullOrWhiteSpace(std) ? null : Path.Combine(Path.GetDirectoryName(std)!, RegistryHubStore.PortableZipFileName);
+            if (string.IsNullOrWhiteSpace(pkg) || !File.Exists(pkg))
+                return Results.Json(new { error = "package not available", hint = "中心尚未发布便携版更新包" }, statusCode: 404);
             return Results.File(Path.GetFullPath(pkg), "application/zip", Path.GetFileName(pkg), enableRangeProcessing: true);
         });
 

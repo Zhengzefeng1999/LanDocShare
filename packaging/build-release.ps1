@@ -30,8 +30,8 @@ if ($WithFlavor) {
 # ---- 版本号：三处必须一致（脚本字面量 / Directory.Build.props / AppConstants.Version）----
 # 踩过的坑（2026-11-29）：改完代码忘了升版本号，中心发布的版本号与已装机器相同，
 # 结果「已装机器永远看不到更新」，只能手工换包。这里硬拦：同一版本号不允许重新打包。
-$newVersion = "1.2.27"
-$manifestVersion = "1.2.27"
+$newVersion = "1.2.28"
+$manifestVersion = "1.2.28"
 if ($manifestVersion -ne $newVersion) { throw "脚本内部版本号不一致：`$newVersion=$newVersion，清单 version=$manifestVersion" }
 $propsText = Get-Content -LiteralPath (Join-Path $root "Directory.Build.props") -Raw
 $mProps = [regex]::Match($propsText, '<VersionPrefix>\s*([0-9]+\.[0-9]+\.[0-9]+)\s*</VersionPrefix>')
@@ -44,6 +44,24 @@ if ($mProps.Groups[1].Value -ne $newVersion -or $mConst.Groups[1].Value -ne $new
 }
 
 if ($SkipTests -and -not $Local) { throw "-SkipTests 只允许与 -Local 一起用：正式发布必须先跑完自动化测试。" }
+
+# 便携版（self-contained）更新包：与标准包同目录、文件名固定，中心 /api/update 的 portable 字段与 /download-portable 认这两个名字。
+# 文件不存在时中心只发标准包（便携版用户会看到「手动更新」提示），不会给一个客户端验不过的清单。
+function Publish-Portable-Package {
+    $srcZip = Join-Path $distDir "LanDocShare-portable-win-x64.zip"
+    if (-not (Test-Path $srcZip)) {
+        Write-Host "（distribution 里没有便携版包，这次不发便携版更新；需要的话先跑 build-release-portable.ps1）" -ForegroundColor Yellow
+        return
+    }
+    $dstZip = Join-Path $distDir "LanDocShare-portable.zip"
+    $srcManifest = Join-Path $distDir "latest-portable-portable.json"
+    $dstManifest = Join-Path $distDir "latest-portable.json"
+    Copy-Item -LiteralPath $srcZip -Destination "$dstZip.new" -Force
+    Copy-Item -LiteralPath $srcManifest -Destination "$dstManifest.new" -Force
+    Move-Item -LiteralPath "$dstZip.new" -Destination $dstZip -Force
+    Move-Item -LiteralPath "$dstManifest.new" -Destination $dstManifest -Force
+    Write-Host "已发布便携版更新包与清单（$dstZip）" -ForegroundColor Green
+}
 
 function Publish-Package([string]$zipSrc, [string]$manifestSrc) {
     New-Item -ItemType Directory -Force -Path $distDir | Out-Null
@@ -182,13 +200,13 @@ if ($NotesFile -and (Test-Path $NotesFile)) {
 } else {
     # 面向普通用户的更新说明：只写「这次修了什么、要不要动」，历史流水在 CHANGELOG.md
     $notes = @(
-        "修复：升级后在办公 Wi-Fi 上（没有登记固定 IP）的笔记本可能登录不上或被要求重新输入激活码",
-        "修复：联合检索里响应较慢的同事库会一直显示「未响应」",
-        "改进：联合检索的「未响应」会说明原因（响应超时 / 连接不上 / 拒绝访问 / 对方报错）"
+        "修复：工作台里点「立即更新并重启」没有任何反应（确认框被静默关掉了）",
+        "修复：便携版现在也能通过工作台一键更新（中心同时发布便携版更新包）",
+        "改进：更新失败的原因会留在弹窗里，不再只闪一下就消失"
     )
 }
 $manifest = @{
-    version = "1.2.27"
+    version = "1.2.28"
     file = "LanDocShare.zip"
     sha256 = $sha
     size = $size
@@ -230,6 +248,35 @@ if ($signExit -ne 0) {
 if ($LASTEXITCODE -ne 0) { throw "打包后自检失败（exit $LASTEXITCODE）：签名不正确，或 latest.json 与 LanDocShare.zip 不一致。正式发布目录未被改动。" }
 Write-Host "自检通过：清单签名有效，latest.json 与实际安装包一致" -ForegroundColor DarkGray
 
+# ---- 便携版清单（v1.2.28）：单独的 zip + 单独的清单，flavor = self-contained 且进签名串 ----
+$portableZip = Join-Path $distDir "LanDocShare-portable-win-x64.zip"
+if (Test-Path $portableZip) {
+    $pSha = (Get-FileHash -Path $portableZip -Algorithm SHA256).Hash.ToLower()
+    $pSize = (Get-Item $portableZip).Length
+    $pManifest = @{
+        version = "1.2.28"
+        file = "LanDocShare-portable.zip"
+        sha256 = $pSha
+        size = $pSize
+        flavor = "self-contained"
+        released_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
+        notes = $notes
+        platform = "windows-x64"
+    } | ConvertTo-Json -Depth 4
+    $pManifestPath = Join-Path $outDir "latest-portable.json"
+    [System.IO.File]::WriteAllText($pManifestPath, $pManifest, (New-Object System.Text.UTF8Encoding($true)))
+    $pSignArgs = @("--keydir", $KeyDir, "sign", $pManifestPath)
+    if ($KeyFile) { $pSignArgs += @("--key-file", $KeyFile) }
+    if ($AllowPlain) { $pSignArgs += "--allow-plain" }
+    & python $signTool @pSignArgs
+    if ($LASTEXITCODE -ne 0) { throw "便携版清单签名失败（exit $LASTEXITCODE），已中止打包！正式发布目录未被改动。" }
+    & python $signTool verify $pManifestPath --zip $portableZip
+    if ($LASTEXITCODE -ne 0) { throw "便携版清单自检失败（exit $LASTEXITCODE）：签名或包哈希不对。正式发布目录未被改动。" }
+    Copy-Item -LiteralPath $pManifestPath -Destination (Join-Path $distDir "latest-portable-portable.json") -Force
+    Write-Host "便携版清单已签名并自检通过（$pSha）" -ForegroundColor DarkGray
+}
+
 Publish-Package $zipPath $manifestPath
+Publish-Portable-Package
 Write-Host "发布完成: v$newVersion ($([Math]::Round($size / 1MB, 2)) MB, sha256=$sha)" -ForegroundColor Green
 Write-Host "暂存目录: $outDir" -ForegroundColor DarkGray

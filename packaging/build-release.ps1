@@ -31,8 +31,8 @@ if ($WithFlavor) {
 # ---- 版本号：三处必须一致（脚本字面量 / Directory.Build.props / AppConstants.Version）----
 # 踩过的坑（2026-11-29）：改完代码忘了升版本号，中心发布的版本号与已装机器相同，
 # 结果「已装机器永远看不到更新」，只能手工换包。这里硬拦：同一版本号不允许重新打包。
-$newVersion = "1.2.31"
-$manifestVersion = "1.2.31"
+$newVersion = "1.2.32"
+$manifestVersion = "1.2.32"
 if ($manifestVersion -ne $newVersion) { throw "脚本内部版本号不一致：`$newVersion=$newVersion，清单 version=$manifestVersion" }
 $propsText = Get-Content -LiteralPath (Join-Path $root "Directory.Build.props") -Raw
 $mProps = [regex]::Match($propsText, '<VersionPrefix>\s*([0-9]+\.[0-9]+\.[0-9]+)\s*</VersionPrefix>')
@@ -231,8 +231,9 @@ if ($NotesFile -and (Test-Path $NotesFile)) {
 } else {
     # 面向普通用户的更新说明：只写「这次修了什么、要不要动」，历史流水在 CHANGELOG.md
     $notes = @(
-        "修复：更新时拷贝的程序文件可能漏拷子目录（如 OCR 引擎、解密辅助工具），现在拷完会逐文件核对，对不上就重试或回滚",
-        "其余与 1.2.30 相同（单一包形态、便携版一键更新修复、校验失败提示实际/期望大小）"
+        "修复：点「立即更新」后升级完成又自动退回了旧版本。新版本其实已经正常启动，是更新程序最后一步的「确认新版本是否正常」被挡住了，",
+        "　　　　现在已修好。之前装的 1.2.30 / 1.2.31 直接点「立即更新」就能升上来，不用手动换包，账号、配置、知识库数据都不受影响。",
+        "其余与 1.2.31 相同（拷贝后逐文件核对、单一包形态、校验失败提示实际/期望大小）"
     )
 }
 $manifestTable = @{

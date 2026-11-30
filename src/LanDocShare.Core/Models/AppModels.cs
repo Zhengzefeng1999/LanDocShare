@@ -6,7 +6,7 @@ namespace LanDocShare.Core.Models;
 
 public static class AppConstants
 {
-    public const string Version = "1.2.31";
+    public const string Version = "1.2.32";
     public const int DefaultLibraryPort = 8766;
     public const int DefaultRegistryPort = 8767;
     public const int DefaultUdpDiscoveryPort = 48766;

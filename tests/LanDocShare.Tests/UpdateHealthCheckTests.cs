@@ -1,0 +1,51 @@
+// 1.2.32：点「立即更新」后新版本启动成功却被回滚（2026-11-30，GPU 台式 41.41 实测连回滚 5 次）。
+//
+// 根因：第十轮 P0-5 让 /api/health 对回环来源也要管理令牌，而更新脚本的健康检查是从本机、不带令牌来问的
+//      → 永远 403 {"error":"local request requires admin token"} → 永远判「新版本不健康」→ 回滚。
+//      事件查看器没有任何错误，.landoc-ready 显示新版本已正常写出监听地址。
+//
+// 服务端那半（回环 + 不带令牌 → 最小应答）的测试在 Round10ApiTests.Health_FromLoopback_*。
+// 这里固定脚本这半：新生成的更新脚本自己带令牌（双保险），且证书放行不再是会在工作线程上崩的脚本块。
+// 真机端到端在 41.41 上做（单元测试无法伪造「脚本自己启动的那个进程的 pid」）。
+using System.Reflection;
+using LanDocShare.Server;
+using Xunit;
+
+namespace LanDocShare.Tests;
+
+public class UpdateHealthCheckTests
+{
+    private const string NewLine = "\r\n";   // 脚本模板是 CRLF
+
+    private static string BuildScript(string appDir, string version = "9.9.9")
+    {
+        var m = typeof(UpdateService).GetMethod("BuildUpdaterScript",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        return (string)m.Invoke(null, [123456, Path.Combine(appDir, "u", "a.zip"), Path.Combine(appDir, "u", "staging"),
+            appDir, Path.Combine(appDir, "LanDocShare.exe"), Path.Combine(appDir, "u", "update.log"), Path.Combine(appDir, "u", "backup"),
+            version, (IReadOnlyList<int>)new List<int> { 18876 }, ""])!;
+    }
+
+    [Fact]
+    public void GeneratedUpdater_HealthCheck_SendsAdminToken_And_CertCallback_IsCompiledDelegate()
+    {
+        var script = BuildScript(Path.Combine(Path.GetTempPath(), "landoc-health-test"));
+
+        // 健康检查带令牌（主路径 + 回环探测两条都带）
+        Assert.Contains("node_identity.json", script);
+        Assert.Contains("$healthHeaders['X-LanDoc-Admin'] = $adminToken", script);
+        Assert.Contains("/api/health') -Headers $healthHeaders", script);
+        Assert.Contains("/api/health\" -Headers $healthHeaders", script);
+
+        // 证书放行：编译委托是主路径
+        Assert.Contains("[LanDocUpdate.Cert]::Accept", script);
+        Assert.Contains("updater-cert.cs", script);
+
+        // 委托源码随包，且内容确实是一个放行一切的 RemoteCertificateValidationCallback
+        var cs = Path.Combine(AppContext.BaseDirectory, "updater-cert.cs");
+        Assert.True(File.Exists(cs), "updater-cert.cs 应随包输出到 " + AppContext.BaseDirectory);
+        var src = File.ReadAllText(cs);
+        Assert.Contains("RemoteCertificateValidationCallback", src);
+        Assert.Contains("return true;", src);
+    }
+}

@@ -232,7 +232,16 @@ public static class LibraryServerBuilder
         app.MapGet("/api/health", async (HttpContext ctx) =>
         {
             var (ok, dec, ip, q) = await CheckReadAccessAsync(ctx);
-            if (!ok) return Results.Json(new { error = dec.Reason }, statusCode: dec.HttpStatus);
+            if (!ok)
+            {
+                // 本机回环、没带管理令牌：只回「活着 + 版本 + 进程号」，不带任何库信息。
+                // 这是更新脚本的健康检查（它从本机、不带令牌来问）。2026-11-30 实测：第十轮 P0-5 把这里一并拦成 403，
+                // 导致新版本启动成功却被判「不健康」而回滚（41.41 上连回滚 5 次）。
+                // doc_count 等仍然只给带令牌的库主，加固面不变。
+                if (NetworkUtils.IsLoopback(ip))
+                    return Results.Json(new { status = "online", service = "landoc", version = AppConstants.Version, pid = Environment.ProcessId });
+                return Results.Json(new { error = dec.Reason }, statusCode: dec.HttpStatus);
+            }
             var libs = GetAuthorizedLocalLibraries(ctx, q.GetValueOrDefault("lib", ""));
             int total = libs.Sum(x => x.Index.Stats(includeWithdrawn: dec.IsOwner));
             var primary = libs.FirstOrDefault().Index;

@@ -487,6 +487,56 @@ public sealed class Round10ApiTests
         Assert.Contains("frame-ancestors 'none'", info.Headers.GetValues("Content-Security-Policy").Single());
     }
 
+    // ------------------------------------------------------------------ 1.2.32：更新健康检查不该被 403 挡住
+
+    // 2026-11-30，GPU 台式 41.41 上点「立即更新」连回滚 5 次：新版本其实启动成功，
+    // 是更新脚本从本机、不带令牌查 /api/health → 403（第十轮 P0-5）→ 判「不健康」→ 回滚。
+    // 修法不是放开整个端点，而是：回环 + 不带令牌 → 只回「活着 + 版本 + 进程号」，不带任何库信息。
+    [Fact]
+    public async Task Health_FromLoopback_WithoutToken_ReturnsMinimalLiveness_WithoutLibraryInfo()
+    {
+        await using var h = await Harness.StartAsync();
+
+        using var resp = await h.NewClient(withToken: false).GetAsync("/api/health");
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        var root = doc.RootElement;
+        // 更新脚本据以判定的三个字段
+        Assert.Equal("landoc", root.GetProperty("service").GetString());
+        Assert.Equal(AppConstants.Version, root.GetProperty("version").GetString());
+        Assert.Equal(Environment.ProcessId, root.GetProperty("pid").GetInt32());
+        // 不泄露库信息
+        Assert.False(root.TryGetProperty("doc_count", out _), "不带令牌的本机请求不应拿到 doc_count");
+
+        // 带令牌仍是完整应答
+        using var full = JsonDocument.Parse(await h.NewClient(withToken: true).GetStringAsync("/api/health"));
+        Assert.True(full.RootElement.TryGetProperty("doc_count", out _));
+    }
+
+    // 回环 + 错误令牌：按第十轮设计是「不是库主、按普通访客走完整判定」，放不放行取决于围栏/花名册/IP 段，
+    // 与令牌无关。这里固定的是：无论放行与否，都绝不能拿到库主才有的信息。
+    [Fact]
+    public async Task Health_FromLoopback_WithWrongToken_Never_Exposes_Owner_Info()
+    {
+        await using var h = await Harness.StartAsync();
+        using var wrong = h.NewClient(withToken: false);
+        wrong.DefaultRequestHeaders.Add("X-LanDoc-Admin", "definitely-wrong");
+        using var r = await wrong.GetAsync("/api/health");
+        if (r.StatusCode != HttpStatusCode.OK) return;   // 被当访客拒掉，符合预期
+        using var doc = JsonDocument.Parse(await r.Content.ReadAsStringAsync());
+        Assert.False(doc.RootElement.TryGetProperty("doc_count", out _),
+            "带错误令牌的回环请求即使被当访客放行，也不应拿到 doc_count");
+        // 也不能读到仅本机库的内容
+        var search = await wrong.GetAsync("/api/search?q=%E6%B5%8B%E8%AF%95");
+        if (search.StatusCode == HttpStatusCode.OK)
+        {
+            using var sdoc = JsonDocument.Parse(await search.Content.ReadAsStringAsync());
+            var allLocalOnly = h.Host.Coordinator.GetAllLibraryStates().All(x => x.Profile.Scope != ShareScope.LocalOnly);
+            Assert.True(allLocalOnly || !sdoc.RootElement.ToString().Contains("LocalOnly"), "带错误令牌的回环请求不应读到仅本机库");
+        }
+    }
+
     // ------------------------------------------------------------------ T9：多库审计翻页
 
     [Fact]

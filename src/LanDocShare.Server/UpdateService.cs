@@ -616,12 +616,24 @@ public sealed class UpdateService
                 } catch { }
                 exit 1
             }
-            # 回环上的健康检查可能走 https（自签名证书）；PS 5.1 没有 -SkipCertificateCheck。
-            # 一开始就放行：此前放在备用探测分支里，主路径（读就绪文件里的地址）先发请求会白白失败一次（复审 R8）。
+            # 回环上的健康检查可能走 https（自签名证书）；PS 5.1 没有 -SkipCertificateCheck，只能用回调放行。
+            # 必须用编译好的 .NET 委托，不能用 PowerShell 脚本块 { $true }：.NET 在别的线程上回调它，
+            # 那个线程没有运行空间，回调会崩（表现为「基础连接已经关闭」；实测脚本块 0/20、委托 20/20）。
+            # 源码放在程序目录的 updater-cert.cs（随包发布）；找不到就用不含大括号的脚本块兜底。
             try {
+                [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+                $certSrcFile = Join-Path $appDir 'updater-cert.cs'
+                if (Test-Path -LiteralPath $certSrcFile) {
+                    if (-not ('LanDocUpdate.Cert' -as [type])) {
+                        Add-Type -TypeDefinition (Get-Content -LiteralPath $certSrcFile -Raw) -ErrorAction Stop
+                    }
+                    [System.Net.ServicePointManager]::ServerCertificateValidationCallback = [LanDocUpdate.Cert]::Accept
+                } else {
+                    [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+                }
+            } catch {
                 [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
-                [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
-            } catch { }
+            }
             $targetPid = {{pid}}
             $zipPath = '{{Esc(zipPath)}}'
             $staging = '{{Esc(stagingDir)}}'
@@ -806,6 +818,19 @@ public sealed class UpdateService
                 Restore-Previous "拷贝新版本文件失败"
             }
 
+            # 健康检查带本机管理令牌：从 1.2.26 起 /api/health 对回环来源也要令牌（第十轮 P0-5）。
+            # 不带的话永远 403，健康检查永远不过，启动成功的新版本会被回滚（2026-11-30 实测 41.41 回滚 5 次）。
+            $adminToken = ''
+            try {
+                $idFile = Join-Path $env:LOCALAPPDATA 'LanDocShare\node_identity.json'
+                if (Test-Path -LiteralPath $idFile) {
+                    $idJson = Get-Content -LiteralPath $idFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                    $adminToken = [string]$idJson.LocalAdminToken
+                }
+            } catch { }
+            $healthHeaders = @{}
+            if (-not [string]::IsNullOrWhiteSpace($adminToken)) { $healthHeaders['X-LanDoc-Admin'] = $adminToken }
+
             Write-Log "Files copied. Starting new version for health check..."
             # 关键顺序（复审第六轮 #1）：必须在 Start-Process 之前清理旧的就绪标记。
             # 原实现先启动、后清理，若新进程启动很快、已经写好标记（而端口又不在候选列表里），
@@ -846,7 +871,7 @@ public sealed class UpdateService
                         }
                         if ($info.version -eq $expectedVersion -and $info.url) {
                             try {
-                                $rj = Invoke-WebRequest -Uri ($info.url.TrimEnd('/') + '/api/health') -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
+                                $rj = Invoke-WebRequest -Uri ($info.url.TrimEnd('/') + '/api/health') -Headers $healthHeaders -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
                                 $jj = $rj.Content | ConvertFrom-Json
                                 # 同样核对进程号（新版本都会带 pid）：响应必须来自本次启动的进程，而不是同版本的其它实例
                                 if ($jj.pid -and "$($jj.pid)" -ne "$($script:startedPid)") { throw 'health answered by another process' }
@@ -860,11 +885,9 @@ public sealed class UpdateService
                     foreach ($scheme in @('http','https')) {
                         try {
                             if ($scheme -eq 'https') {
-                                # PS 5.1 没有 -SkipCertificateCheck，本机回环用委托放行
-                                [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
                                 [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
                             }
-                            $resp = Invoke-WebRequest -Uri "$($scheme)://127.0.0.1:$($p)/api/health" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+                            $resp = Invoke-WebRequest -Uri "$($scheme)://127.0.0.1:$($p)/api/health" -Headers $healthHeaders -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
                             if ($resp.StatusCode -ne 200) { continue }
                             $j = $resp.Content | ConvertFrom-Json
                             # 必须确认「响应确实来自本次启动的进程」：

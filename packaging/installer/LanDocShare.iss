@@ -318,6 +318,6 @@ begin
   DataDir := ExpandConstant('{localappdata}') + '\' + DataDirName;
   if gRemoveUserData and DirExists(DataDir) then
     DelTree(DataDir, True, True, True);
-  { 安装目录里只剩程序自己生成的零星文件（比如更新标记）时一并清掉；目录非空就原样保留 }
-  DelTree(ExpandConstant('{app}'), False, False, True);
+  { 安装目录里只剩程序自己生成的零星文件（比如更新标记）和空目录时一并清掉；目录里还有别的文件就原样保留 }
+  DelTree(ExpandConstant('{app}'), False, True, True);
 end;

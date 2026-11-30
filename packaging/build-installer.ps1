@@ -204,6 +204,8 @@ if ($fileEntries.Count -ne $payloadFiles.Count) { Fail "下载用 zip 的文件�
 #   · /TASKS="!desktopicon,!autostart" 取消两个默认勾选的任务（注意：/TASKS= 空值【不会】取消默认任务）
 #   · 桌面快捷方式受任务控制，取消了就不该出现；开始菜单项是产品固定行为，自检验证「装完有、卸载后没了」
 #   · skipifsilent 不启动程序；/DIR 指向全新的临时目录
+#   · 卸载前在临时安装目录的子目录里放一个无害的替身进程（ping.exe 复制成 LanDocShare.exe），
+#     用来真正走到「关闭安装目录里正在运行的实例」这段代码；它不在安装目录之外，不会碰到本机别的 LanDocShare
 #   · 装完先核对「没建桌面快捷方式、没改开机自启」，核对不过也照样卸载
 #   · finally 里兜底：卸载 + 把开机自启项和快捷方式恢复成自检前的样子
 #
@@ -227,6 +229,7 @@ if (-not $SkipSelfTest) {
     $uninstallRegPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\' + $uninstallKeyName
     $installed = $false
     $failure = $null
+    $dummy = $null
 
     function Get-TreeHashMap([string]$base) {
         $map = @{}
@@ -270,6 +273,14 @@ if (-not $SkipSelfTest) {
         if (-not $desktopLinkExistedBefore -and (Test-Path -LiteralPath $desktopLink)) { Fail '取消了「桌面快捷方式」任务，却建了桌面快捷方式。' }
         if (-not (Test-Path -LiteralPath $startLink)) { Fail '安装后开始菜单里没有 LanDocShare。' }
 
+        # 替身进程：安装目录的子目录里一个名为 LanDocShare.exe 的 ping。卸载程序应当先礼后兵把它关掉。
+        $dummyDir = Join-Path $testDir 'selftest-dummy'
+        New-Item -ItemType Directory -Force -Path $dummyDir | Out-Null
+        $dummyExe = Join-Path $dummyDir 'LanDocShare.exe'
+        Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\ping.exe') -Destination $dummyExe -Force
+        $dummy = Start-Process -FilePath $dummyExe -ArgumentList @('-n', '99999', '127.0.0.1') -WindowStyle Hidden -PassThru
+        Start-Sleep -Seconds 1
+        if ($dummy.HasExited) { Fail '替身进程没能启动，没法测「关闭正在运行的实例」。' }
         $uninstaller = Join-Path $testDir 'unins000.exe'
         if (-not (Test-Path -LiteralPath $uninstaller)) { Fail '安装目录里没有 unins000.exe。' }
         $uninstallProcess = Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -PassThru -Wait
@@ -281,6 +292,7 @@ if (-not $SkipSelfTest) {
             Fail ("卸载后安装目录还在：$testDir（残留：{0}）" -f ($leftovers -join ', '))
         }
         if (Get-ItemProperty -LiteralPath $uninstallRegPath -ErrorAction SilentlyContinue) { Fail '卸载后「应用和功能」里的条目还在。' }
+        if (-not $dummy.WaitForExit(15000)) { Fail '卸载程序没有关掉安装目录里正在运行的实例（替身进程还活着）。' }
         if ([string](Get-ItemProperty -LiteralPath $runRegPath -ErrorAction SilentlyContinue).'LanDocShare' -ne $runValueBefore) { Fail '卸载改动了开机自启项。' }
         if ((-not $desktopLinkExistedBefore) -and (Test-Path -LiteralPath $desktopLink)) { Fail '卸载后桌面快捷方式还在。' }
         if ((-not $startLinkExistedBefore) -and (Test-Path -LiteralPath $startLink)) { Fail '卸载后开始菜单项还在。' }
@@ -288,7 +300,7 @@ if (-not $SkipSelfTest) {
             if (-not $dataDirExistedBefore) { Fail '安装/卸载凭空建出了用户数据目录。' }
         }
         elseif ($dataDirExistedBefore) { Fail '静默卸载把用户数据目录删掉了（应当保留）。' }
-        Write-Host ("自检通过：{0} 个文件逐一比对一致；有开始菜单项、未建桌面快捷方式、未改开机自启；卸载后全部清干净，并保留了用户数据。" -f $expected.Count) -ForegroundColor DarkGray
+        Write-Host ("自检通过：{0} 个文件逐一比对一致；有开始菜单项、未建桌面快捷方式、未改开机自启；卸载时能关掉正在运行的实例，卸载后全部清干净，并保留了用户数据。" -f $expected.Count) -ForegroundColor DarkGray
     }
     catch {
         $failure = $_
@@ -301,6 +313,7 @@ if (-not $SkipSelfTest) {
                 try { Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait | Out-Null } catch { }
             }
         }
+        if ($dummy -and -not $dummy.HasExited) { Stop-Process -Id $dummy.Id -Force -ErrorAction SilentlyContinue }   # 替身进程兜底清掉
         Restore-Surroundings
     }
     if ($failure) {

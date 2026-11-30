@@ -1083,13 +1083,18 @@ public sealed class LibraryIndex : IDisposable
 
     public void UpdateProfile(LibraryProfile profile)
     {
-        lock (_writeLock)
+        // 只有「自建库换了源文件夹」才需要动数据库；其余情况只是换一个配置对象，直接赋值。
+        // 不能整体套写锁：挂载库的同步从头到尾占着这把锁，套进去会让「保存 / 新建知识库」
+        // 一直卡到同步结束（2026-11-30 用户实测）。引用赋值本身是原子的，扫描循环靠 ReferenceEquals 发现配置换了。
+        if (profile.Mode == LibraryMode.SourceFolders &&
+            !profile.SourceFolders.SequenceEqual(Profile.SourceFolders, StringComparer.OrdinalIgnoreCase))
         {
-            if (profile.Mode == LibraryMode.SourceFolders &&
-                !profile.SourceFolders.SequenceEqual(Profile.SourceFolders, StringComparer.OrdinalIgnoreCase))
+            lock (_writeLock)
+            {
                 WithdrawUnconfiguredSources(profile.SourceFolders);
-            Profile = profile;
+            }
         }
+        Profile = profile;
     }
 
     private void WithdrawUnconfiguredSources(IReadOnlyList<string> folders)

@@ -75,6 +75,8 @@ public sealed class LibraryIndexingCoordinator : IDisposable
     private readonly CancellationTokenSource _cts = new();
 
     private volatile bool _forceImmediateRun;
+    /// <summary>本轮扫描因为 Office 卡住而提前结束的原因（worker 循环用它改写「已完成」的提示，避免误报「已是最新」）。</summary>
+    private string? _passAbortedReason;
     private volatile bool _abortCurrentRun;
     private readonly object _watcherLock = new();
     private readonly object _reloadLock = new();
@@ -721,7 +723,12 @@ public sealed class LibraryIndexingCoordinator : IDisposable
 
                         if (forced)
                         {
-                            NotificationRequested?.Invoke(totalConverted > 0
+                            if (_passAbortedReason is not null)
+                            {
+                                NotificationRequested?.Invoke("索引更新提前结束：" + _passAbortedReason);
+                                _passAbortedReason = null;
+                            }
+                            else NotificationRequested?.Invoke(totalConverted > 0
                                 ? $"已完成索引更新：新增/更新 {totalConverted} 篇文档"
                                 : (_abortCurrentRun ? "已停止建库，已收录文档照常可查" : "知识库已是最新，没有待转换的新文档"));
                         }
@@ -827,10 +834,21 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                     idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, "password_protected");
                     ResetDeadComSessions(ref writerCom, ref pptCom, ref pdfCom);
                 }
-                catch (DocumentConversionTimeoutException)
+                catch (DocumentConversionTimeoutException ex)
                 {
-                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, "timeout");
+                    // 原因写清楚是哪一种（卡在弹窗 / 没响应 / 文档太大），不再只有一句「超过 120 秒」
+                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, $"timeout: {ex.Message}");
                     ResetDeadComSessions(ref writerCom, ref pptCom, ref pdfCom);
+                }
+                catch (OfficeComStuckException ex)
+                {
+                    // Office 实例附着在用户已开的 WPS / Word 上并且卡住了：杀不掉，后面每一篇都会白等一个超时。
+                    // 这一篇记失败并说明原因，本轮其余需要 Office 的文档先不碰（没记失败，下次扫描自动再试）。
+                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, ex.Message);
+                    _passAbortedReason = ex.Message;
+                    LastScanError = ex.Message;
+                    ResetDeadComSessions(ref writerCom, ref pptCom, ref pdfCom);
+                    break;
                 }
                 catch (OfficeComCrashedException)
                 {
@@ -945,7 +963,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             }
             var res = PdfAndOcrEngine.ExtractPdf(fullPath, cfg, pdfSession, ct);
             if (!string.IsNullOrEmpty(res.ErrorReason))
-                throw new InvalidOperationException(res.ErrorReason);
+                throw PdfAndOcrEngine.ToRejection(res.ErrorReason);   // 原因与细节原样进失败清单，不再被截成一个类型名
             return res.Text;
         }
 

@@ -10,6 +10,12 @@ namespace LanDocShare.Converters;
 public sealed class ConverterUnavailableException(string message) : Exception(message);
 public sealed class DocumentConversionTimeoutException(string message) : Exception(message);
 public sealed class PasswordProtectedDocumentException(string message) : Exception(message);
+/// <summary>
+/// Office 实例不是本程序启动的（附着在用户已打开的 WPS / Word 窗口上），而且已经卡住：结束不了它，
+/// 后面每一篇都会白等一个超时。协调器收到它后把当前这篇记失败，并提前结束本轮。
+/// Message 就是要写进失败清单的原因（office_stuck: …）。
+/// </summary>
+public sealed class OfficeComStuckException(string message) : Exception(message);
 /// <summary>Office/Acrobat 服务进程在调用中途崩溃或断开（RPC 服务器不可用）：会话已置为失效，下一次调用会自动重建实例。</summary>
 public sealed class OfficeComCrashedException(string message, Exception? inner = null) : Exception(message, inner);
 
@@ -140,8 +146,57 @@ public static class OfficeComHardening
 ///   超时/释放只结束这些 PID，绝不误关用户在扫描期间自己打开的 Word / PPT / Acrobat（复审第十轮 D-6）
 /// - 服务进程崩溃（COMException RPC 断开）→ 会话置失效，下一次调用抛 OfficeComCrashedException 由协调器重建
 /// </summary>
+/// <summary>
+/// 等 COM 调用完成时的判定规则（纯逻辑，便于单测）。每隔 <see cref="StaComSession.PollInterval"/> 评估一次。
+///   · 有弹窗、且这一拍 Office 没有在计算 → 卡在弹窗上。口令框算「带口令」；别的弹窗过了宽限期就判卡住，不再干等满超时。
+///     （Word / WPS 打开大文件时的进度框也是弹窗，但那时 CPU 在走，所以不误判。）
+///   · 到了超时：CPU 还在走 → 文档确实大，继续等到硬上限；CPU 没走 → 就是卡住了。
+///   · 硬上限到了还在算 → 放弃，原因写明是文档太大。
+/// </summary>
+public sealed class ComWaitPolicy
+{
+    public static readonly TimeSpan DialogGrace = TimeSpan.FromSeconds(15);
+    public static readonly TimeSpan HardCap = TimeSpan.FromMinutes(10);
+    /// <summary>超时不短于这个值的调用才算「文档转换」，才享受「还在算就延长」。</summary>
+    public static readonly TimeSpan MinTimeoutToExtend = TimeSpan.FromSeconds(30);
+
+    public enum Outcome { KeepWaiting, PasswordDialog, StuckDialog, Timeout, HardCapReached }
+
+    public sealed record Verdict(Outcome Outcome, string Message);
+
+    private static readonly string[] PasswordHints = ["密码", "口令", "password", "受保护"];
+
+    public Verdict Evaluate(TimeSpan timeout, TimeSpan elapsed, bool busy, string? dialogTitle)
+    {
+        if (dialogTitle is not null && !busy && elapsed >= DialogGrace)
+        {
+            if (IsPasswordTitle(dialogTitle))
+                return new Verdict(Outcome.PasswordDialog, "文档带有打开口令（检测到密码输入框）");
+            string shown = dialogTitle.Trim();
+            if (shown.Length == 0) shown = "无标题";
+            if (shown.Length > 60) shown = shown[..60] + "…";
+            return new Verdict(Outcome.StuckDialog, $"Office 卡在弹窗上（窗口标题「{shown}」）");
+        }
+        if (elapsed < timeout)
+            return new Verdict(Outcome.KeepWaiting, "");
+        // 「还在算就延长」只给文档转换用（超时至少 30 秒的调用）；退出 Office 之类的短等待到点就算了
+        bool extendable = timeout >= MinTimeoutToExtend;
+        if (busy && extendable && elapsed < HardCap)
+            return new Verdict(Outcome.KeepWaiting, "");
+        if (busy && extendable)
+            return new Verdict(Outcome.HardCapReached, $"文档很大，Office 一直在计算，但 {HardCap.TotalMinutes:F0} 分钟内仍没处理完");
+        return new Verdict(Outcome.Timeout, $"{timeout.TotalSeconds:F0} 秒内没有处理完（Office " + (busy ? "仍在计算" : "没有在计算") + "）");
+    }
+
+    public static bool IsPasswordTitle(string title)
+        => PasswordHints.Any(h => title.Contains(h, StringComparison.OrdinalIgnoreCase));
+}
+
 public sealed class StaComSession : IDisposable
 {
+    /// <summary>等待 COM 调用时的巡检间隔。</summary>
+    public static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(2);
+
     private static readonly Regex AsciiStart = new(@"^[A-Za-z0-9]", RegexOptions.Compiled);
     private static readonly Regex AsciiEnd = new(@"[A-Za-z0-9]$", RegexOptions.Compiled);
     private static readonly string[] PasswordDialogHints = ["密码", "口令", "password", "受保护"];
@@ -154,6 +209,10 @@ public sealed class StaComSession : IDisposable
     private volatile HashSet<int> _ownedPids = [];
     private dynamic? _app;
     private volatile bool _dead;
+    // 实例所在的进程与主窗口：不管这个进程是不是本会话启动的，都要能观察它在干什么（算力、弹窗）
+    private volatile int _instancePid;
+    private long _instanceMainHwnd;
+    private Dictionary<int, TimeSpan> _lastCpuSample = [];
     public int ProcessedCount { get; private set; }
 
     public StaComSession(string[] progIds, string[] processNames)
@@ -211,6 +270,11 @@ public sealed class StaComSession : IDisposable
                     // 安全加固必须在任何 Open 之前完成（宏禁用、不更新链接、不弹框）
                     OfficeComHardening.Apply(instance, IsPresentation);
                     _app = instance;
+                    if (TryGetInstanceWindow(instance, out long hwnd, out int instancePid))
+                    {
+                        _instanceMainHwnd = hwnd;
+                        _instancePid = instancePid;
+                    }
                     _ownedPids = ComputeOwnedProcessIds(instance);
                     return _app;
                 }
@@ -238,7 +302,11 @@ public sealed class StaComSession : IDisposable
     }
 
     private static bool TryGetWindowProcessId(object instance, out int pid)
+        => TryGetInstanceWindow(instance, out _, out pid);
+
+    private static bool TryGetInstanceWindow(object instance, out long hwnd, out int pid)
     {
+        hwnd = 0;
         pid = 0;
         try
         {
@@ -249,6 +317,7 @@ public sealed class StaComSession : IDisposable
             if (hwndValue == 0) return false;
             GetWindowThreadProcessId(new IntPtr(hwndValue), out uint p);
             if (p == 0) return false;
+            hwnd = hwndValue;
             pid = (int)p;
             return true;
         }
@@ -307,21 +376,31 @@ public sealed class StaComSession : IDisposable
         });
 
         ProcessedCount++;
+
+        // 带巡检的等待：每 2 秒看一眼 Office 进程在干什么（算力有没有在走、有没有弹窗），而不是只数够不够 timeout。
+        // 此前只数时间：卡在弹窗上的文档要白等满 120 秒；文档确实大、还在计算的到 120 秒又被一刀切。
+        var policy = new ComWaitPolicy();
+        var clock = Stopwatch.StartNew();
+        _lastCpuSample = [];
         bool finished;
-        try
+        bool cancelled = false;
+        var verdict = new ComWaitPolicy.Verdict(ComWaitPolicy.Outcome.Timeout, "");
+        while (true)
         {
-            finished = done.Wait(timeout, ct);
-        }
-        catch (OperationCanceledException)
-        {
-            finished = false;
+            try { finished = done.Wait(PollInterval, ct); }
+            catch (OperationCanceledException) { finished = false; cancelled = true; break; }
+            if (finished) break;
+
+            verdict = policy.Evaluate(timeout, clock.Elapsed, IsOfficeBusy(), FindBlockingDialogTitle());
+            if (verdict.Outcome == ComWaitPolicy.Outcome.KeepWaiting) continue;
+            break;
         }
 
         if (!finished)
         {
-            bool cancelled = ct.IsCancellationRequested;
             var owned = _ownedPids;
-            bool hasPwdBox = DetectModalPasswordDialog(owned);
+            // 「停止扫描」的旧路径：只看得到自己启动的进程里的口令框
+            bool hasPwdBox = cancelled ? DetectModalPasswordDialog(owned) : verdict.Outcome == ComWaitPolicy.Outcome.PasswordDialog;
             TerminateOwnedProcesses(owned);
             _dead = true;
             ReleaseApp();
@@ -329,13 +408,96 @@ public sealed class StaComSession : IDisposable
                 throw new OperationCanceledException("用户停止扫描，已放弃当前文档的 COM 转换", ct);
             if (hasPwdBox)
                 throw new PasswordProtectedDocumentException("文档带有打开口令（检测到密码输入框）");
-            throw new DocumentConversionTimeoutException($"单篇转换超过 {timeout.TotalSeconds:F0} 秒未完成");
+
+            // 实例不是本会话启动的（附着在用户已打开的 WPS / Word 上）：结束不了它，后面的文档也会一个个卡满超时
+            bool attachedToUserWindow = owned.Count == 0;
+            if (verdict.Outcome is ComWaitPolicy.Outcome.StuckDialog or ComWaitPolicy.Outcome.Timeout)
+            {
+                if (attachedToUserWindow)
+                    throw new OfficeComStuckException(
+                        "office_stuck: " + verdict.Message + "。这个 WPS/Word 窗口不是本程序启动的，没法强制结束，" +
+                        "本轮其余需要 Office 的文档先跳过——请关掉那个窗口后点「立即扫描更新索引」");
+                throw new DocumentConversionTimeoutException(verdict.Message + "，已结束这个 Office 进程");
+            }
+            throw new DocumentConversionTimeoutException(verdict.Message + (attachedToUserWindow ? "" : "，已结束这个 Office 进程"));
         }
 
         if (error is not null)
             throw error;
 
         return result!;
+    }
+
+    /// <summary>要观察的进程：本会话启动的 + 实例所在的（可能重合，也可能实例在用户已开的进程里）。</summary>
+    private HashSet<int> WatchedPids()
+    {
+        var set = new HashSet<int>(_ownedPids);
+        if (_instancePid > 0) set.Add(_instancePid);
+        return set;
+    }
+
+    /// <summary>这一巡检间隔里 Office 进程有没有在算（CPU 时间增加了）。取不到进程就当作没在算。</summary>
+    private bool IsOfficeBusy()
+    {
+        var pids = WatchedPids();
+        if (pids.Count == 0) return false;
+        var now = new Dictionary<int, TimeSpan>();
+        TimeSpan advanced = TimeSpan.Zero;
+        foreach (var pid in pids)
+        {
+            try
+            {
+                using var proc = Process.GetProcessById(pid);
+                now[pid] = proc.TotalProcessorTime;
+            }
+            catch { continue; }
+            if (_lastCpuSample.TryGetValue(pid, out var last))
+                advanced += now[pid] - last;
+        }
+        _lastCpuSample = now;
+        return advanced.TotalMilliseconds >= 40;   // 2 秒里至少算了 40 毫秒
+    }
+
+    /// <summary>
+    /// 找 Office 进程上「挡事的窗口」：可见的顶层窗口、不是主窗口，并且是标准对话框类 / Office 自己的对话框类，
+    /// 或者标题里有口令字样。返回它的标题；没有则返回 null。宿主窗口隐藏着的时候，任何可见顶层窗口都算。
+    /// </summary>
+    private string? FindBlockingDialogTitle()
+    {
+        var pids = WatchedPids();
+        if (pids.Count == 0) return null;
+        string? found = null;
+        try
+        {
+            var main = new IntPtr(_instanceMainHwnd);
+            // 自己启动的 Word / WPS 实例都是 Visible=false：它冒出可见窗口就说明有弹窗。
+            // 必须拿得到主窗口句柄才能这么判——Acrobat 的 COM 对象没有句柄，它的主窗口本来就一直可见，不能当成弹窗。
+            bool hostHidden = _ownedPids.Count > 0 && _instanceMainHwnd != 0;
+            EnumWindows((hwnd, _) =>
+            {
+                if (main != IntPtr.Zero && hwnd == main) return true;
+                GetWindowThreadProcessId(hwnd, out uint pid);
+                if (!pids.Contains((int)pid)) return true;
+                if (!IsWindowVisible(hwnd)) return true;
+
+                var clsBuf = new StringBuilder(64);
+                GetClassName(hwnd, clsBuf, clsBuf.Capacity);
+                var titleBuf = new StringBuilder(256);
+                GetWindowText(hwnd, titleBuf, titleBuf.Capacity);
+                var cls = clsBuf.ToString();
+                var title = titleBuf.ToString();
+
+                if (ComWaitPolicy.IsPasswordTitle(title) || hostHidden ||
+                    cls is "#32770" or "NUIDialog" or "bosa_sdm_msword" or "bosa_sdm_sdm" || cls.StartsWith("bosa_sdm", StringComparison.Ordinal))
+                {
+                    found = title;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+        }
+        catch { }
+        return found;
     }
 
     public string ExtractWordFlatOpcXml(string fullPath, TimeSpan timeout, CancellationToken ct = default)
@@ -620,6 +782,9 @@ public sealed class StaComSession : IDisposable
 
     [DllImport("user32.dll")]
     private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);

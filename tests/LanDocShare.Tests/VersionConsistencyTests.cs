@@ -54,10 +54,14 @@ public sealed class VersionConsistencyTests
         Assert.True(guard.Success, "build-release.ps1 缺少 $newVersion 变量（版本号防呆依赖它）");
         Assert.Equal(AppConstants.Version, guard.Groups[1].Value);
 
-        // 清单里的 version = "x.y.z"
-        var manifest = System.Text.RegularExpressions.Regex.Match(text, @"version\s*=\s*""([0-9]+\.[0-9]+\.[0-9]+)""");
-        Assert.True(manifest.Success, "build-release.ps1 缺少清单 version 字段");
-        Assert.Equal(AppConstants.Version, manifest.Groups[1].Value);
+        // $manifestVersion = "x.y.z"：两份清单的 version 都引用它（2026-11-30 起不再各写一份字面量，否则容易改漏）
+        var manifestVersion = System.Text.RegularExpressions.Regex.Match(text, @"\$manifestVersion\s*=\s*""([0-9]+\.[0-9]+\.[0-9]+)""");
+        Assert.True(manifestVersion.Success, "build-release.ps1 缺少 $manifestVersion 变量");
+        Assert.Equal(AppConstants.Version, manifestVersion.Groups[1].Value);
+        var manifestRefs = System.Text.RegularExpressions.Regex.Matches(text, @"version\s*=\s*\$manifestVersion");
+        Assert.True(manifestRefs.Count >= 2, "标准包清单和便携版清单的 version 都必须引用 $manifestVersion");
+        Assert.False(System.Text.RegularExpressions.Regex.IsMatch(text, @"version\s*=\s*""[0-9]+\.[0-9]+\.[0-9]+"""),
+            "清单里不允许再出现字面量版本号");
 
         // 防呆检查必须真的在脚本里（防止有人后来把它删掉）
         Assert.Contains("版本号未递增", text);
@@ -86,7 +90,14 @@ public class ReleaseCompatibilityTests
 
         // flavor 只能出现在显式开关后面
         Assert.Contains("[switch]$WithFlavor", text);
-        Assert.Contains("if ($WithFlavor) { $manifest[\"flavor\"] = \"fx-dependent\" }", text);
+        // 2026-11-30 修复（复审 R3）：原来是在清单转成 JSON 字符串之后才按哈希表赋值，带 -WithFlavor 一跑就崩。
+        // 现在 flavor 必须写在 ConvertTo-Json 之前，否则等于这个开关从没可用过。
+        Assert.Contains("if ($WithFlavor) { $manifestTable[\"flavor\"] = \"fx-dependent\" }", text);
+        int flavorWrite = text.IndexOf("$manifestTable[\"flavor\"]", StringComparison.Ordinal);
+        int toJson = text.IndexOf("$manifest = $manifestTable | ConvertTo-Json", StringComparison.Ordinal);
+        Assert.True(flavorWrite >= 0 && toJson >= 0 && flavorWrite < toJson,
+            "flavor 必须在清单转成 JSON 之前写进去，否则 -WithFlavor 一跑就崩");
+        Assert.DoesNotContain("$manifest[\"flavor\"]", text);
         // 不允许无条件写入（下面任意一条存在 = 老客户端升不了）
         Assert.DoesNotContain("flavor = \"fx-dependent\"", text);
         Assert.DoesNotContain("\"flavor\" = \"fx-dependent\"", text);

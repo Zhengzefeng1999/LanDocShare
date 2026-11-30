@@ -20,14 +20,32 @@ interface Props {
 
 const REASON_LABELS: Record<string, string> = {
   password_protected: '文档带打开口令（加密锁）',
-  no_office: '本机未检测到可用 WPS/Word COM',
-  no_reader: '透明加密 PDF 需安装 Adobe Acrobat',
-  no_ocr: '扫描件 PDF（本机缺少中文 OCR 包）',
+  no_office: '透明加密的 Office 文档需要 WPS 或 Word，本机未检测到',
+  no_reader: '透明加密的 PDF 读不了',
+  no_ocr: '扫描件 PDF（本机缺少中文 OCR 语言包）',
   no_text_layer: '空白或纯图形 PDF（无有效文字）',
-  timeout: '单篇解析超过 120 秒超时',
+  pdf_parse_failed: 'PDF 文字层读不出来',
+  ocr_render_failed: '扫描件 OCR 失败',
+  ocr_failed: '扫描件 OCR 失败',
+  timeout: 'Office 转换超时或卡住',
+  office_stuck: 'Office（WPS/Word）卡住了',
   unreadable: '源文件无法读取或为 0 字节',
   empty_text: '文档未提取出有效正文',
 };
+
+/**
+ * 失败原因多半是「原因码: 细节」：认得的原因码显示成一句人话，细节跟在后面；认不出的原样显示。
+ * 以前只做整串精确匹配，原因后面带一点说明就匹配不上，「超过 120 秒」这类标签也对不上实际情况。
+ */
+function describeFailureReason(reason: string | null | undefined): string {
+  const raw = String(reason ?? '');
+  const colon = raw.indexOf(': ');
+  const code = colon > 0 ? raw.slice(0, colon) : raw;
+  const detail = colon > 0 ? raw.slice(colon + 2).trim() : '';
+  const label = lookupOwn(REASON_LABELS, code, '');
+  if (!label) return raw;
+  return detail ? `${label}：${detail}` : label;
+}
 
 const SCOPE_LABELS: Record<'Department' | 'LocalOnly', string> = {
   LocalOnly: '仅本机自用',
@@ -483,7 +501,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                         <div className="min-w-0 flex-1">
                           <div className="truncate font-mono text-slate-800 dark:text-zinc-200">{f.relPath}</div>
                           <div className="text-amber-700 dark:text-amber-400">
-                            原因：{lookupOwn(REASON_LABELS, f.reason, f.reason)}（已试 {f.attempts} 次 · {f.lastTry}）
+                            原因：{describeFailureReason(f.reason)}（已试 {f.attempts} 次 · {f.lastTry}）
                           </div>
                         </div>
                         <div className="flex items-center gap-2">

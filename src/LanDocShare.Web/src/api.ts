@@ -159,6 +159,10 @@ export interface LibraryProgress {
   message: string;
   /** 这个库最近一次「一轮处理结束」的时刻（Unix 毫秒）。卡片「立即更新」点完后，界面等的就是它变新。 */
   scanDoneTick?: number;
+  /** 最近一次扫描/挂载同步的结果："ok" | "failed" | "cancelled"，空 = 还没跑过。 */
+  lastScanOutcome?: string;
+  /** 与 lastScanOutcome 配套的可读原因（失败时直接展示）。 */
+  lastScanMessage?: string;
 }
 
 export interface FailureRow {

@@ -93,15 +93,20 @@ public class ReleaseCompatibilityTests
         Assert.Contains("[switch]$WithFlavor", text);
         // 2026-11-30 修复（复审 R3）：原来是在清单转成 JSON 字符串之后才按哈希表赋值，带 -WithFlavor 一跑就崩。
         // 现在 flavor 必须写在 ConvertTo-Json 之前，否则等于这个开关从没可用过。
-        Assert.Contains("if ($WithFlavor) { $manifestTable[\"flavor\"] = \"fx-dependent\" }", text);
+        // P2-3：v1.2.30 起只发自带运行时的包，flavor 标记必须与实际构建形态一致（第 148 行 --self-contained true），
+        // 所以这条断言与「自包含构建」钉在一起，避免再把已经废弃的 fx-dependent 写回清单。
+        Assert.Contains("if ($WithFlavor) { $manifestTable[\"flavor\"] = \"self-contained\" }", text);
+        Assert.Contains("--self-contained true", text);
+        // 旧的错误字面量不允许再出现（注释里提到也一样会误导人，所以连注释也不允许）
+        Assert.DoesNotContain("fx-dependent", text);
         int flavorWrite = text.IndexOf("$manifestTable[\"flavor\"]", StringComparison.Ordinal);
         int toJson = text.IndexOf("$manifest = $manifestTable | ConvertTo-Json", StringComparison.Ordinal);
         Assert.True(flavorWrite >= 0 && toJson >= 0 && flavorWrite < toJson,
             "flavor 必须在清单转成 JSON 之前写进去，否则 -WithFlavor 一跑就崩");
         Assert.DoesNotContain("$manifest[\"flavor\"]", text);
         // 不允许无条件写入（下面任意一条存在 = 老客户端升不了）
-        Assert.DoesNotContain("flavor = \"fx-dependent\"", text);
-        Assert.DoesNotContain("\"flavor\" = \"fx-dependent\"", text);
+        Assert.DoesNotContain("flavor = \"self-contained\"", text);
+        Assert.DoesNotContain("\"flavor\" = \"self-contained\"", text);
         Assert.DoesNotContain("flavor = $", text);
     }
 

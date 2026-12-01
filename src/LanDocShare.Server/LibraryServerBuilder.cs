@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
@@ -1138,6 +1138,22 @@ public static class LibraryServerBuilder
         return false;
     }
 
+    /// <summary>
+    /// P2-1：解析请求要操作哪个库。
+    /// 显式给了 libId 就只能命中那一个（查无此库返回 null，调用方回 404）；
+    /// 只有完全没给 libId 时才退回「主库」。此前一律走 GetPrimaryOrById 的回落逻辑，
+    /// 前端拿着已删除库的 id 点「清理」会静默清理主库，是真正会删数据的误伤。
+    /// </summary>
+    private static LibraryIndex? ResolveTargetLibrary(LanDocRuntimeHost host, string? libId)
+    {
+        if (string.IsNullOrWhiteSpace(libId)) return host.Coordinator.GetPrimaryOrById();
+        foreach (var (profile, index, _) in host.Coordinator.GetAllLibraryStates())
+        {
+            if (profile.Id.Equals(libId!.Trim(), StringComparison.OrdinalIgnoreCase)) return index;
+        }
+        return null;
+    }
+
     private static void MapAdminRoutes(WebApplication app, LanDocRuntimeHost host, Func<HttpContext, bool> isAdmin)
     {
         app.MapGet("/api/v2/admin/dashboard", (HttpContext ctx) =>
@@ -1559,7 +1575,9 @@ public static class LibraryServerBuilder
             if (!HasJsonBody(ctx)) return JsonRequired();
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             var libId = doc.RootElement.TryGetProperty("libId", out var lp) ? lp.GetString() : null;
-            var target = host.Coordinator.GetPrimaryOrById(libId);
+            // P2-1：显式传了 libId 但查无此库 → 404。不能走 GetPrimaryOrById 的「回落主库」，
+            // 否则前端点了一张已经被删掉的卡片的「立即更新」，实际扫的是另一个库。
+            var target = ResolveTargetLibrary(host, libId);
             if (target is null) return Results.Json(new { ok = false, error = "没有这个知识库" }, statusCode: 404);
             host.Coordinator.ScanLibrary(target.Profile.Id);
             return Results.Json(new { ok = true });
@@ -1584,8 +1602,9 @@ public static class LibraryServerBuilder
             if (!HasJsonBody(ctx)) return JsonRequired();   // 复审第十轮 B-7
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             var libId = doc.RootElement.TryGetProperty("libId", out var p) ? p.GetString() : null;
-            var target = host.Coordinator.GetPrimaryOrById(libId);
-            if (target is null) return Results.Json(new { ok = false, removed = 0 });
+            var target = ResolveTargetLibrary(host, libId);
+            if (target is null)
+                return Results.Json(new { ok = false, removed = 0, error = "没有这个知识库" }, statusCode: 404);
             if (target.HasUnreachableSourceFolder(out string unreachable))
                 return Results.Json(new
                 {
@@ -1607,8 +1626,8 @@ public static class LibraryServerBuilder
             var action = root.TryGetProperty("action", out var ap) ? ap.GetString() ?? "retry" : "retry";
             var relPath = root.TryGetProperty("relPath", out var rp) ? rp.GetString() : null;
 
-            var target = host.Coordinator.GetPrimaryOrById(libId);
-            if (target is null) return Results.Json(new { ok = false });
+            var target = ResolveTargetLibrary(host, libId);
+            if (target is null) return Results.Json(new { ok = false, error = "没有这个知识库" }, statusCode: 404);
 
             if (action == "ignore" && !string.IsNullOrEmpty(relPath))
             {
@@ -1722,12 +1741,6 @@ public static class LibraryServerBuilder
                 try
                 {
                     host.ApplySettings(cfg);
-                    // 证书路径/口令变了：立刻按新配置重建中心监听（复审第五轮 #6）。
-                    // 复审第七轮 #4：不再要求「已有活动端口」——中心可能刚因证书错误停掉，
-                    // 此时用户只更正证书，也必须能从这次保存里恢复。
-                    if (host.Config.EnableHubServer)
-                        _ = host.EnsureHubStateAsync(true,
-                            host.ActiveHubPort ?? host.Config.HubPort, ctx.RequestAborted);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
@@ -1748,8 +1761,14 @@ public static class LibraryServerBuilder
 
                 host.Fence.RefreshNow();
                 host.Coordinator.ReloadLibraries();
-                if (patch.EnableHubServer.HasValue || patch.HubPort.HasValue)
-                    await host.EnsureHubStateAsync(cfg.EnableHubServer, cfg.HubPort);
+                // P1-17：中心监听的（重）启动必须在这一处【同步等待】完成。
+                // 此前有个 fire-and-forget 的 `_ = host.EnsureHubStateAsync(..., ctx.RequestAborted)`，
+                // 而下面只在「改了开关/端口」时才 await——只更正证书路径/口令时，
+                // 请求早就返回了、重启还在后台跑，host.HubError 永远是空的，前端于是拿到「保存成功、无警告」，
+                // 而中心其实没起来。同时用 CancellationToken.None：客户端断开不该把重启做一半。
+                if (cfg.EnableHubServer || patch.EnableHubServer.HasValue || patch.HubPort.HasValue ||
+                    patch.HubCertPath is not null || patch.HubCertPassword is not null)
+                    await host.EnsureHubStateAsync(cfg.EnableHubServer, cfg.HubPort, CancellationToken.None);
                 if (!string.IsNullOrWhiteSpace(host.HubError)) warnings.Add(host.HubError);
                 _ = host.Federation.SendHeartbeatOnceAsync();
 

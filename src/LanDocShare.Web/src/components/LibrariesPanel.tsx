@@ -118,11 +118,27 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     return src;
   };
 
+  // 探测 index.db 的请求序号 / AbortController：只认最后一次请求的响应，过期响应直接丢弃（P1-17）
+  const inspectSeqRef = React.useRef(0);
+  const inspectAbortRef = React.useRef<AbortController | null>(null);
+  React.useEffect(() => () => {
+    // 卸载后不再 setState：序号自增让在途响应全部作废，同时掐断请求
+    inspectSeqRef.current++;
+    try { inspectAbortRef.current?.abort(); } catch { /* 忽略 */ }
+    inspectAbortRef.current = null;
+  }, []);
+
   const inspectDbPath = async (dbPath: string, requestedFor?: string) => {
+    const seq = ++inspectSeqRef.current;
+    // 新的探测开始，旧的就没意义了
+    try { inspectAbortRef.current?.abort(); } catch { /* 忽略 */ }
+    inspectAbortRef.current = null;
     if (!dbPath.trim()) {
       setDbInspect(null);
       return;
     }
+    const ac = new AbortController();
+    inspectAbortRef.current = ac;
     try {
       const res = await apiFetch<{
         ok: boolean;
@@ -133,7 +149,9 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
       }>('/api/v2/admin/inspect-index-db', {
         method: 'POST',
         body: JSON.stringify({ dbPath }),
+        signal: ac.signal,
       });
+      if (seq !== inspectSeqRef.current) return;
       // 探测是异步的，期间用户可能又换了库：丢弃过期响应，避免把旧库的 markdown 目录写进新库
       if (requestedFor !== undefined) {
         let stale = false;
@@ -147,6 +165,8 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
       if (res.ok && res.detectedMarkdownDir) {
         setEditing((prev) => {
           if (!prev) return null;
+          // 响应回来时库可能已经换了：不在同一个库上就不改（P1-17）
+          if (requestedFor !== undefined && prev.mountedIndexDbPath !== requestedFor) return prev;
           // 用户手工填过就尊重用户的选择，只有空值或上一次自动填的才覆盖
           const cur = prev.mountedMarkdownDir;
           if (cur && cur !== autoFilledMdDirRef.current) return prev;
@@ -155,6 +175,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
         });
       }
     } catch (err: any) {
+      if (seq !== inspectSeqRef.current) return;
       setDbInspect({ count: 0, hint: '', error: err.message });
     }
   };
@@ -252,11 +273,22 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
         return;
       }
       const running = p.phase === 'converting';
-      const done = (p.scanDoneTick ?? 0) > w.beforeDone && !running;
+      const finished = (p.scanDoneTick ?? 0) > w.beforeDone && !running;
       const elapsed = Date.now() - w.startedAt;
-      if (done || elapsed > 10 * 60 * 1000) {
+      if (finished || elapsed > 10 * 60 * 1000) {
         const gained = Math.max(0, (p.visibleDocs ?? 0) - w.beforeVisible);
-        finishWatch(done
+        // P2-2：后端现在把「这一轮成没成」一起透传过来。以前只看时间戳变新，
+        // 挂载源读不出来（共享盘掉线、目录权限被改）时时间戳照样变新，卡片就误报「已完成更新」。
+        const outcome = p.lastScanOutcome ?? '';
+        if (finished && outcome === 'failed') {
+          finishWatch('「' + w.name + '」更新失败：' + (p.lastScanMessage || '源目录或索引不可访问，请检查后重试'));
+          return;
+        }
+        if (finished && outcome === 'cancelled') {
+          finishWatch('「' + w.name + '」更新已取消' + (p.lastScanMessage ? '：' + p.lastScanMessage : ''));
+          return;
+        }
+        finishWatch(finished
           ? '「' + w.name + '」已完成更新' + (gained > 0 ? '：新增/更新 ' + gained + ' 篇' : '，没有待处理的新文档')
           : '「' + w.name + '」更新还没结束（文档多时会久一些），可以稍后看这张卡片的状态');
       }

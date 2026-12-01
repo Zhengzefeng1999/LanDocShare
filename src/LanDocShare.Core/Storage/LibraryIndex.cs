@@ -1,4 +1,4 @@
-using System.Buffers.Binary;
+﻿using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
@@ -70,6 +70,20 @@ public sealed class LibraryIndex : IDisposable
     public bool NeedsInitialMountSync { get; private set; }
     public string MountStatusNote { get; private set; } = "";
 
+    /// <summary>
+    /// 这个库最近一次扫描 / 挂载同步的结果（P2-2）："ok" | "failed" | "cancelled"，空 = 还没跑过。
+    /// 此前界面只认 scanDoneTick 变新，挂载源读取失败时时间戳同样会变新，卡片就误报「已完成更新」。
+    /// </summary>
+    public string LastScanOutcome { get; private set; } = "";
+    /// <summary>与 <see cref="LastScanOutcome"/> 配套的、可以直接展示给用户的原因。</summary>
+    public string LastScanMessage { get; private set; } = "";
+
+    public void SetScanOutcome(string outcome, string message)
+    {
+        LastScanOutcome = outcome ?? "";
+        LastScanMessage = message ?? "";
+    }
+
     private readonly string _adminDbPath;
     private readonly object _writeLock = new();
     private readonly ConcurrentDictionary<(string Query, string Dir, int Limit, bool Withdrawn, string Ext, bool StrictAnd, long Version),
@@ -100,6 +114,21 @@ public sealed class LibraryIndex : IDisposable
             var srcParent = Path.GetDirectoryName(Path.GetFullPath(profile.MountedIndexDbPath))?.TrimEnd('\\', '/') ?? "";
             var curFull = Path.GetFullPath(baseDataDir).TrimEnd('\\', '/');
             if (srcParent.Equals(curFull, StringComparison.OrdinalIgnoreCase))
+                baseDataDir = WorkspaceConfig.DefaultLibraryDir(profile.Name);
+        }
+        // P1-15：纯 Markdown 挂载（没有 index.db）同样不能把 DataDir 落进被挂载的 Markdown 目录里。
+        // 否则旁路库、logs、access_log.jsonl 会写进别人的共享目录：既污染对方的库，
+        // 又会让下一次同步把自己产出的文件当成文档索引进来。
+        if (profile.Mode == LibraryMode.MountedIndex && !string.IsNullOrWhiteSpace(profile.MountedMarkdownDir))
+        {
+            string curFull = "", mdFull = "";
+            try
+            {
+                curFull = Path.GetFullPath(baseDataDir).TrimEnd('\\', '/');
+                mdFull = Path.GetFullPath(profile.MountedMarkdownDir.Trim()).TrimEnd('\\', '/');
+            }
+            catch { }
+            if (curFull.Length > 0 && curFull.Equals(mdFull, StringComparison.OrdinalIgnoreCase))
                 baseDataDir = WorkspaceConfig.DefaultLibraryDir(profile.Name);
         }
         Directory.CreateDirectory(baseDataDir);
@@ -325,12 +354,36 @@ public sealed class LibraryIndex : IDisposable
         }
     }
 
+    /// <summary>
+    /// 挂载库同步结果分类（P2-2）：成功 ok；被用户「停止扫描」/ 宿主退出 cancelled；
+    /// 源目录掉线、index.db 读不动、磁盘满等失败 failed。调用方（协调器）据此上报给界面，
+    /// 不再用「时间戳变了」当成「更新成功」。
+    /// </summary>
+    public enum MountSyncOutcome { Ok, Failed, Cancelled }
+
+    /// <param name="onProgress">进度回调。</param>
+    /// <param name="force">true = 整库重读正文（手动「立即刷新」）；false = 只做增量。</param>
+    /// <param name="ct">取消令牌（用户点「停止扫描」）。</param>
     /// <param name="userInitiated">用户明确点的更新：不受「刚同步过就跳过」的节流（节流是给文件事件和定时轮询用的）。</param>
     public int RefreshMountedLibrary(Action<int, int, string>? onProgress = null, bool force = true,
         CancellationToken ct = default, bool userInitiated = false)
+        => RefreshMountedLibraryCore(onProgress, force, ct, userInitiated, out _);
+
+    /// <summary>同 <see cref="RefreshMountedLibrary"/>，但把本次结果（成功/失败/取消）一并返回，供界面准确提示。</summary>
+    public int RefreshMountedLibraryWithOutcome(Action<int, int, string>? onProgress, bool force,
+        CancellationToken ct, bool userInitiated, out MountSyncOutcome outcome)
+        => RefreshMountedLibraryCore(onProgress, force, ct, userInitiated, out outcome);
+
+    private int RefreshMountedLibraryCore(Action<int, int, string>? onProgress, bool force,
+        CancellationToken ct, bool userInitiated, out MountSyncOutcome outcome)
     {
+        outcome = MountSyncOutcome.Ok;
         if (Profile.Mode != LibraryMode.MountedIndex || _disposed) return 0;
-        if (IsReadOnlyDirectTrigramMount) return Stats(includeWithdrawn: true);
+        if (IsReadOnlyDirectTrigramMount)
+        {
+            outcome = MountSyncOutcome.Ok;
+            return Stats(includeWithdrawn: true);
+        }
         lock (_writeLock)
         {
             if (_disposed) return 0;
@@ -356,6 +409,8 @@ public sealed class LibraryIndex : IDisposable
                 MountStatusNote = string.IsNullOrEmpty(extDb)
                     ? $"Markdown 目录直挂（已索引 {count} 篇）"
                     : $"无损旁路挂载（已就绪 {count} 篇，原 index.db 保持只读）";
+                outcome = MountSyncOutcome.Ok;
+                SetScanOutcome("ok", MountStatusNote);
                 return count;
             }
             catch (OperationCanceledException)
@@ -378,17 +433,26 @@ public sealed class LibraryIndex : IDisposable
                 {
                     MountStatusNote = $"本次首次同步已停止：库内容尚未就绪（{whyNot}），请点「立即刷新」重新开始";
                 }
+                outcome = MountSyncOutcome.Cancelled;
+                SetScanOutcome("cancelled", MountStatusNote);
                 throw;
             }
             catch (Exception ex) when (ex is IOException or SqliteException or InvalidDataException or UnauthorizedAccessException)
             {
                 _mountedSnapshotReady = false;
                 NeedsInitialMountSync = true;
-                MountStatusNote = "无法校验挂载来源，已暂停此库检索，请检查索引和目录是否可访问。";
+                var reason = $"无法校验挂载来源（{ex.GetType().Name}：{TrimForNote(ex.Message)}），已暂停此库检索，请检查索引和目录是否可访问。";
+                MountStatusNote = reason;
+                // P2-2：源目录掉线 / index.db 读不动时，时间戳同样会变新，卡片不能因此报「已完成更新」
+                outcome = MountSyncOutcome.Failed;
+                SetScanOutcome("failed", reason);
                 return 0;
             }
         }
     }
+
+    private static string TrimForNote(string? message)
+        => string.IsNullOrWhiteSpace(message) ? "" : (message.Length <= 120 ? message.Replace('\n', ' ') : message[..120].Replace('\n', ' ') + "…");
 
     /// <summary>
     /// Markdown 目录签名：按「相对路径 | 大小 | 修改时间」逐文件参与滚动哈希。
@@ -404,7 +468,9 @@ public sealed class LibraryIndex : IDisposable
         {
             var fullRoot = Path.GetFullPath(mdDir);
             var sb = new StringBuilder();
-            foreach (var f in Directory.EnumerateFiles(fullRoot, "*.md", SearchOption.AllDirectories)
+            // P1-15：不跟随目录联接（此前用 SearchOption.AllDirectories，链接指向的别处目录也会参与签名，
+            // 既拖慢速度，又让“签名变了”代表不了自己的库内容变了）。
+            foreach (var f in EnumerateMarkdownFilesWithoutLinks(fullRoot)
                                       .OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
             {
                 var fi = new FileInfo(f);
@@ -921,9 +987,14 @@ public sealed class LibraryIndex : IDisposable
             while (r.Read()) known[r.GetString(0)] = (r.GetInt64(1), r.GetDouble(2));
         }
 
+        // P1-10：这次没能枚举到的子目录。共享盘短暂掉线、别人把某个子目录权限改了、
+        // 同步工具正在搬文件，都会让枚举失败。以前失败的那个子目录直接 continue，
+        // 于是它下面的旧记录全落进 obsolete，被 DeleteObsoleteMountedDocuments 静默删掉——
+        // 正文没了，卡片上却一切正常。现在把不可达目录收集起来，只删除「不属于任何不可达目录」的旧记录。
+        var unreachableDirs = new List<string>();
         using var tx = dst.BeginTransaction();
         int seen = 0;
-        foreach (var file in EnumerateMarkdownFilesWithoutLinks(fullRoot))
+        foreach (var file in EnumerateMarkdownFilesWithoutLinks(fullRoot, unreachableDirs))
         {
             // 纯 Markdown 分支也要能「停止扫描」（复审第六轮 #2 / 第七轮 #3）
             ct.ThrowIfCancellationRequested();
@@ -949,8 +1020,24 @@ public sealed class LibraryIndex : IDisposable
             UpsertInternal(dst, rel, stem, string.IsNullOrEmpty(innerExt) ? "md" : innerExt, "", info.Length, mtime, body, CountTablesFast(body), null, tx);
         }
         ct.ThrowIfCancellationRequested();   // 提交前再确认一次
-        DeleteObsoleteMountedDocuments(dst, tx, known.Keys);
+        // 不可达子目录里的旧记录不删：它们只是这一轮没看到，不代表源文件没了
+        DeleteObsoleteMountedDocuments(dst, tx, FilterObsoleteOutsideUnreachable(fullRoot, known.Keys, unreachableDirs));
         tx.Commit();
+    }
+
+    /// <summary>
+    /// P1-10：从「本轮没在盘上看到的旧记录」里，排除掉落在不可达子目录下的那些。
+    /// 共享盘短暂掉线、别人的子目录权限被改，都会让枚举失败；那些记录只是这次没看到，不是被删了。
+    /// 以前直接全删，索引和正文就静默丢了（卡片上还一切正常）。
+    /// </summary>
+    public static List<string> FilterObsoleteOutsideUnreachable(string fullRoot, IEnumerable<string> obsoleteRels,
+        IReadOnlyCollection<string>? unreachableDirs)
+    {
+        var list = obsoleteRels as IList<string> ?? obsoleteRels.ToList();
+        if (unreachableDirs is null || unreachableDirs.Count == 0) return list as List<string> ?? list.ToList();
+        return list
+            .Where(rel => !IsUnderAnyOf(Path.Combine(fullRoot, rel.Replace('/', Path.DirectorySeparatorChar)), unreachableDirs))
+            .ToList();
     }
 
     private static void DeleteObsoleteMountedDocuments(SqliteConnection connection, SqliteTransaction transaction, IEnumerable<string> obsolete)
@@ -1381,7 +1468,12 @@ public sealed class LibraryIndex : IDisposable
                     if (!IsConfiguredSource(source, Profile.SourceFolders))
                         ExecuteNonQuery(conn, tx, "DELETE FROM failures WHERE rel_path = $r", ("$r", fRel));
                     else if (!currentScannedRels.Contains(fRel))
-                        ExecuteNonQuery(conn, tx, "UPDATE failures SET source_missing = 1 WHERE rel_path = $r", ("$r", fRel));
+                    {
+                        // P1-10：与 documents 一致——落在这次没能枚举到的目录里的失败记录也不能判缺失，
+                        // 否则“清理缺失源”会把这些文件从失败清单里一并抹掉，盘恢复后也看不到真正的原因。
+                        if (!SourceInUnreachable(source, unreachableDirs))
+                            ExecuteNonQuery(conn, tx, "UPDATE failures SET source_missing = 1 WHERE rel_path = $r", ("$r", fRel));
+                    }
                 }
             }
             tx.Commit();
@@ -1414,6 +1506,14 @@ public sealed class LibraryIndex : IDisposable
             }
         }
         return false;
+    }
+
+    /// <summary>P1-10：有一条失败记录位于「这次没能枚举到的目录」里吗？是则本轮不改它的 source_missing。</summary>
+    private static bool SourceInUnreachable(string? sourcePath, IReadOnlyCollection<string>? unreachableDirs)
+    {
+        if (unreachableDirs is null || unreachableDirs.Count == 0) return false;
+        if (string.IsNullOrWhiteSpace(sourcePath)) return false;
+        return IsUnderAnyOf(sourcePath!, unreachableDirs);
     }
 
     private static bool IsUnderAnyOf(string fullPath, IEnumerable<string> dirs)
@@ -1526,7 +1626,11 @@ public sealed class LibraryIndex : IDisposable
         if (!CanReadDocuments) return 0;
         using var conn = OpenPrimaryConnection(readOnly: true);
         var cols = GetColumns(conn, "documents");
-        var where = (!includeWithdrawn && cols.Contains("withdrawn")) ? " WHERE withdrawn = 0" : "";
+        var conds = new List<string>();
+        if (!includeWithdrawn && cols.Contains("withdrawn")) conds.Add("withdrawn = 0");
+        var tableFilter = DirectMountTableFilterSql(cols).Replace("documents.", "");
+        if (tableFilter.Length > 0) conds.Add(tableFilter.Substring(tableFilter.IndexOf("NOT", StringComparison.Ordinal)));
+        var where = conds.Count == 0 ? "" : " WHERE " + string.Join(" AND ", conds);
         return Convert.ToInt32(ExecuteScalar(conn, $"SELECT COUNT(*) FROM documents{where}") ?? 0);
     }
 
@@ -1796,6 +1900,7 @@ public sealed class LibraryIndex : IDisposable
         if (!includeWithdrawn && hasWithdrawn)
             sbWhere.Append(" AND documents.withdrawn = 0");
         AddExtensionFilter(cmd, sbWhere, extension);
+        sbWhere.Append(DirectMountTableFilterSql(cols));   // P1-15：直连挂载时统一过滤表格类文件
 
         string wCol = hasWithdrawn ? "documents.withdrawn" : "0";
         string tcCol = hasTableCount ? "documents.table_count" : "-1";
@@ -1872,6 +1977,7 @@ public sealed class LibraryIndex : IDisposable
             if (!includeWithdrawn && hasWithdrawn)
                 sbWhere.Append(" AND documents.withdrawn = 0");
             AddExtensionFilter(cmd, sbWhere, extension);
+            sbWhere.Append(DirectMountTableFilterSql(cols));   // P1-15：直连挂载时统一过滤表格类文件
 
             string wCol = hasWithdrawn ? "documents.withdrawn" : "0";
             string tcCol = hasTableCount ? "documents.table_count" : "-1";
@@ -2024,6 +2130,7 @@ public sealed class LibraryIndex : IDisposable
         if (!includeWithdrawn && hasWithdrawn)
             where.Append(" AND documents.withdrawn = 0");
         AddExtensionFilter(cmd, where, extension);
+        where.Append(DirectMountTableFilterSql(cols));   // P1-15：直连挂载时统一过滤表格类文件
 
         string wCol = hasWithdrawn ? "documents.withdrawn" : "0";
         string tcCol = hasTableCount ? "documents.table_count" : "-1";
@@ -2079,6 +2186,29 @@ public sealed class LibraryIndex : IDisposable
         where.Append(" AND ltrim(lower(documents.ext), '.') = $ext");
         cmd.Parameters.AddWithValue("$ext", extension);
     }
+
+    /// <summary>
+    /// P1-15：直连 trigram 挂载（原样只读别人已有的 index.db）时，我们并不接管对方的建库流程；
+    /// 对方库里若把 .xls/.xlsx/.csv/.et 也收了下来，就必须在**所有**检索出口统一滤掉——
+    /// 已发布的安全红线是「不索引独立表格文件」，不能因为走了「直接挂载」就破例。
+    /// </summary>
+    private string DirectMountTableFilterSql(HashSet<string> cols)
+    {
+        if (!IsReadOnlyDirectTrigramMount) return "";
+        var clauses = new List<string>();
+        foreach (var ext in AppConstants.SkippedTableExtensions)
+            clauses.Add($"ltrim(lower(COALESCE(documents.ext,'')), '.') = '{ext.TrimStart('.')}'");
+        if (cols.Contains("source_path"))
+        {
+            foreach (var ext in AppConstants.SkippedTableExtensions)
+                clauses.Add($"lower(COALESCE(documents.source_path,'')) LIKE '%{ext}'");
+        }
+        return clauses.Count == 0 ? "" : " AND NOT (" + string.Join(" OR ", clauses) + ")";
+    }
+
+    /// <summary>P1-15：直连 trigram 挂载时，ext 本身就是表格类（.\.xls 等）直接当不允许。</summary>
+    private bool IsSkippedTableExtFilter(string rawExtOrInnerExt)
+        => IsReadOnlyDirectTrigramMount && AppConstants.SkippedTableExtensions.Contains("." + rawExtOrInnerExt.Trim().TrimStart('.'));
 
     /// <summary>
     /// 同篇多处命中窗口抽取（最多 3 处不重叠高密度窗口，严格总长度封顶防拼凑全文，且支持 GIS / HEC-RAS 全大写高亮）
@@ -2178,9 +2308,10 @@ public sealed class LibraryIndex : IDisposable
         var needle = string.IsNullOrEmpty(prefix) ? "" : prefix + "/";
 
         using var cmd = conn.CreateCommand();
-        var where = "instr(rel_path, $needle) = 1";
+        var where = "instr(documents.rel_path, $needle) = 1";
         if (!includeWithdrawn && cols.Contains("withdrawn"))
-            where += " AND withdrawn = 0";
+            where += " AND documents.withdrawn = 0";
+        where += DirectMountTableFilterSql(cols);   // P1-15：直连挂载时表格类不进目录树计数
         cmd.CommandText = $"SELECT rel_path FROM documents WHERE {where}";
         cmd.Parameters.AddWithValue("$needle", needle);
 
@@ -2218,8 +2349,9 @@ public sealed class LibraryIndex : IDisposable
         var needle = string.IsNullOrEmpty(prefix) ? "" : prefix + "/";
         int subStart = string.IsNullOrEmpty(prefix) ? 1 : prefix.Length + 2;
 
-        var cond = "instr(rel_path, $needle) = 1 AND instr(substr(rel_path, $sub), '/') = 0";
-        if (!includeWithdrawn && hasW) cond += " AND withdrawn = 0";
+        var cond = "instr(documents.rel_path, $needle) = 1 AND instr(substr(documents.rel_path, $sub), '/') = 0";
+        if (!includeWithdrawn && hasW) cond += " AND documents.withdrawn = 0";
+        cond += DirectMountTableFilterSql(cols);   // P1-15：直连挂载时表格类不列出
 
         using var cmd = conn.CreateCommand();
         cmd.CommandText = $"""
@@ -2252,8 +2384,9 @@ public sealed class LibraryIndex : IDisposable
         bool hasTc = cols.Contains("table_count");
         bool hasIdx = cols.Contains("indexed_at");
 
-        var cond = (!includeWithdrawn && hasW) ? "withdrawn = 0" : "1=1";
-        var order = hasIdx ? "COALESCE(indexed_at, '') DESC, rowid DESC" : "rowid DESC";
+        var cond = (!includeWithdrawn && hasW) ? "documents.withdrawn = 0" : "1=1";
+        cond += DirectMountTableFilterSql(cols);   // P1-15：直连挂载时表格类不进最近列表
+        var order = hasIdx ? "COALESCE(documents.indexed_at, '') DESC, documents.rowid DESC" : "documents.rowid DESC";
 
         using var cmd = conn.CreateCommand();
         cmd.CommandText = $"""
@@ -2279,12 +2412,20 @@ public sealed class LibraryIndex : IDisposable
         if (!CanReadDocuments) return null;
         var cleanRel = NormalizeRelPath(relPath);
         if (string.IsNullOrEmpty(cleanRel)) return null;
+        // P1-15：取表只对 Markdown 正文做——非 .md 的记录（含别人库里混进来的 .xls/.csv 等表格、
+        // 或恶意 index.db 里指向任意文本文件的 rel_path）一律不解析。
+        // 调用方漏写 .md 时这里补上再判断（与下面 matchedRel 的兜底一致）。
+        var relForCheck = cleanRel.EndsWith(".md", StringComparison.OrdinalIgnoreCase) ? cleanRel : cleanRel + ".md";
+        if (!relForCheck.EndsWith(".md", StringComparison.OrdinalIgnoreCase)) return null;
+        var innerExt = Path.GetExtension(Path.GetFileNameWithoutExtension(relForCheck));
+        if (AppConstants.SkippedTableExtensions.Contains(innerExt)) return null;
 
         using var conn = OpenPrimaryConnection(readOnly: true);
         var cols = GetColumns(conn, "documents");
         var cond = (!includeWithdrawn && cols.Contains("withdrawn"))
             ? "rel_path = $r AND withdrawn = 0"
             : "rel_path = $r";
+        cond += DirectMountTableFilterSql(cols);   // P1-15：直连挂载时表格类不给取表
 
         // 兼容处理：调用方漏写 .md 后缀时自动尝试补 .md
         string? matchedRel = ExecuteScalar(conn, $"SELECT rel_path FROM documents WHERE {cond}", ("$r", cleanRel)) as string;
@@ -2293,10 +2434,12 @@ public sealed class LibraryIndex : IDisposable
             matchedRel = ExecuteScalar(conn, $"SELECT rel_path FROM documents WHERE {cond}", ("$r", cleanRel + ".md")) as string;
         }
         if (matchedRel is null) return null;
+        // P1-15：命中的记录本身也必须是 .md（防别人库里 rel_path 写成 .xlsx/.csv 之类）
+        if (!matchedRel.EndsWith(".md", StringComparison.OrdinalIgnoreCase)) return null;
 
         string? text = null;
         var mdFile = Profile.Mode == LibraryMode.MountedIndex ? SafeResolveMarkdownFile(matchedRel) : null;
-        if (mdFile is not null && File.Exists(mdFile))
+        if (mdFile is not null && File.Exists(mdFile) && mdFile.EndsWith(".md", StringComparison.OrdinalIgnoreCase))
         {
             try { text = File.ReadAllText(mdFile, Encoding.UTF8); } catch { }
         }
@@ -2690,16 +2833,20 @@ public sealed class LibraryIndex : IDisposable
 
         try
         {
-            var rootFull = Path.GetFullPath(MarkdownRootDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var rootFull = NormalizeRootPath(MarkdownRootDir);
             var combined = Path.GetFullPath(Path.Combine([rootFull, .. parts]));
-            if (!combined.StartsWith(rootFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            if (!combined.StartsWith(rootFull.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
                 return null;
             // 字符串上在根目录下还不够：中途任何一级是符号链接 / 目录联接，实际读到的就是别处（2026-12-01 审查 H9）
             if (PathPassesThroughLink(rootFull, combined)) return null;
             // 注意：这里只负责「算路径」（WriteSourceMarkdownCopy 也用它算写入目标），「只读 .md」的限制放在读取处。
             if (File.Exists(combined)) return combined;
+            // P1-15：补 .md 后再算出来的路径同样要过链接链检查（否则 link/secret + ".md" 会绕过上一行的校验）
             if (!combined.EndsWith(".md", StringComparison.OrdinalIgnoreCase) && File.Exists(combined + ".md"))
-                return combined + ".md";
+            {
+                var withMd = combined + ".md";
+                return PathPassesThroughLink(rootFull, withMd) ? null : withMd;
+            }
             return combined;
         }
         catch
@@ -2882,8 +3029,9 @@ public sealed class LibraryIndex : IDisposable
     }
 
 
-    /// <summary>挂载库的 .md 目录枚举：不进入符号链接 / 目录联接（别人共享的目录里若混进一个指向库主本机别处的链接，就会把别处的文件索引进来）。</summary>
-    private static IEnumerable<string> EnumerateMarkdownFilesWithoutLinks(string root)
+    /// <summary>挂载库的 .md 目录枚举：不进入符号链接 / 目录联接（别人共享的目录里若混进一个指向库主本机别处的链接，就会把别处的文件索引进来）。
+    /// 枚举失败的子目录记入 <paramref name="unreachable"/>（P1-10），调用方据此避免把“这次没看到”当成“已经删了”。</summary>
+    private static IEnumerable<string> EnumerateMarkdownFilesWithoutLinks(string root, List<string>? unreachable = null)
     {
         var pending = new Stack<string>();
         pending.Push(root);
@@ -2892,8 +3040,14 @@ public sealed class LibraryIndex : IDisposable
             var dir = pending.Pop();
             string[] subDirs;
             string[] files;
-            try { subDirs = Directory.GetDirectories(dir); } catch { continue; }
-            try { files = Directory.GetFiles(dir, "*.md"); } catch { files = []; }
+            try { subDirs = Directory.GetDirectories(dir); }
+            catch
+            {
+                unreachable?.Add(dir);   // 访问被拒 / 设备未就绪：这个目录下的旧记录本轮不得判为已删
+                continue;
+            }
+            try { files = Directory.GetFiles(dir, "*.md"); }
+            catch { files = []; }
             foreach (var sub in subDirs)
             {
                 if (!IsLink(sub)) pending.Push(sub);
@@ -2927,8 +3081,12 @@ public sealed class LibraryIndex : IDisposable
     {
         try
         {
-            var r = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            var rel = Path.GetRelativePath(r, Path.GetFullPath(full));
+            var r = NormalizeRootPath(root);
+            var f = Path.GetFullPath(full);
+            // 磁盘根（C:\）去掉末尾斜杠就变成「C:」——那是个完全不同的相对驱动器路径，
+            // GetRelativePath("C:", "C:\a") 会算成 "a" 而 GetRelativePath("C:", "D:\a") 算成 "D:\a"，
+            // 判断随之失效。所以根路径保留末尾分隔符（P1-17/P1-15）。
+            var rel = Path.GetRelativePath(r, f);
             if (rel == "." || rel.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(rel)) return false;
             var cur = r;
             foreach (var part in rel.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
@@ -2939,5 +3097,14 @@ public sealed class LibraryIndex : IDisposable
             return false;
         }
         catch { return true; }
+    }
+
+    /// <summary>归一化根路径：磁盘根保留末尾分隔符（C:\），其余去掉末尾分隔符。</summary>
+    private static string NormalizeRootPath(string root)
+    {
+        var r = Path.GetFullPath(root);
+        var parent = Path.GetDirectoryName(r);
+        if (string.IsNullOrEmpty(parent)) return r;   // C:\ 这类磁盘根：保留 "C:\"
+        return r.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
     }
 }

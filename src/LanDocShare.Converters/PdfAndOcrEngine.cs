@@ -633,12 +633,12 @@ public static class PdfAndOcrEngine
             }
 
             int handledInGroup = 0;
+            var rendered = bitmaps.GetEnumerator();
             try
             {
                 // 惰性序列：某一页渲染失败，要到迭代到那一页时才冒出来。
                 // 真正调 pdfium 的是枚举时的 MoveNext：它要过 PdfiumGate（pdfium 不是线程安全的，防抖线程可能正在用
                 // PdfiumText 取另一份 PDF 的字）。OCR 在循环体里，不放在锁里——不必让别的线程等一整页的识别时间。
-                using var rendered = bitmaps.GetEnumerator();
                 while (true)
                 {
                     SKBitmap? bmp;
@@ -703,6 +703,11 @@ public static class PdfAndOcrEngine
             catch (Exception ex)
             {
                 return new OcrOutcome(null, DescribePdfiumFailure(ex));
+            }
+            finally
+            {
+                // pdfium.dll 非线程安全：枚举器 Dispose 会释放原生位图句柄，必须在同一把锁内
+                lock (PdfiumGate.Sync) { try { rendered.Dispose(); } catch { } }
             }
         }
 

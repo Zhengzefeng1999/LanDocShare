@@ -244,11 +244,12 @@ $manifestTable = @{
     notes = $notes
     platform = "windows-x64"
 }
-# 发布形态（第十轮 T9）：依赖系统 .NET 的标准包是 fx-dependent，便携版不进更新通道。
+# 发布形态（第十轮 T9 / P2-3）：v1.2.30 起只发自带运行时的包，flavor 必须是 self-contained（与第 148 行 --self-contained true 一致）；
+# 写成依赖系统运行时的旧标记会让客户端判「形态不匹配」直接拒绝自动更新。
 # 只有 -WithFlavor 才写进清单——它会进签名串，老客户端验不过（见文件开头的说明）。
 # 必须在转成 JSON 之前写进去：转成字符串以后再按哈希表赋值会直接报错
 #（复审 R3：v1.2.26～v1.2.28 期间带 -WithFlavor 一跑就崩，等于这个开关从没可用过）。
-if ($WithFlavor) { $manifestTable["flavor"] = "fx-dependent" }
+if ($WithFlavor) { $manifestTable["flavor"] = "self-contained" }
 $manifest = $manifestTable | ConvertTo-Json -Depth 4
 $manifestPath = Join-Path $outDir "latest.json"
 [System.IO.File]::WriteAllText($manifestPath, $manifest, (New-Object System.Text.UTF8Encoding($true)))

@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System.Reflection;
 using LanDocShare.Core.Models;
 using LanDocShare.Core.Storage;
@@ -142,6 +142,7 @@ public sealed class SchedulerFixTests : IDisposable
     public void A4_Background_Work_Arriving_While_Busy_Is_Kept_Until_Idle()
     {
         var src = Directory.CreateDirectory(Path.Combine(_root, "src")).FullName;
+        File.WriteAllText(Path.Combine(src, "忙时新增.txt"), "忙时新增的正文，专有词 BUSYHOUR。");
         var cfg = BaseConfig;
         cfg.IdleOnlyHeavyConversion = true;                              // 开了「仅空闲时转换」
         cfg.Libraries =
@@ -162,7 +163,9 @@ public sealed class SchedulerFixTests : IDisposable
         Set(coord, "_mountDirty", false);
         Set(coord, "_sourceDirty", false);
 
-        // 忙碌期间来了一份需要后台转换的文档（防抖线程的快速通道处理不了时，做的就是「置脏 + 唤醒」）
+        // 忙碌期间来了一份需要后台转换的文档（防抖线程的快速通道处理不了时，做的就是「置脏 + 唤醒」）。
+        // 文件在 Start() 之前就落盘，避免明文快速通道绕过「仅空闲时转换」直接把正文入库——
+        // 那样这条用例就测不到调度本身了。
         Set(coord, "_sourceDirty", true);
         wake.Set();
         Thread.Sleep(4000);                                              // 后台至少轮询过一轮
@@ -172,6 +175,14 @@ public sealed class SchedulerFixTests : IDisposable
         coord.IsUserIdleOverrideForTests = () => true;
         wake.Set();
         WaitUntil(() => !(bool)Get(coord, "_sourceDirty")!, 10000, "空闲后待办被认领处理");
+
+        // P1-11 回归：不能只断言「标记被清掉」——那只说明这一轮被认领了。
+        // 真正要保证的是「忙碌期间攒下的文档，转入空闲后确实完成了转换、并且能被检索到」。
+        // （此前逐库筛选条件里漏了 !sourceDirty，标记被清掉却一个库都没跑，文档永远不入库。）
+        var idx = coord.GetPrimaryOrById("s")!;
+        WaitUntil(() => idx.Search("BUSYHOUR", "", 10, false).Results.Count > 0, 15000,
+            "忙碌期间新增的文档在空闲后完成转换并可检索");
+        Assert.Contains(idx.Search("BUSYHOUR", "", 10, false).Results, h => h.Title.Contains("忙时新增"));
     }
 
     /// <summary>跑一轮全量扫描并等它结束。last_scan 只精确到秒：先跨过当前这一秒，免得和上一轮的值相同。</summary>

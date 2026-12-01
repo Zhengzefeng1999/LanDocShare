@@ -56,7 +56,7 @@ public static class Cert {
 public static string PinnedSha256 = "";
 public static readonly RemoteCertificateValidationCallback Accept = new RemoteCertificateValidationCallback(AcceptAny);
 public static bool AcceptAny(object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors errors) {
-if (string.IsNullOrEmpty(PinnedSha256)) return true;
+if (string.IsNullOrEmpty(PinnedSha256)) return errors == SslPolicyErrors.None;
 if (certificate == null) return false;
 using (var sha = SHA256.Create()) {
 string hex = BitConverter.ToString(sha.ComputeHash(new X509Certificate2(certificate).RawData)).Replace("-", "").ToLowerInvariant();
@@ -95,7 +95,8 @@ function Parse-Version([string]$text) {
     return [Version]("{0}.{1}.{2}.{3}" -f $m.Groups[1].Value, $m.Groups[2].Value, $m.Groups[3].Value, $rev)
 }
 function Normalize-Fingerprint([string]$text) {
-    $hex = ([string]$text -replace '[:\s]', '').ToLowerInvariant()
+    # 冒号、空白、连字符都要剔除：证书指纹常见写法是 AB:CD:EF…，从文档里复制过来往往还带 -
+    $hex = ([string]$text -replace '[:\s-]', '').ToLowerInvariant()
     if ($hex -match '^[0-9a-f]{64}$') { return $hex }
     return ''
 }
@@ -150,16 +151,37 @@ function Get-AppProcess {
 }
 
 # ---------- 安全检查：知识库数据不能落在安装目录里 ----------
+# 除了 dataDir，还要看挂载库（mountedIndexDbPath / mountedMarkdownDir）和自建库的 sourceFolders：
+# 只要其中任何一条指向安装目录（或安装目录里面），覆盖程序文件就会顺手把数据一起覆盖 / 删掉。
+$dataPaths = New-Object System.Collections.ArrayList
 foreach ($lib in @($ws.libraries)) {
-    $dir = [string]$lib.dataDir
-    if ([string]::IsNullOrWhiteSpace($dir)) { continue }
-    $full = [IO.Path]::GetFullPath($dir).TrimEnd('\')
-    if ($full.Equals($target, [StringComparison]::OrdinalIgnoreCase) -or
-        $full.StartsWith($target + '\', [StringComparison]::OrdinalIgnoreCase)) {
-        Fail "知识库「$($lib.name)」的数据目录在安装目录里面或就是安装目录（$full）。为避免覆盖数据，本脚本不继续。请联系管理员处理。"
+    $libName = [string]$lib.name
+    if (-not [string]::IsNullOrWhiteSpace([string]$lib.dataDir)) {
+        [void]$dataPaths.Add(@("知识库「$libName」的数据目录", [string]$lib.dataDir))
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$lib.mountedIndexDbPath)) {
+        [void]$dataPaths.Add(@("知识库「$libName」挂载的索引库（index.db）", [string]$lib.mountedIndexDbPath))
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$lib.mountedMarkdownDir)) {
+        [void]$dataPaths.Add(@("知识库「$libName」挂载的 Markdown 目录", [string]$lib.mountedMarkdownDir))
+    }
+    foreach ($sf in @($lib.sourceFolders)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$sf)) {
+            [void]$dataPaths.Add(@("知识库「$libName」的来源目录", [string]$sf))
+        }
     }
 }
-Say "检查通过：知识库数据不在安装目录内，升级不会碰到它们。" DarkGray
+foreach ($item in $dataPaths) {
+    $label = [string]$item[0]
+    $full = ''
+    try { $full = [IO.Path]::GetFullPath([string]$item[1]).TrimEnd('\') } catch { continue }
+    if ([string]::IsNullOrWhiteSpace($full)) { continue }
+    if ($full.Equals($target, [StringComparison]::OrdinalIgnoreCase) -or
+        $full.StartsWith($target + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        Fail "$label 在安装目录里面或就是安装目录（$full）。为避免覆盖数据，本脚本不继续。请联系管理员处理。"
+    }
+}
+Say "检查通过：知识库数据（含挂载库与来源目录）不在安装目录内，升级不会碰到它们。" DarkGray
 
 # ---------- 2. 登记中心地址 ----------
 $reg = $HubUrl
@@ -174,12 +196,33 @@ if (-not [Uri]::TryCreate($reg, [UriKind]::Absolute, [ref]$regUri) -or $regUri.S
 # 自签名 TLS 协商会失败（实测「基础连接已经关闭」），换成这台机器自己的局域网 IP 再访问。
 # 只在「配置里的中心端口 == 这台机器自己的中心端口」时才这么认（避免误改指向别处的地址）。
 if ($regUri.IsLoopback -and $regUri.Port -eq [int]$ws.hubPort -and $ws.enableHubServer) {
+    # 虚拟 / VPN / WSL / Docker 网卡同样是「非回环 IPv4」，但对面不是同事的电脑：
+    # 拿 Docker 的 172.17.x.x 或 WSL 的 172.x 当登记中心地址必然连不上（还要白等超时）。
+    # 按网卡名 / 描述关键字排除。
+    $virtualPattern = 'vEthernet|VMware|VirtualBox|Hyper-V|HyperV|WSL|Docker|TAP|TUN|WireGuard|Tailscale|ZeroTier|OpenVPN|Npcap|Loopback|Bluetooth|虚拟|环回'
+    $virtualIdx = @{}
+    try {
+        foreach ($a in @(Get-NetAdapter -ErrorAction SilentlyContinue)) {
+            if ("$($a.InterfaceDescription) $($a.Name)" -match $virtualPattern) { $virtualIdx[[int]$a.ifIndex] = $true }
+        }
+    } catch { }
+    try {
+        foreach ($ip in @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
+            if ("$($ip.InterfaceAlias) $($ip.InterfaceDescription)" -match $virtualPattern) { $virtualIdx[[int]$ip.InterfaceIndex] = $true }
+        }
+    } catch { }
     $lanIp = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-        Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
+        Where-Object {
+            $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' -and
+            $_.IPAddress -notlike '0.*' -and $_.IPAddress -notlike '255.*' -and
+            $_.AddressState -ne 'Tentative' -and -not $virtualIdx.ContainsKey([int]$_.InterfaceIndex)
+        } |
         Sort-Object InterfaceMetric, InterfaceIndex | Select-Object -First 1).IPAddress
     if ($lanIp) {
         $reg = '{0}://{1}:{2}' -f $regUri.Scheme, $lanIp, $regUri.Port
         Say "登记中心写的是本机，改用局域网地址访问：$reg" DarkGray
+    } else {
+        Say "提示：只找到虚拟网卡（VPN/WSL/Docker 等），没有可用的局域网地址，仍按回环地址访问。" Yellow
     }
 }
 Say "登记中心：$reg" DarkGray
@@ -196,7 +239,7 @@ if ($pinned) {
     [LanDocFix.Cert]::PinnedSha256 = $pinned
     Say "中心证书指纹：$($pinned.Substring(0, 16))…（与本机配置核对）" DarkGray
 } else {
-    Say "提示：本机没有登记中心证书指纹，无法核对对方的身份；更新包仍会用发版签名校验。" Yellow
+    Say "提示：本机没有登记中心证书指纹，只能接受证书链本身无错误的中心（不无条件放行）；更新包仍会用发版签名校验。" Yellow
 }
 
 # ---------- 3. 取清单、验签、比版本 ----------
@@ -249,6 +292,17 @@ if ($actualSize -ne $size -or $actualSha -ne $sha) {
 Say "下载的包与清单核对通过：大小与 SHA-256 都一致。" DarkGray
 
 # ---------- 5. 备份 → 停程序 → 覆盖 → 核对 → 启动 ----------
+# robocopy 统一加 /R:3 /W:2：默认 /R:1000000 /W:30 在文件被占用时能卡上几小时。
+# 并且每次都检查退出码：>= 8 视为失败（0=无变化 1=有复制 2/3=有多余文件，都算成功）。
+$robocopyArgs = @('/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/R:3', '/W:2')
+function Invoke-Robocopy([string]$src, [string]$dst, [string[]]$extra = @()) {
+    $all = @($extra) + $robocopyArgs
+    & robocopy $src $dst @all | Out-Null
+    $rc = $LASTEXITCODE
+    if ($null -eq $rc) { $rc = 0 }
+    if ($rc -ge 8) { throw "robocopy 失败（退出码 $rc）：$src → $dst" }
+    return [int]$rc
+}
 function Stop-App {
     foreach ($p in @(Get-AppProcess)) { try { $p.Kill() } catch { } }
     for ($i = 0; $i -lt 20; $i++) {
@@ -259,17 +313,24 @@ function Stop-App {
     Start-Sleep -Seconds 2
     return (-not @(Get-AppProcess))
 }
+function Get-FileSha256([string]$path) {
+    return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
 function Copy-Verified {
+    # 逐文件核对「大小 + SHA-256」，而不只是「文件在不在」：半截拷贝 / 被安全软件改过的文件都必须被发现
     for ($retry = 0; $retry -lt 5; $retry++) {
-        robocopy $extract $target /E /NFL /NDL /NJH /NJS /NP | Out-Null
-        $missing = 0
-        foreach ($f in (Get-ChildItem -LiteralPath $extract -Recurse -File)) {
+        try { Invoke-Robocopy $extract $target | Out-Null } catch { if ($retry -lt 4) { Start-Sleep -Seconds 1; continue } else { return $false } }
+        $bad = 0
+        foreach ($f in (Get-ChildItem -LiteralPath $extract -Recurse -File -Force -ErrorAction SilentlyContinue)) {
             $rel = $f.FullName.Substring($extract.TrimEnd('\').Length + 1)
             $dst = Join-Path $target $rel
-            if (-not (Test-Path -LiteralPath $dst)) { $missing++; continue }
-            if ((Get-Item -LiteralPath $dst).Length -ne $f.Length) { $missing++ }
+            if (-not (Test-Path -LiteralPath $dst)) { $bad++; continue }
+            try {
+                if ((Get-Item -LiteralPath $dst).Length -ne $f.Length) { $bad++; continue }
+                if ((Get-FileSha256 $dst) -ne (Get-FileSha256 $f.FullName)) { $bad++ }
+            } catch { $bad++ }
         }
-        if ($missing -eq 0) { return $true }
+        if ($bad -eq 0) { return $true }
         Start-Sleep -Seconds 1
     }
     return $false
@@ -281,17 +342,16 @@ function Rollback([string]$why) {
     $incomplete = $true
     if ($backup -and (Test-Path -LiteralPath (Join-Path $backup 'LanDocShare.exe'))) {
         # /MIR：让安装目录回到备份的样子（新版独有的文件一并去掉），而不是往上叠加
-        robocopy $backup $target /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
-        $incomplete = ($LASTEXITCODE -ge 8)
+        try { Invoke-Robocopy $backup $target @('/MIR') | Out-Null; $incomplete = $false } catch { $incomplete = $true }
         if (-not $incomplete) {
-            foreach ($f in (Get-ChildItem -LiteralPath $backup -Recurse -File)) {
+            foreach ($f in (Get-ChildItem -LiteralPath $backup -Recurse -File -Force -ErrorAction SilentlyContinue)) {
                 $dst = Join-Path $target $f.FullName.Substring($backup.TrimEnd('\').Length + 1)
                 if (-not (Test-Path -LiteralPath $dst) -or (Get-Item -LiteralPath $dst).Length -ne $f.Length) { $incomplete = $true; break }
             }
         }
     }
     Remove-Item -LiteralPath $dl -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue
+    if ($extract) { Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue }
     if ($incomplete) {
         Fail "回滚后安装目录与备份仍有出入，旧版本没能确认恢复。请手工处理：把 $backup 整个目录复制回 $target（覆盖）。原因：$why"
     }
@@ -308,13 +368,23 @@ function Rollback([string]$why) {
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $backup = "$target.bak-$stamp"
 Say "备份当前程序到：$backup" Cyan
-robocopy $target $backup /E /NFL /NDL /NJH /NJS /NP | Out-Null
-$backupRc = $LASTEXITCODE
-if ($backupRc -ge 8 -or -not (Test-Path -LiteralPath (Join-Path $backup 'LanDocShare.exe'))) {
+try {
+    Invoke-Robocopy $target $backup | Out-Null
+} catch {
     Remove-Item -LiteralPath $dl -Force -ErrorAction SilentlyContinue
-    Fail "备份没成功（robocopy 返回 $backupRc），未做任何修改。"
+    Fail "备份没成功（$($_.Exception.Message)），未做任何修改。"
 }
-Expand-Archive -LiteralPath $dl -DestinationPath $extract -Force
+if (-not (Test-Path -LiteralPath (Join-Path $backup 'LanDocShare.exe'))) {
+    Remove-Item -LiteralPath $dl -Force -ErrorAction SilentlyContinue
+    Fail "备份没成功（备份目录里没有 LanDocShare.exe），未做任何修改。"
+}
+try {
+    Expand-Archive -LiteralPath $dl -DestinationPath $extract -Force -ErrorAction Stop
+} catch {
+    Remove-Item -LiteralPath $dl -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue
+    Fail "更新包解不开：$($_.Exception.Message)。没有做任何修改。"
+}
 
 Say "退出程序…" DarkGray
 if (-not (Stop-App)) {
@@ -323,40 +393,81 @@ if (-not (Stop-App)) {
     Fail "程序没能退出（可能正在弹窗或被占用）。请从右下角托盘退出 LanDocShare 后重试。没有做任何修改。"
 }
 
-Say "覆盖程序文件…" DarkGray
-if (-not (Copy-Verified)) { Rollback "新版本文件拷贝后核对不一致" }
-$newVersion = (Get-Item -LiteralPath $exePath).VersionInfo.FileVersion
-if ((Parse-Version $newVersion) -ne $new) { Rollback "覆盖后版本是 $newVersion，应为 v$latest" }
-foreach ($must in @('coreclr.dll', 'tools\tesseract\tesseract.exe', '工具\acrobat.exe')) {
-    if (-not (Test-Path -LiteralPath (Join-Path $target $must))) { Rollback "缺少 $must" }
-}
+# 停机之后：覆盖 / 逐文件核对 / 版本核对 / 启动 / 健康检查全部放在同一个 try/catch 里，
+# 任何一步抛异常都走 Rollback（用备份回滚并恢复启动），不会留下「覆盖了一半、谁都没启动」的状态。
+try {
+    Say "覆盖程序文件…" DarkGray
+    if (-not (Copy-Verified)) { throw "新版本文件拷贝后核对不一致（大小或 SHA-256 对不上）" }
+    $newVersion = (Get-Item -LiteralPath $exePath).VersionInfo.FileVersion
+    if ((Parse-Version $newVersion) -ne $new) { throw "覆盖后版本是 $newVersion，应为 v$latest" }
+    foreach ($must in @('coreclr.dll', 'tools\tesseract\tesseract.exe', '工具\acrobat.exe')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $target $must))) { throw "缺少 $must" }
+    }
 
-if ($NoStart) {
+    if ($NoStart) {
+        Remove-Item -LiteralPath $dl -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue
+        Say ""
+        Say "文件已替换：$currentVersion → $newVersion（按 -NoStart 没有重新启动）" Green
+        Say "旧版本保留在：$backup" Cyan
+        exit 0
+    }
+
+    # 启动前先删旧的就绪标记：残留标记（或同版本其它实例写的标记）会让健康检查误判成功
+    $readyFile = Join-Path $target '.landoc-ready'
+    if (Test-Path -LiteralPath $readyFile) { Remove-Item -LiteralPath $readyFile -Force -ErrorAction SilentlyContinue }
+    $launchAt = Get-Date
+    $started = $null
+    try { $started = Start-Process -FilePath $exePath -WorkingDirectory $target -PassThru -ErrorAction Stop }
+    catch { throw ("新版本启动失败：" + $_.Exception.Message) }
+    if ($null -eq $started) { throw "新版本启动未返回进程句柄" }
+    $startedPid = $started.Id
+
+    # 轮询等待最长 40 秒：进程活着 + 就绪标记的 pid 就是本次启动的进程 + 版本等于目标版本。
+    # 标记缺失、读不出来（JSON 损坏）、pid 为空或对不上、版本对不上，一律判失败并回滚，不再误报成功。
+    $healthy = $false
+    $readyProblem = '就绪标记 .landoc-ready 还没出现'
+    for ($i = 0; $i -lt 40; $i++) {
+        Start-Sleep -Seconds 1
+        if ($started.HasExited) {
+            $readyProblem = "新版本进程（PID $startedPid）已退出"
+            try { $readyProblem += "，退出码 $($started.ExitCode)" } catch { }
+            break
+        }
+        if (-not (Test-Path -LiteralPath $readyFile)) { $readyProblem = '就绪标记 .landoc-ready 还没出现'; continue }
+        try {
+            if ((Get-Item -LiteralPath $readyFile).LastWriteTime -lt $launchAt.AddSeconds(-2)) {
+                $readyProblem = '就绪标记是上一次启动留下的（时间早于本次启动）'
+                continue
+            }
+            $info = Get-Content -LiteralPath $readyFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($null -eq $info) { $readyProblem = '就绪标记内容为空'; continue }
+            if ([string]::IsNullOrWhiteSpace([string]$info.pid)) { $readyProblem = '就绪标记里没有 pid'; continue }
+            if ("$($info.pid)" -ne "$startedPid") {
+                $readyProblem = "就绪标记属于进程 $($info.pid)，不是本次启动的 $startedPid"
+                continue
+            }
+            if ([string]::IsNullOrWhiteSpace([string]$info.version)) { $readyProblem = '就绪标记里没有 version'; continue }
+            if ((Parse-Version ([string]$info.version)) -ne $new) {
+                $readyProblem = "就绪标记写的版本是 $($info.version)，应为 v$latest"
+                continue
+            }
+            $healthy = $true
+            break
+        } catch {
+            $readyProblem = "就绪标记读不出来（JSON 损坏？）：$($_.Exception.Message)"
+            continue
+        }
+    }
+    if (-not $healthy) { throw ("新版本健康检查未通过：" + $readyProblem) }
+
     Remove-Item -LiteralPath $dl -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue
     Say ""
-    Say "文件已替换：$currentVersion → $newVersion（按 -NoStart 没有重新启动）" Green
-    Say "旧版本保留在：$backup" Cyan
+    Say "修复完成：$currentVersion → $newVersion" Green
+    Say "账号、配置和知识库数据都没有动。旧版本保留在：$backup" Cyan
+    Say "（确认一切正常后可以删除那个备份目录）" DarkGray
     exit 0
+} catch {
+    Rollback ("覆盖/启动/健康检查失败：" + $_.Exception.Message)
 }
-
-# 启动、存活、就绪文件三样都要对上；任何一步不对都回滚（包括启动这一步本身抛异常）
-$readyFile = Join-Path $target '.landoc-ready'
-try { Start-Process -FilePath $exePath -WorkingDirectory $target -ErrorAction Stop | Out-Null }
-catch { Rollback ("新版本启动失败：" + $_.Exception.Message) }
-Start-Sleep -Seconds 15
-if (-not @(Get-AppProcess)) { Rollback "新版本启动后 15 秒内退出了" }
-if (Test-Path -LiteralPath $readyFile) {
-    try {
-        $readyVersion = [string]((Get-Content -LiteralPath $readyFile -Raw -Encoding UTF8 | ConvertFrom-Json).version)
-        if ($readyVersion -and (Parse-Version $readyVersion) -ne $new) { Rollback "新版本写的就绪标记是 $readyVersion，应为 v$latest" }
-    } catch { }
-}
-
-Remove-Item -LiteralPath $dl -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue
-Say ""
-Say "修复完成：$currentVersion → $newVersion" Green
-Say "账号、配置和知识库数据都没有动。旧版本保留在：$backup" Cyan
-Say "（确认一切正常后可以删除那个备份目录）" DarkGray
-exit 0

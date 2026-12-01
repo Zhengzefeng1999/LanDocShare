@@ -29,7 +29,13 @@ public sealed class NodeIdentityStore
                 if (existing is not null && !string.IsNullOrWhiteSpace(existing.PrivateKeyPem) && !string.IsNullOrWhiteSpace(existing.DeviceId))
                 {
                     if (string.IsNullOrWhiteSpace(existing.LocalAdminToken))
+                    {
                         existing.LocalAdminToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+                        // 立即原子写回，保证进程重启后 token 稳定，不会每次重新生成
+                        var tokenTmp = path + ".tmp";
+                        File.WriteAllText(tokenTmp, JsonSerializer.Serialize(existing, new JsonSerializerOptions { WriteIndented = true }));
+                        File.Move(tokenTmp, path, overwrite: true);
+                    }
                     return existing;
                 }
             }

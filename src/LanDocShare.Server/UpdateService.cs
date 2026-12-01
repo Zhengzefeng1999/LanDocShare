@@ -297,32 +297,17 @@ public sealed class UpdateService
                     $"下载地址 {downloadPath}。文件可能被安全软件改动，或下载到了另一个包。");
             }
 
-            // 校验 ZIP 结构：拒绝路径穿越并确认包含主程序 LanDocShare.exe；条目数/解压总量/单条上限（复审第十轮 C-10，防 zip bomb）
-            bool hasExe = false;
-            using (var za = ZipFile.OpenRead(zipPath))
-            {
-                if (za.Entries.Count > MaxZipEntries)
-                    return FailApply($"更新包条目数超过 {MaxZipEntries} 个上限，已拒绝安装。");
-                long totalUncompressed = 0;
-                foreach (var entry in za.Entries)
-                {
-                    var norm = entry.FullName.Replace('\\', '/');
-                    if (norm.StartsWith('/') || norm.Contains(".."))
-                        return FailApply("更新包存在非法相对路径，已拒绝安装。");
-                    if (norm.Equals("LanDocShare.exe", StringComparison.OrdinalIgnoreCase))
-                        hasExe = true;
-                    if (entry.Length > MaxZipEntryUncompressed)
-                        return FailApply($"更新包内 {norm} 解压后超过 150 MB 上限，已拒绝安装。");
-                    totalUncompressed += entry.Length;
-                    if (totalUncompressed > MaxZipTotalUncompressed)
-                        return FailApply("更新包解压后总大小超过 400 MB 上限，已拒绝安装。");
-                }
-            }
-            if (!hasExe)
-                return FailApply("更新包中未包含 LanDocShare.exe 主程序。");
-
             var scriptPath = Path.Combine(updatesDir, "apply_update.ps1");
             var stagingDir = Path.Combine(updatesDir, $"staging-{safeVer}");
+
+            // 校验 ZIP 结构（P1-16）：路径穿越 / 盘符路径 / 条目数与解压总量上限，
+            // 并且真的解压一遍按实际字节计数（头部声明的大小可以伪造）。失败即删掉下载的坏包。
+            var zipCheck = ValidateUpdatePackageZip(zipPath, stagingDir);
+            if (!zipCheck.Ok)
+            {
+                try { File.Delete(zipPath); } catch { }
+                return FailApply(zipCheck.Message);
+            }
             // 升级前把当前目录整体快照到这个备份目录，失败可直接回滚
             var backupDir = Path.Combine(updatesDir, $"backup-{AppConstants.Version}-{DateTime.Now:yyyyMMddHHmmss}");
             var logPath = Path.Combine(updatesDir, "update.log");
@@ -364,6 +349,79 @@ public sealed class UpdateService
         finally
         {
             _applyLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// 校验更新包 ZIP（P1-16）：
+    ///   · 拒绝绝对路径 / Windows 盘符路径 / UNC / 带 ':' 的条目名（Linux 的 Path.IsPathRooted 认不出 "C:"）；
+    ///   · 拒绝任何含 ".." 段的路径，并在 Path.GetFullPath 归一化后再确认落在解压根之内；
+    ///   · 条目数、单条与总量（声明值 + **实际解压字节**）三重上限。
+    /// 只信 entry.Length 挡不住 zip bomb：头部可以声明得很小、实际解出几 GB，所以这里逐条真实解压计数，
+    /// 超限立即中止（不落盘），由调用方清理坏包。
+    /// </summary>
+    internal static (bool Ok, string Message) ValidateUpdatePackageZip(string zipPath, string extractRoot)
+    {
+        static string Reject(string why) => $"更新包{why}，已拒绝安装。";
+        var rootFull = Path.GetFullPath(extractRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var rootPrefix = rootFull + Path.DirectorySeparatorChar;
+        try
+        {
+            using var za = ZipFile.OpenRead(zipPath);
+            if (za.Entries.Count > MaxZipEntries)
+                return (false, Reject($"条目数超过 {MaxZipEntries} 个上限"));
+            var hasExe = false;
+            long declaredTotal = 0, actualTotal = 0;
+            var buffer = new byte[81920];
+            foreach (var entry in za.Entries)
+            {
+                var name = entry.FullName ?? "";
+                var norm = name.Replace('\\', '/');
+                if (norm.Length == 0 || norm.StartsWith('/') || norm.Contains(':') || Path.IsPathRooted(name))
+                    return (false, Reject($"存在非法绝对路径（{name}）"));
+                if (norm.Split('/').Any(seg => seg == ".."))
+                    return (false, Reject($"存在路径穿越（{name}）"));
+                string targetFull;
+                try { targetFull = Path.GetFullPath(Path.Combine(rootFull, norm)); }
+                catch { return (false, Reject($"条目路径无法归一化（{name}）")); }
+                if (!targetFull.Equals(rootFull, StringComparison.OrdinalIgnoreCase) &&
+                    !targetFull.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+                    return (false, Reject($"条目路径越界（{name}）"));
+
+                if (norm.TrimEnd('/').Equals("LanDocShare.exe", StringComparison.OrdinalIgnoreCase))
+                    hasExe = true;
+
+                if (entry.Length > MaxZipEntryUncompressed)
+                    return (false, Reject($"内 {norm} 声明解压后超过 150 MB 上限"));
+                declaredTotal += entry.Length;
+                if (declaredTotal > MaxZipTotalUncompressed)
+                    return (false, Reject("声明解压后总大小超过 400 MB 上限"));
+
+                if (name.EndsWith('/') || name.EndsWith('\\')) continue;   // 目录项
+                long entryActual = 0;
+                using var es = entry.Open();
+                int read;
+                while ((read = es.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    entryActual += read;
+                    actualTotal += read;
+                    if (entryActual > MaxZipEntryUncompressed)
+                        return (false, Reject($"内 {norm} 实际解压超过 150 MB 上限"));
+                    if (actualTotal > MaxZipTotalUncompressed)
+                        return (false, Reject("实际解压总量超过 400 MB 上限（疑似伪造头部的 zip bomb）"));
+                }
+            }
+            if (!hasExe)
+                return (false, "更新包中未包含 LanDocShare.exe 主程序。");
+            return (true, "");
+        }
+        catch (InvalidDataException ex)
+        {
+            return (false, $"更新包不是有效的 ZIP：{ex.Message}");
+        }
+        catch (Exception ex)
+        {
+            return (false, $"更新包校验失败：{ex.Message}");
         }
     }
 
@@ -626,10 +684,24 @@ public sealed class UpdateService
     private static string BuildUpdaterScript(int pid, string zipPath, string stagingDir, string appDir, string exePath,
         string logPath, string backupDir, string targetVersion, IReadOnlyList<int> probePorts, string zipSha256 = "")
     {
-        static string Esc(string s) => s.Replace("'", "''");
-        var portsLiteral = "@(" + string.Join(",", probePorts.Distinct()) + ")";
+        // P1-16：动态路径/参数不再拼进 PowerShell 单引号字符串，改为「JSON → UTF8 → Base64」传参，
+        // 脚本里用 ConvertFrom-Json 还原。这样路径里的 Unicode 引号（‘ ’ ‚ ‛）、ASCII 单引号、[ ]、
+        // 反斜杠、$ 和反引号都不可能再影响脚本解析。sha256 是确定格式，先做 hex 白名单过滤。
         var expectedSha = (zipSha256 ?? "").Trim().ToLowerInvariant();
-        var expectedShaLiteral = expectedSha.Length == 0 ? "" : Esc(expectedSha);
+        if (expectedSha.Length > 0 && expectedSha.Any(ch => !Uri.IsHexDigit(ch))) expectedSha = "";
+        var paramsJson = JsonSerializer.Serialize(new
+        {
+            zipPath,
+            staging = stagingDir,
+            appDir,
+            exePath,
+            logPath,
+            backup = backupDir,
+            targetVersion,
+            probePorts = probePorts.Distinct().ToArray(),
+            expectedSha
+        });
+        var paramsB64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(paramsJson));
         return $$"""
             $ErrorActionPreference = 'Stop'
             # 兜底：脚本自身任何未捕获异常都尝试恢复并重启旧版，避免「文件已覆盖却没人启动」。
@@ -672,23 +744,36 @@ public sealed class UpdateService
             # === updater-tls: end ===
 
             $targetPid = {{pid}}
-            $zipPath = '{{Esc(zipPath)}}'
-            $staging = '{{Esc(stagingDir)}}'
-            $appDir = '{{Esc(appDir)}}'
-            $exePath = '{{Esc(exePath)}}'
-            $logPath = '{{Esc(logPath)}}'
-            $targetVersion = '{{Esc(targetVersion)}}'
-            $probePorts = {{portsLiteral}}
+            # P1-16：路径/参数一律走「JSON → UTF8 → Base64 → ConvertFrom-Json」，不拼进单引号字符串。
+            # （单引号里只有 ' 需要双写，但 Unicode 引号在某些 locale/字体下会被误认；[ ] 还会被无 -LiteralPath 的 cmdlet 当通配符。）
+            $paramB64 = '{{paramsB64}}'
+            $__p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($paramB64)) | ConvertFrom-Json
+            $zipPath = [string]$__p.zipPath
+            $staging = [string]$__p.staging
+            $appDir = [string]$__p.appDir
+            $exePath = [string]$__p.exePath
+            $logPath = [string]$__p.logPath
+            $targetVersion = [string]$__p.targetVersion
+            $probePorts = @($__p.probePorts | ForEach-Object { [int]$_ })
             # 复审第十轮 C-9：解压前重算 zip 的 sha256（C# 校验到脚本解压之间有 TOCTOU 窗口）
-            $expectedSha = '{{expectedShaLiteral}}'
+            $expectedSha = [string]$__p.expectedSha
 
             # 日志是尽力记录：写不进去绝不能打断升级/回滚（复审第七轮 #1）。
             # 原实现受全局 ErrorActionPreference='Stop' 约束，日志目录不可写就会让脚本当场终止，
             # 出现「文件已覆盖但新旧程序都没起来、也没回滚」的最坏情况。
             function Write-Log($msg) {
                 try {
-                    Add-Content -Path $logPath -Value ("[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] " + $msg) -Encoding UTF8 -ErrorAction SilentlyContinue
+                    Add-Content -LiteralPath $logPath -Value ("[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] " + $msg) -Encoding UTF8 -ErrorAction SilentlyContinue
                 } catch { }
+            }
+            # P1-16：所有路径都走 -LiteralPath（目录名里的 [ ] 不会被当成通配符）。
+            # 原本用 "Join-Path $dir '*'" 传 -Path 的「拷目录内容」改成先逐项枚举再 -LiteralPath 拷贝。
+            function Copy-Tree([string]$src, [string]$dst) {
+                if (-not (Test-Path -LiteralPath $src)) { return }
+                if (-not (Test-Path -LiteralPath $dst)) { New-Item -ItemType Directory -Force -Path $dst -ErrorAction Stop | Out-Null }
+                foreach ($item in @(Get-ChildItem -LiteralPath $src -Force -ErrorAction Stop)) {
+                    Copy-Item -LiteralPath $item.FullName -Destination $dst -Recurse -Force -ErrorAction Stop
+                }
             }
 
             Write-Log "Waiting for PID $targetPid to exit..."
@@ -719,7 +804,7 @@ public sealed class UpdateService
             }
 
             # 统一恢复出口：无论解包/复制/启动在哪一步失败，都回到旧版本
-            $backup = '{{Esc(backupDir)}}'
+            $backup = [string]$__p.backup
             $appDirFull = [System.IO.Path]::GetFullPath($appDir).TrimEnd([char]92, [char]47)
             $backupFull = [System.IO.Path]::GetFullPath($backup).TrimEnd([char]92, [char]47)
             $script:startedPid = 0
@@ -740,7 +825,7 @@ public sealed class UpdateService
                     try { Stop-Process -Id $script:startedPid -Force -ErrorAction SilentlyContinue } catch {}
                 }
                 Start-Sleep -Seconds 2
-                if (Test-Path $backup) {
+                if (Test-Path -LiteralPath $backup) {
                     # 复审第十轮 C-5：先逐文件把 backup\\* 拷回 appDir（计失败数），再删「备份中没有的文件」；
                     # 顺序反过来会在拷回中途失败时留下「部分旧 + 部分新 - 新增」的混装目录。
                     $copyFailures = 0
@@ -786,13 +871,13 @@ public sealed class UpdateService
                     Write-Log "No backup available, cannot rollback."
                 }
                 # 回滚后清理暂存目录：否则坏包回滚会在 updates 下留一份 14MB 残留（端到端测试发现）
-                try { if (Test-Path $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue } } catch { }
+                try { if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue } } catch { }
                 try { Start-Process -FilePath $exePath -WorkingDirectory $appDir } catch { }
                 exit 1
             }
 
             try {
-                if (Test-Path $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
+                if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
                 if ($expectedSha) {
                     $actualSha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
                     if ($actualSha -ne $expectedSha) {
@@ -803,7 +888,7 @@ public sealed class UpdateService
             } catch {
                 Restore-Previous ("解包失败: " + $_.Exception.Message)
             }
-            if (-not (Test-Path (Join-Path $staging 'LanDocShare.exe'))) {
+            if (-not (Test-Path -LiteralPath (Join-Path $staging 'LanDocShare.exe'))) {
                 Restore-Previous "解包结果缺少 LanDocShare.exe"
             }
 
@@ -811,9 +896,9 @@ public sealed class UpdateService
             # 复审第六轮 #1：目录创建也算在「可能失败且此时原进程已退出」的范围内，
             # 必须进 try，否则异常会让脚本原地终止、旧版再也不被拉起。
             try {
-                if (Test-Path $backup) { Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction Stop }
+                if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction Stop }
                 New-Item -ItemType Directory -Force -Path $backup -ErrorAction Stop | Out-Null
-                Copy-Item -Path (Join-Path $appDir '*') -Destination $backup -Recurse -Force
+                Copy-Tree $appDir $backup
                 Write-Log "Snapshot current version to $backup"
             } catch {
                 # 连快照都做不了：什么都没改，直接启动旧版本即可
@@ -827,7 +912,7 @@ public sealed class UpdateService
             $copyFailed = $false
             for ($retry = 0; $retry -lt 5; $retry++) {
                 try {
-                    Copy-Item -Path (Join-Path $staging '*') -Destination $appDir -Recurse -Force
+                    Copy-Tree $staging $appDir
                     # 不能只看「没抛异常」：实测 Copy-Item 偶尔会静默漏拷子目录（笔记本上第一轮
                     # tools/ 与 工具/ 都没落地）。逐文件比对文件数与大小，对不上就重试。
                     $stagedFiles = @(Get-ChildItem -LiteralPath $staging -Recurse -File -ErrorAction SilentlyContinue)
@@ -918,6 +1003,10 @@ public sealed class UpdateService
             # 原实现先启动、后清理，若新进程启动很快、已经写好标记（而端口又不在候选列表里），
             # 就会被这里的 Remove-Item 删掉，健康检查永远读不到 → 健康的新版本被回滚。
             $readyFile = Join-Path $appDir '.landoc-ready'
+            # P1-16：删除动作统一走 -LiteralPath（目录名里的 [ ] 不会被当成通配符）。
+            # 这里的 Test-Path 仍用普通路径：带 [ ] 的目录会判 false → 只是跳过删除，不会误删；
+            # 而残留标记也过不了后面的 pid / 版本 / 时间三重核对，不可能被当成健康信号。
+            # 顺序不变：必须先删旧标记、再启动（复审第六轮 #1）。
             try { if (Test-Path $readyFile) { Remove-Item -LiteralPath $readyFile -Force } } catch { }
             $launchAt = Get-Date
             $script:startedPid = 0
@@ -942,21 +1031,26 @@ public sealed class UpdateService
                 Start-Sleep -Seconds 1
                 if ($proc.HasExited) { break }
 
-                if (Test-Path $readyFile) {
+                if (Test-Path -LiteralPath $readyFile) {
                     try {
                         # 只认本次启动之后写的标记，避免读到上一次的残留
                         if ((Get-Item -LiteralPath $readyFile).LastWriteTime -lt $launchAt.AddSeconds(-2)) { throw 'stale ready file' }
                         $info = Get-Content -LiteralPath $readyFile -Raw | ConvertFrom-Json
-                        # 必须来自本次启动的进程（PID 相符），避免读到上一次的残留
-                        if ($script:startedPid -gt 0 -and $info.pid -and "$($info.pid)" -ne "$($script:startedPid)") {
+                        # P1-16：和回退分支一致 —— pid 必须非空且等于本次启动的进程。
+                        # 原实现只要标记文件存在且 version/url 对得上就算健康，同版本的其它实例（或残留）能替坏包「作证」。
+                        if ([string]::IsNullOrWhiteSpace([string]$info.pid))
+                        {
+                            throw 'ready file has no pid'
+                        }
+                        if ("$($info.pid)" -ne "$($script:startedPid)") {
                             throw ("ready file belongs to pid $($info.pid), not $($script:startedPid)")
                         }
                         if ($info.version -eq $expectedVersion -and $info.url) {
                             try {
                                 $rj = Invoke-WebRequest -Uri ($info.url.TrimEnd('/') + '/api/health') -Headers $healthHeaders -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
                                 $jj = $rj.Content | ConvertFrom-Json
-                                # 同样核对进程号（新版本都会带 pid）：响应必须来自本次启动的进程，而不是同版本的其它实例
-                                if ($jj.pid -and "$($jj.pid)" -ne "$($script:startedPid)") { throw 'health answered by another process' }
+                                # 同样核对进程号（新版本都会带 pid）：响应必须来自本次启动的进程，而不是同版本的其它实例；缺 pid 一律不认
+                                if ([string]::IsNullOrWhiteSpace([string]$jj.pid) -or "$($jj.pid)" -ne "$($script:startedPid)") { throw 'health answered by another process' }
                                 if ($jj.service -eq 'landoc' -and $jj.version -eq $expectedVersion) { $healthy = $true; break }
                             } catch { }
                         }

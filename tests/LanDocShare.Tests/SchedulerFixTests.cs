@@ -1,0 +1,260 @@
+using System.Collections.Concurrent;
+using System.Reflection;
+using LanDocShare.Core.Models;
+using LanDocShare.Core.Storage;
+using LanDocShare.Converters;
+using Microsoft.Data.Sqlite;
+using Xunit;
+
+namespace LanDocShare.Tests;
+
+/// <summary>
+/// 2026-12-01 第三方审查确认的后台调度三处问题（A3 / A4 / N5）的回归测试。
+/// 都是真实启动协调器的后台线程来验证「事情到底有没有做」，而不是只看入队。
+/// </summary>
+public sealed class SchedulerFixTests : IDisposable
+{
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "landoc-sched-" + Guid.NewGuid().ToString("N")[..8]);
+
+    public SchedulerFixTests() => Directory.CreateDirectory(_root);
+
+    public void Dispose()
+    {
+        SqliteConnection.ClearAllPools();
+        try { Directory.Delete(_root, recursive: true); } catch { }
+    }
+
+    private static object? Get(object o, string field) => o.GetType()
+        .GetField(field, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(o);
+
+    private static void Set(object o, string field, object value) => o.GetType()
+        .GetField(field, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(o, value);
+
+    private static void WaitUntil(Func<bool> condition, int timeoutMs, string what)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            if (condition()) return;
+            Thread.Sleep(100);
+        }
+        Assert.Fail("等不到：" + what + "（" + timeoutMs + " 毫秒）");
+    }
+
+    private static WorkspaceConfig BaseConfig => new()
+    {
+        OwnerName = "库主", EnableLanDiscovery = false, RegistryUrl = "", Paused = false, IdleOnlyHeavyConversion = false
+    };
+
+    // ------------------------------------------------------------------ N5
+
+    [Fact]
+    public void N5_MountSyncDue_WithExternalDb_Is_False_While_Source_Is_Unchanged()
+    {
+        var extDir = Directory.CreateDirectory(Path.Combine(_root, "external")).FullName;
+        var extDb = Path.Combine(extDir, "index.db");
+        // 库打开时会校验它，所以得是一个真的（空的）SQLite 库；IsMountSyncDue 本身只读文件头算签名
+        using (var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = extDb, Pooling = false }.ToString()))
+        {
+            conn.Open();
+            using var c = conn.CreateCommand();
+            c.CommandText = "CREATE TABLE documents (rel_path TEXT PRIMARY KEY, title TEXT, content TEXT, withdrawn INTEGER DEFAULT 0)";
+            c.ExecuteNonQuery();
+        }
+        SqliteConnection.ClearAllPools();
+        var bytes = File.ReadAllBytes(extDb);
+        Assert.True(bytes.Length >= 100);
+        var mdDir = Directory.CreateDirectory(Path.Combine(_root, "md")).FullName;
+
+        var profile = new LibraryProfile
+        {
+            Id = "m", Name = "挂载库", Mode = LibraryMode.MountedIndex, DataDir = Path.Combine(_root, "d"),
+            MountedIndexDbPath = extDb, MountedMarkdownDir = mdDir, Scope = ShareScope.LocalOnly
+        };
+        using var idx = new LibraryIndex(profile, deferInitialMountSync: true);
+        var compute = typeof(LibraryIndex).GetMethod("ComputeExternalDbSignature", BindingFlags.NonPublic | BindingFlags.Static, [typeof(string)])!;
+        var dbSig = (string)compute.Invoke(null, [extDb])!;
+        Assert.False(string.IsNullOrEmpty(dbSig));
+
+        // 同步成功后存的是完整签名「index.db 签名|md 目录|md 签名」
+        idx.SetMeta("mounted_src_db_sig", dbSig + "|" + mdDir + "|mdsig");
+        Assert.False(idx.IsMountSyncDue(TimeSpan.FromMinutes(5)));   // 源没动：不该同步（此前恒真）
+
+        // 老库只存了第一段：也认
+        idx.SetMeta("mounted_src_db_sig", dbSig);
+        Assert.False(idx.IsMountSyncDue(TimeSpan.FromMinutes(5)));
+
+        // 源 index.db 变了（文件头第 24~27 字节是 change counter）
+        bytes[26] ^= 0xFF;
+        File.WriteAllBytes(extDb, bytes);
+        idx.SetMeta("mounted_src_db_sig", dbSig + "|" + mdDir + "|mdsig");
+        Assert.True(idx.IsMountSyncDue(TimeSpan.FromMinutes(5)));
+    }
+
+    // ------------------------------------------------------------------ A3
+
+    [Fact]
+    public void A3_Scan_One_On_Mounted_Library_Is_Actually_Synced_After_The_First_Sync()
+    {
+        var mdDir = Directory.CreateDirectory(Path.Combine(_root, "mounted")).FullName;
+        File.WriteAllText(Path.Combine(mdDir, "a.md"), "# 甲\n\n正文甲。");
+        var cfg = BaseConfig;
+        cfg.Libraries =
+        [
+            new LibraryProfile
+            {
+                Id = "m", Name = "挂载库", Mode = LibraryMode.MountedIndex, DataDir = Path.Combine(_root, "d"),
+                MountedIndexDbPath = "", MountedMarkdownDir = mdDir, Scope = ShareScope.LocalOnly
+            }
+        ];
+        using var coord = new LibraryIndexingCoordinator(() => cfg);
+        coord.IsUserIdleOverrideForTests = () => true;
+        coord.Start();
+
+        WaitUntil(() => coord.GetWorkspaceSummary().TotalVisibleDocs >= 1, 20000, "挂载库首次同步");
+        WaitUntil(() => (bool)Get(coord, "_mountSyncedOnce")!, 10000, "「首次同步已完成」标记");
+
+        // 这次要验证的只有「点名」这一条路：把文件监听关掉（否则新文件会经防抖线程同步进来，分不出新旧代码）
+        foreach (var w in (List<FileSystemWatcher>)Get(coord, "_watchers")!) w.EnableRaisingEvents = false;
+        Thread.Sleep(2500);   // 让防抖队列里已有的事件排空
+        Set(coord, "_mountDirty", false);
+        Set(coord, "_sourceDirty", false);
+
+        // 源目录有了新内容，但没有任何文件事件
+        File.WriteAllText(Path.Combine(mdDir, "b.md"), "# 乙\n\n正文乙。");
+        Thread.Sleep(400);
+        Assert.Equal(1, coord.GetWorkspaceSummary().TotalVisibleDocs);   // 确认没被别的路径同步进来
+
+        var pending = (ConcurrentDictionary<string, byte>)Get(coord, "_pendingRetryLibs")!;
+        var idx = coord.GetPrimaryOrById("m")!;
+        var tickBefore = coord.RefreshSnapshotForLibrary(idx).ScanDoneTick;
+        coord.ScanLibrary("m");                                          // 卡片上的「立即更新」
+        // 界面等的就是这个信号：这一库「最近一轮处理结束」的时刻变新了
+        WaitUntil(() => coord.RefreshSnapshotForLibrary(idx).ScanDoneTick > tickBefore, 15000, "点名后这一库处理结束（scanDoneTick 变新）");
+        Assert.False(coord.RefreshSnapshotForLibrary(idx).Phase.Contains("converting"));
+        WaitUntil(() => coord.GetWorkspaceSummary().TotalVisibleDocs >= 2, 15000, "点名后挂载库被同步，新文档入库");
+        WaitUntil(() => !pending.ContainsKey("m"), 5000, "点名被消费");
+    }
+
+    // ------------------------------------------------------------------ A4
+
+    [Fact]
+    public void A4_Background_Work_Arriving_While_Busy_Is_Kept_Until_Idle()
+    {
+        var src = Directory.CreateDirectory(Path.Combine(_root, "src")).FullName;
+        var cfg = BaseConfig;
+        cfg.IdleOnlyHeavyConversion = true;                              // 开了「仅空闲时转换」
+        cfg.Libraries =
+        [
+            new LibraryProfile
+            {
+                Id = "s", Name = "自建库", Mode = LibraryMode.SourceFolders, DataDir = Path.Combine(_root, "d"),
+                SourceFolders = [src], Scope = ShareScope.LocalOnly
+            }
+        ];
+        using var coord = new LibraryIndexingCoordinator(() => cfg);
+        coord.IsUserIdleOverrideForTests = () => false;                  // 机器一直忙
+        coord.Start();
+        var wake = (ManualResetEventSlim)Get(coord, "_wakeWorker")!;
+
+        WaitUntil(() => (bool)Get(coord, "_mountSyncedOnce")!, 10000, "首轮跑完");
+        Thread.Sleep(1500);
+        Set(coord, "_mountDirty", false);
+        Set(coord, "_sourceDirty", false);
+
+        // 忙碌期间来了一份需要后台转换的文档（防抖线程的快速通道处理不了时，做的就是「置脏 + 唤醒」）
+        Set(coord, "_sourceDirty", true);
+        wake.Set();
+        Thread.Sleep(4000);                                              // 后台至少轮询过一轮
+        Assert.True((bool)Get(coord, "_sourceDirty")!, "机器忙、这一轮被跳过，待办必须留着");   // 此前在这里被清掉
+
+        // 机器空闲了：不需要再有任何文件变动，下一次轮询就把它做掉
+        coord.IsUserIdleOverrideForTests = () => true;
+        wake.Set();
+        WaitUntil(() => !(bool)Get(coord, "_sourceDirty")!, 10000, "空闲后待办被认领处理");
+    }
+
+    /// <summary>跑一轮全量扫描并等它结束。last_scan 只精确到秒：先跨过当前这一秒，免得和上一轮的值相同。</summary>
+    private static void Rescan(LibraryIndexingCoordinator coord, LibraryIndex idx, string what)
+    {
+        var before = idx.GetMeta("last_scan");
+        Thread.Sleep(1100);
+        coord.TriggerImmediateScanAll();
+        WaitUntil(() => idx.GetMeta("last_scan") != before, 15000, what);
+        Thread.Sleep(300);
+    }
+
+    // ------------------------------------------------------------------ A2
+
+    [Fact]
+    public void A2_Source_Folder_Temporarily_Unreachable_Is_Not_Treated_As_Deleted_And_Prune_Is_Refused()
+    {
+        var srcA = Directory.CreateDirectory(Path.Combine(_root, "A")).FullName;
+        var srcB = Directory.CreateDirectory(Path.Combine(_root, "B")).FullName;
+        File.WriteAllText(Path.Combine(srcA, "a.txt"), "正文甲。");
+        File.WriteAllText(Path.Combine(srcB, "b.txt"), "正文乙。");
+        var cfg = BaseConfig;
+        cfg.Libraries =
+        [
+            new LibraryProfile
+            {
+                Id = "s", Name = "自建库", Mode = LibraryMode.SourceFolders, DataDir = Path.Combine(_root, "d"),
+                SourceFolders = [srcA, srcB], Scope = ShareScope.LocalOnly
+            }
+        ];
+        using var coord = new LibraryIndexingCoordinator(() => cfg);
+        coord.IsUserIdleOverrideForTests = () => true;
+        coord.Start();
+        coord.TriggerImmediateScanAll();   // 文件在启动前就存在，没有文件事件：显式扫一轮
+        WaitUntil(() => coord.GetWorkspaceSummary().TotalVisibleDocs >= 2, 20000, "两篇入库");
+        var idx = coord.GetPrimaryOrById("s")!;
+        foreach (var w in (List<FileSystemWatcher>)Get(coord, "_watchers")!) w.EnableRaisingEvents = false;
+        Thread.Sleep(2500);
+        Set(coord, "_mountDirty", false);
+        Set(coord, "_sourceDirty", false);
+
+        // B 这个源目录掉线了（用改名模拟）。再跑一次全量扫描
+        var bOffline = srcB + "-offline";
+        Directory.Move(srcB, bOffline);
+        Rescan(coord, idx, "全量扫描完成");
+
+        // 掉线目录里的文档没有被判缺失；卡片上也不会出现「清理缺失源」
+        Assert.False(idx.ReadKnownStates()["B/b.txt.md"].SourceMissing);
+        Assert.Contains("没访问到", coord.LastScanError ?? "");
+
+        // 这时点「清理」：拒绝，一篇都不删
+        Assert.True(idx.HasUnreachableSourceFolder(out var which));
+        Assert.Equal(srcB, which);
+        Assert.Equal(0, idx.PruneGoneDocuments());
+        Assert.Equal(2, idx.Stats());
+
+        // A 里真的删了一篇：照常判缺失（真删的仍然管用）
+        File.Delete(Path.Combine(srcA, "a.txt"));
+        Rescan(coord, idx, "第二次全量扫描完成");
+        Assert.True(idx.ReadKnownStates()["A/a.txt.md"].SourceMissing);
+        // B 还掉线：仍然拒绝清理
+        Assert.Equal(0, idx.PruneGoneDocuments());
+        Assert.Equal(2, idx.Stats());
+
+        // B 恢复了：只清掉真删的那一篇
+        Directory.Move(bOffline, srcB);
+        Rescan(coord, idx, "第三次全量扫描完成");
+        Assert.False(idx.HasUnreachableSourceFolder(out _));
+        Assert.Equal(1, idx.PruneGoneDocuments());
+        Assert.Equal(1, idx.Stats());
+        Assert.True(idx.ReadKnownStates().ContainsKey("B/b.txt.md"));
+    }
+
+    [Fact]
+    public void A2_Enumeration_Reports_Unreachable_Roots_And_Subdirectories()
+    {
+        var ok = Directory.CreateDirectory(Path.Combine(_root, "ok")).FullName;
+        File.WriteAllText(Path.Combine(ok, "x.txt"), "x");
+        var missing = Path.Combine(_root, "not-mounted");
+        var scan = LibraryIndexingCoordinator.ScanCandidateFilesEx([ok, missing, "", missing]);
+        Assert.Single(scan.Files);
+        Assert.Equal([missing], scan.UnreachableDirs);          // 去重；空路径忽略
+        // 老入口保持原行为
+        Assert.Single(LibraryIndexingCoordinator.ScanCandidateFiles([ok, missing]));
+    }
+}

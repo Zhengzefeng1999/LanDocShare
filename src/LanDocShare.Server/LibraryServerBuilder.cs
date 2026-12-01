@@ -1259,11 +1259,8 @@ public static class LibraryServerBuilder
 
             if (incoming.Scope is ShareScope.Lan or ShareScope.People)
                 return Results.Json(new { error = "知识库共享范围仅支持「部门共享」或「仅本机自用」。" }, statusCode: !host.IsCurrentUserAdmin ? 403 : 400);
-            if (!host.IsCurrentUserAdmin)
-            {
-                if (incoming.Mode == LibraryMode.MountedIndex)
-                    return Results.Json(new { error = "挂载已有数据库索引为管理员高级功能，普通成员请直接选择文档文件夹建库。" }, statusCode: 403);
-            }
+            // 「挂载已有知识库」（只读旁路 index.db / Markdown 目录）对所有成员开放：读什么由 Windows 文件权限决定，
+            // 原库只读不改；新库的默认范围是「仅本机自用」，不会被意外共享。（2026-12-01 起，此前只给管理员）
 
             incoming.Name = string.IsNullOrWhiteSpace(incoming.Name) ? "我的知识库" : incoming.Name.Trim();
             if (string.IsNullOrWhiteSpace(incoming.Id))

@@ -294,14 +294,16 @@ public sealed class AccountAndRoleTests : IDisposable
         });
         Assert.Equal(HttpStatusCode.Forbidden, peopleLibResp.StatusCode);
 
+        // 2026-12-01 起：挂载已有知识库（只读旁路 index.db / Markdown 目录）对所有成员开放——
+        // 读什么由 Windows 文件权限决定、原库只读不改；Lan / People 两种范围仍然禁止（上面两条）。
         using var mountLibResp = await http.PostAsJsonAsync("/api/v2/admin/libraries/save", new
         {
             name = "旧库",
             mode = "MountedIndex",
             mountedMarkdownDir = docsDir,
-            scope = "Department"
+            scope = "LocalOnly"
         });
-        Assert.Equal(HttpStatusCode.Forbidden, mountLibResp.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, mountLibResp.StatusCode);
 
         // 普通成员建库选择 Department 正常通过
         using var okLibResp = await http.PostAsJsonAsync("/api/v2/admin/libraries/save", new

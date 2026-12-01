@@ -11,8 +11,11 @@
     python query.py search 乐平 --json          # 给程序读
 
 网络约定（设计 §7 / §8）：
-- 名单从登记中心 GET /libraries 拿，并缓存 24 h 备用；带上 identity.txt 的姓名后，
-  中心只返回"这个姓名/IP 有权限访问"的库。中心不通时用缓存 + 并发 /api/health 探活。
+- 名单 = 本机自己的库 + 登记中心 GET /libraries 拿到的别人共享的库（缓存 24 h 备用）；带上
+  identity.txt 的姓名后，中心只返回"这个姓名/IP 有权限访问"的库。中心不通时用缓存 + 并发 /api/health 探活。
+- 本机自己的库（含"仅本机自用"）从不向中心登记，所以单独从本机取：读 %LOCALAPPDATA%\\LanDocShare 下的
+  workspace.json（库端口、库主姓名）与 node_identity.json（本机管理令牌），回环 + 令牌 = 库主视角。
+  没装 LanDocShare 的机器自动跳过，行为与以前一致。
 - 每库 GET /api/search?q=…&limit=8&name=…，单库超时按"这个库历来多快"单独定
   （默认 1.2 s，连上不回的库压到 0.6 s，慢库放宽到 2 s），并发 32 路；
   某个库超时不报错，只在脚注里说"在线 X/Y 个库返回结果"。
@@ -162,14 +165,15 @@ class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_SameOriginRedirect)
 
 
-def _get_json(url: str, timeout: float = TIMEOUT) -> dict:
+def _get_json(url: str, timeout: float = TIMEOUT, headers: dict | None = None) -> dict:
     # OpenerDirector.open 不接受 context 参数：需要指纹固定时现建一个带 HTTPSHandler(context=…) 的 opener
     opener = _OPENER
     if url.lower().startswith("https://"):
         ctx = _ssl_context(url)
         if ctx is not None:
             opener = urllib.request.build_opener(_SameOriginRedirect, urllib.request.HTTPSHandler(context=ctx))
-    with opener.open(url, timeout=timeout) as resp:  # noqa: S310 - 内网地址
+    req = urllib.request.Request(url, headers=headers or {})
+    with opener.open(req, timeout=timeout) as resp:  # noqa: S310 - 内网地址
         return json.loads(resp.read(MAX_RESPONSE_BYTES + 1).decode("utf-8") or "{}")
 
 
@@ -256,6 +260,84 @@ def _health_ok(url: str, timeout: float = 1.5) -> bool:
 
 
 # ---------------------------------------------------------------- 查询与合并
+def _lan_share_home() -> Path:
+    # LANDOC_HOME 可覆盖：测试/多实例排查时指向别处，免得读到真实安装的那一份
+    override = os.environ.get("LANDOC_HOME")
+    if override:
+        return Path(override)
+    return Path(os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")) / "LanDocShare"
+
+
+def local_node() -> dict:
+    """本机 LanDocShare 的库服务：端口、本机管理令牌、库主姓名。
+
+    读不到（没装程序 / 从没启动过 / 不是本用户）就返回空 dict——这台机器就只查中心名单，与以前一致。
+    令牌只在内存里用于向 127.0.0.1 发请求，不落盘、不打印。
+    """
+    home = _lan_share_home()
+    try:
+        ident = json.loads((home / "node_identity.json").read_text(encoding="utf-8-sig"))
+        token = str(ident.get("LocalAdminToken") or "").strip()
+    except (OSError, ValueError):
+        return {}
+    if not token:
+        return {}
+    port, owner = 8766, ""
+    try:
+        ws = json.loads((home / "workspace.json").read_text(encoding="utf-8-sig"))
+        port = int(ws.get("port") or port)
+        owner = str(ws.get("ownerName") or "").strip()
+    except (OSError, ValueError, TypeError):
+        pass
+    return {"port": port, "token": token, "owner": owner}
+
+
+def local_libraries() -> list:
+    """本机自己的全部库（含"仅本机自用"）。拿不到就返回空列表，任何异常都不抛。"""
+    node = local_node()
+    if not node:
+        return []
+    base = f"http://127.0.0.1:{node['port']}/"
+    try:
+        payload = _get_json(base + "api/v2/admin/dashboard", timeout=1.5, headers={"X-LanDoc-Admin": node["token"]})
+    except (OSError, ValueError, urllib.error.URLError):
+        return []
+    owner = node["owner"] or "本机"
+    out = []
+    for item in payload.get("libraries") or []:
+        if not isinstance(item, dict):
+            continue
+        prof = item.get("profile") or {}
+        prog = item.get("progress") or {}
+        lib_name = str(prof.get("name") or "").strip()
+        if not lib_name:
+            continue
+        out.append(
+            {
+                "name": owner,
+                "lib_name": lib_name,
+                "lib_id": str(prof.get("id") or ""),
+                "url": base,
+                "doc_count": int(prog.get("visibleDocs") or 0),
+                "scope": str(prof.get("scope") or ""),
+                "online": True,
+                "local": True,
+                # 令牌不放进条目：libs --json 会把条目原样打印出来
+            }
+        )
+    return out
+
+
+def merge_local_first(local: list, libraries: list) -> list:
+    """本机自己的库排前面；中心名单里「我自己」的那条同名部门共享库去掉（本机视角更全）。"""
+    if not local:
+        return libraries
+    local_names = {lib["lib_name"] for lib in local}
+    owner = local[0]["name"]
+    rest = [lib for lib in libraries if not (lib.get("name") == owner and lib.get("lib_name") in local_names)]
+    return local + rest
+
+
 def personal_name() -> str:
     try:
         return (data_dir() / "identity.txt").read_text(encoding="utf-8").strip()
@@ -382,8 +464,15 @@ def search_one(
     if reason:
         return {"lib": lib, "ok": False, "error": reason, "results": [], "elapsed_ms": 0.0}
     url = urllib.parse.urljoin(base, "api/search") + "?" + urllib.parse.urlencode(params)
+    # 本机自己的库：回环 + 本机管理令牌 = 库主视角，才查得到"仅本机自用"的那些。
+    # 令牌现取、只在内存里用：不放进条目（libs --json 会把条目原样打印），也不落盘。
+    req_headers = None
+    if lib.get("local"):
+        token = local_node().get("token")
+        if token:
+            req_headers = {"X-LanDoc-Admin": token}
     try:
-        payload = _get_json(url, timeout=timeout)
+        payload = _get_json(url, timeout=timeout, headers=req_headers)
         elapsed = (time.perf_counter() - started) * 1000
         return {
             "lib": lib,
@@ -757,6 +846,10 @@ def _lib_param(lib: dict) -> str:
 def cmd_libs(args) -> int:
     name = personal_name()
     libraries, source = fetch_libraries(name)
+    local = local_libraries()
+    if local:
+        libraries = merge_local_first(local, libraries)
+        source = source + "+local" if source != "none" else "local"
     if args.json:
         print(
             json.dumps(
@@ -783,6 +876,11 @@ def cmd_search(args) -> int:
     cfg = load_config()
     name = personal_name()
     libraries, source = fetch_libraries(name)
+    # 本机自己的库排在前面（含"仅本机自用"）——这些库从不向中心登记，只在本人机器上可查
+    local = local_libraries()
+    if local:
+        libraries = merge_local_first(local, libraries)
+        source = source + "+local" if source != "none" else "local"
     if args.lib:
         libraries = [
             lib

@@ -31,8 +31,8 @@ if ($WithFlavor) {
 # ---- 版本号：三处必须一致（脚本字面量 / Directory.Build.props / AppConstants.Version）----
 # 踩过的坑（2026-11-29）：改完代码忘了升版本号，中心发布的版本号与已装机器相同，
 # 结果「已装机器永远看不到更新」，只能手工换包。这里硬拦：同一版本号不允许重新打包。
-$newVersion = "1.2.33"
-$manifestVersion = "1.2.33"
+$newVersion = "1.2.34"
+$manifestVersion = "1.2.34"
 if ($manifestVersion -ne $newVersion) { throw "脚本内部版本号不一致：`$newVersion=$newVersion，清单 version=$manifestVersion" }
 $propsText = Get-Content -LiteralPath (Join-Path $root "Directory.Build.props") -Raw
 $mProps = [regex]::Match($propsText, '<VersionPrefix>\s*([0-9]+\.[0-9]+\.[0-9]+)\s*</VersionPrefix>')
@@ -231,11 +231,10 @@ if ($NotesFile -and (Test-Path $NotesFile)) {
 } else {
     # 面向普通用户的更新说明：只写「这次修了什么、要不要动」，历史流水在 CHANGELOG.md
     $notes = @(
-        "修复：安装包卸载时会把安装目录里的东西全部删掉，现在卸载只删软件自己的文件，你放进安装目录的东西原样保留",
-        "安全：打开含宏的 Word / 演示文档前，先确认「宏已禁用」确实生效；只有 WPS 的电脑上 .ppt / .dps 演示文档暂不入库（.pptx 不受影响）",
-        "修复：共享盘掉线、移动硬盘没插时，不再把整个目录判成「源文件已移除」；有目录访问不到时不允许「清理缺失源」",
-        "修复：用 HTTPS 的库、以及挂载库点「立即更新」升不上去 / 没反应；卡片「立即更新」的完成提示以实际处理完为准",
-        "安装版：升级后「应用和功能」里显示的版本和大小会同步（从下一次升级起生效；本次升级是由旧版本的更新程序执行的）"
+        "修复：同事装上 AI 检索 skill 后，查不到自己机器上的库（只看到别人共享的那几个）。现在 skill 会先查你自己本机的库，包括「仅本机自用」的",
+        "改进：普通用户也能「挂载已有知识库」了（之前只有管理员有那个按钮）。挂载是只读的，不会改动原库",
+        "安装版升级后，「应用和功能」里显示的版本和大小会自动同步成新版本",
+        "修复：卡片上的「立即更新」点完一直显示「更新中」；现在以实际处理完成为准"
     )
 }
 $manifestTable = @{

@@ -383,9 +383,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
           <p className="mt-1 max-w-xl text-sm leading-relaxed text-slate-600 dark:text-zinc-400">
             {hasLibraries
               ? '在这里管理文档目录、更新索引和设置各库的共享范围。'
-              : isAdmin
-                ? '选择存放 Word、PPT、PDF 或 Markdown 的目录。已有索引文件时，可以直接挂载。'
-                : '选择存放 Word、PPT、PDF 或 Markdown 的办公文档文件夹，系统自动建立可检索资料库（不改动原文件）。'}
+              : '选择存放 Word、PPT、PDF 或 Markdown 的目录建库；已有 index.db 或整理好的 Markdown 目录时，可以直接挂载（原库只读、不改一个字节）。'}
           </p>
         </div>
 
@@ -398,16 +396,14 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
             <Plus className="h-4 w-4" />
             选择文件夹建库
           </button>
-          {isAdmin && (
-            <button
-              type="button"
-              onClick={() => openNewModal('MountedIndex')}
+          <button
+            type="button"
+            onClick={() => openNewModal('MountedIndex')}
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
             >
-              <Database className="h-4 w-4" />
-              挂载已有知识库
-            </button>
-          )}
+            <Database className="h-4 w-4" />
+            挂载已有知识库
+          </button>
           {hasLibraries && (
           <button
             type="button"

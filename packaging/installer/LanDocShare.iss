@@ -318,6 +318,11 @@ begin
   DataDir := ExpandConstant('{localappdata}') + '\' + DataDirName;
   if gRemoveUserData and DirExists(DataDir) then
     DelTree(DataDir, True, True, True);
-  { 安装目录里只剩程序自己生成的零星文件（比如更新标记）和空目录时一并清掉；目录里还有别的文件就原样保留 }
-  DelTree(ExpandConstant('{app}'), False, True, True);
+  { 只收掉程序自己生成的零星文件（更新标记、日志目录）和空目录；目录里还有别的文件就原样保留。
+    DelTree 的后两个参数是 DeleteFiles / DeleteSubdirsAlso。v1.2.32 之前写的是 (False, True, True)，
+    意思是「删掉安装目录下的所有文件和子目录」——用户放进安装目录的东西一卸载就没了，和上面的注释正好相反。
+    packaging\build-installer.ps1 的自检会在安装目录里放一个用户文件，卸载后断言它还在。 }
+  DeleteFile(ExpandConstant('{app}\.landoc-ready'));
+  DelTree(ExpandConstant('{app}\logs'), True, True, True);
+  DelTree(ExpandConstant('{app}'), True, False, True);
 end;

@@ -74,10 +74,10 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 }
 if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$') { Fail "版本号格式不对：'$Version'" }
 if ([string]::IsNullOrWhiteSpace($OutputDir)) { $OutputDir = $distDir }
-if ([string]::IsNullOrWhiteSpace($PortableZip)) { $PortableZip = Join-Path $distDir 'LanDocShare-portable-win-x64.zip' }
+if ([string]::IsNullOrWhiteSpace($PortableZip)) { $PortableZip = Join-Path $distDir 'LanDocShare.zip' }   # v1.2.30 起只有这一种包
 $OutputDir = [System.IO.Path]::GetFullPath($OutputDir)
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
-if (-not (Test-Path -LiteralPath $PortableZip)) { Fail "找不到便携版发布包：$PortableZip（先跑 packaging\build-release-portable.ps1）" }
+if (-not (Test-Path -LiteralPath $PortableZip)) { Fail "找不到发布包：$PortableZip（先跑 packaging\build-release.ps1）" }
 foreach ($must in @($issPath, $readmeTemplate, (Join-Path $PSScriptRoot (Join-Path 'installer' 'ChineseSimplified.isl')))) {
     if (-not (Test-Path -LiteralPath $must)) { Fail "安装包脚本缺文件：$must" }
 }
@@ -87,7 +87,7 @@ $zipSha = ReadSha256 $PortableZip
 Write-Host ("输入：{0}`n      {1} 字节  sha256={2}" -f $PortableZip, (Get-Item -LiteralPath $PortableZip).Length, $zipSha) -ForegroundColor DarkGray
 
 # 同目录的便携版清单如果存在，必须和这个 zip 一致（说明它确实是正式签过名的那一个包）
-$signedManifest = Join-Path (Split-Path -Parent $PortableZip) 'latest-portable.json'
+$signedManifest = Join-Path (Split-Path -Parent $PortableZip) 'latest.json'
 if (Test-Path -LiteralPath $signedManifest) {
     $pm = Get-Content -LiteralPath $signedManifest -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($pm.version -and [string]$pm.version -ne $Version) { Fail "版本对不上：latest-portable.json 是 v$($pm.version)，要打的版本号是 v$Version。" }
@@ -282,16 +282,37 @@ if (-not $SkipSelfTest) {
         $dummy = Start-Process -FilePath $dummyExe -ArgumentList @('-n', '99999', '127.0.0.1') -WindowStyle Hidden -PassThru
         Start-Sleep -Seconds 1
         if ($dummy.HasExited) { Fail '替身进程没能启动，没法测「关闭正在运行的实例」。' }
+        # 用户放进安装目录的东西，卸载绝不能动。
+        # v1.2.32 的卸载脚本把 DelTree 的参数写反了，会把整个安装目录清空——而当时的自检把「目录被清空」当成了正确结果。
+        $userKeep = Join-Path $testDir 'user-keep.txt'
+        $userSubKeep = Join-Path $testDir 'user-docs\notes.docx'
+        Set-Content -LiteralPath $userKeep -Value 'user data' -Encoding UTF8
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $userSubKeep) | Out-Null
+        Set-Content -LiteralPath $userSubKeep -Value 'user data' -Encoding UTF8
+        # 程序运行期自己生成的零星文件：卸载时应当收掉
+        Set-Content -LiteralPath (Join-Path $testDir '.landoc-ready') -Value '{}' -Encoding UTF8
+        New-Item -ItemType Directory -Force -Path (Join-Path $testDir 'logs') | Out-Null
+        Set-Content -LiteralPath (Join-Path $testDir 'logs\macro-documents.log') -Value 'x' -Encoding UTF8
+        $keepNames = @('unins000.exe', 'unins000.dat', 'selftest-dummy\LanDocShare.exe', 'user-keep.txt', 'user-docs\notes.docx', '.landoc-ready', 'logs\macro-documents.log')
+        $installedNames = @(Get-ChildItem -LiteralPath $testDir -Recurse -File -Force |
+            ForEach-Object { $_.FullName.Substring($testDir.Length + 1) } | Where-Object { $keepNames -notcontains $_ })
+
         $uninstaller = Join-Path $testDir 'unins000.exe'
         if (-not (Test-Path -LiteralPath $uninstaller)) { Fail '安装目录里没有 unins000.exe。' }
         $uninstallProcess = Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -PassThru -Wait
         if ($uninstallProcess.ExitCode -ne 0) { Fail "静默卸载返回 $($uninstallProcess.ExitCode)。" }
-        $waitedSeconds = 0
-        while ((Test-Path -LiteralPath $testDir) -and $waitedSeconds -lt 60) { Start-Sleep -Milliseconds 500; $waitedSeconds += 0.5 }
-        if (Test-Path -LiteralPath $testDir) {
-            $leftovers = @(Get-ChildItem -LiteralPath $testDir -Recurse -File | Select-Object -First 5 -ExpandProperty Name)
-            Fail ("卸载后安装目录还在：$testDir（残留：{0}）" -f ($leftovers -join ', '))
+        Start-Sleep -Seconds 2   # 等卸载程序收尾（它自己最后才删掉 unins000.*）
+
+        # ① 用户的东西必须原样保留
+        foreach ($keep in $userKeep, $userSubKeep) {
+            if (-not (Test-Path -LiteralPath $keep)) { Fail "卸载把用户放在安装目录里的文件删掉了：$keep" }
         }
+        # ② 安装包装进去的文件必须都清掉
+        $leftoverInstalled = @($installedNames | Where-Object { Test-Path -LiteralPath (Join-Path $testDir $_) })
+        if ($leftoverInstalled.Count -gt 0) { Fail ("卸载后安装包的文件还在：{0}" -f (($leftoverInstalled | Select-Object -First 5) -join ', ')) }
+        # ③ 程序自己生成的零星文件和目录应当收掉
+        if (Test-Path -LiteralPath (Join-Path $testDir '.landoc-ready')) { Fail '卸载后 .landoc-ready 还在。' }
+        if (Test-Path -LiteralPath (Join-Path $testDir 'logs')) { Fail '卸载后 logs 目录还在。' }
         if (Get-ItemProperty -LiteralPath $uninstallRegPath -ErrorAction SilentlyContinue) { Fail '卸载后「应用和功能」里的条目还在。' }
         if (-not $dummy.WaitForExit(15000)) { Fail '卸载程序没有关掉安装目录里正在运行的实例（替身进程还活着）。' }
         if ([string](Get-ItemProperty -LiteralPath $runRegPath -ErrorAction SilentlyContinue).'LanDocShare' -ne $runValueBefore) { Fail '卸载改动了开机自启项。' }
@@ -301,7 +322,7 @@ if (-not $SkipSelfTest) {
             if (-not $dataDirExistedBefore) { Fail '安装/卸载凭空建出了用户数据目录。' }
         }
         elseif ($dataDirExistedBefore) { Fail '静默卸载把用户数据目录删掉了（应当保留）。' }
-        Write-Host ("自检通过：{0} 个文件逐一比对一致；有开始菜单项、未建桌面快捷方式、未改开机自启；卸载时能关掉正在运行的实例，卸载后全部清干净，并保留了用户数据。" -f $expected.Count) -ForegroundColor DarkGray
+        Write-Host ("自检通过：{0} 个文件逐一比对一致；有开始菜单项、未建桌面快捷方式、未改开机自启；卸载时能关掉正在运行的实例，卸载后安装包的文件清干净、用户放在安装目录里的文件和用户数据都保留。" -f $expected.Count) -ForegroundColor DarkGray
     }
     catch {
         $failure = $_

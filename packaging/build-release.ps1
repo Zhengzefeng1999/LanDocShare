@@ -31,8 +31,8 @@ if ($WithFlavor) {
 # ---- 版本号：三处必须一致（脚本字面量 / Directory.Build.props / AppConstants.Version）----
 # 踩过的坑（2026-11-29）：改完代码忘了升版本号，中心发布的版本号与已装机器相同，
 # 结果「已装机器永远看不到更新」，只能手工换包。这里硬拦：同一版本号不允许重新打包。
-$newVersion = "1.2.34"
-$manifestVersion = "1.2.34"
+$newVersion = "1.2.35"
+$manifestVersion = "1.2.35"
 if ($manifestVersion -ne $newVersion) { throw "脚本内部版本号不一致：`$newVersion=$newVersion，清单 version=$manifestVersion" }
 $propsText = Get-Content -LiteralPath (Join-Path $root "Directory.Build.props") -Raw
 $mProps = [regex]::Match($propsText, '<VersionPrefix>\s*([0-9]+\.[0-9]+\.[0-9]+)\s*</VersionPrefix>')
@@ -231,10 +231,10 @@ if ($NotesFile -and (Test-Path $NotesFile)) {
 } else {
     # 面向普通用户的更新说明：只写「这次修了什么、要不要动」，历史流水在 CHANGELOG.md
     $notes = @(
-        "修复：同事装上 AI 检索 skill 后，查不到自己机器上的库（只看到别人共享的那几个）。现在 skill 会先查你自己本机的库，包括「仅本机自用」的",
-        "改进：普通用户也能「挂载已有知识库」了（之前只有管理员有那个按钮）。挂载是只读的，不会改动原库",
-        "安装版升级后，「应用和功能」里显示的版本和大小会自动同步成新版本",
-        "修复：卡片上的「立即更新」点完一直显示「更新中」；现在以实际处理完成为准"
+        "修复：卡片上的「立即更新」点完一直显示「更新中」——这一次是真的修好了（上一版只发出了一半信号，界面读不到）",
+        "修复：同事装上 AI 检索 skill 后查不到自己机器上的库；现在会先查你自己本机的库（含「仅本机自用」）",
+        "改进：普通用户也能「挂载已有知识库」了（只读，不改动原库）",
+        "安装版升级后，「应用和功能」里显示的版本和大小会自动同步"
     )
 }
 $manifestTable = @{

@@ -294,6 +294,9 @@ def local_node() -> dict:
 
 def local_libraries() -> list:
     """本机自己的全部库（含"仅本机自用"）。拿不到就返回空列表，任何异常都不抛。"""
+    # LANLIB_NO_LOCAL=1：只查中心名单（测试用；也给「只想看全院、不想看自己本机」的场景留个开关）
+    if (os.environ.get("LANLIB_NO_LOCAL") or os.environ.get("LANDOC_SHARE_NO_LOCAL") or "").strip() not in ("", "0"):
+        return []
     node = local_node()
     if not node:
         return []

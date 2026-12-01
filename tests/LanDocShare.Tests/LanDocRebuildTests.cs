@@ -395,6 +395,10 @@ public sealed class LanDocRebuildTests : IDisposable
             psi.Environment["LANLIB_REGISTRY"] = $"http://127.0.0.1:{hubPort}";
             psi.Environment["LANLIB_HOME"] = skillHome;
             psi.Environment["PYTHONIOENCODING"] = "utf-8";
+            // 本机可能有真实的 LanDocShare：把 skill 读「本机自己的库」的那条路指到空目录，
+            // 否则它会去查本机真实库并和本测试的假中心混在一起（本测试只关心联邦检索这一段）。
+            psi.Environment["LANDOC_HOME"] = skillHome;
+            psi.Environment["LANDOC_SHARE_NO_LOCAL"] = "1";
             using var proc = Process.Start(psi)!;
             var pyOut = await proc.StandardOutput.ReadToEndAsync();
             var pyErr = await proc.StandardError.ReadToEndAsync();

@@ -290,9 +290,13 @@ public sealed class SchedulerFixTests : IDisposable
         var pending = (ConcurrentDictionary<string, byte>)Get(coord, "_pendingRetryLibs")!;
         for (int round = 1; round <= 2; round++)              // 连点两次，每次都要有信号
         {
-            var tickBefore = coord.RefreshSnapshotForLibrary(idx).ScanDoneTick;
+            // 注意要读界面真正读的那份（GetAllLibraryStates 返回缓存快照）；RefreshSnapshotForLibrary 会顺手重建快照，
+            // 正好把这个 bug 掩盖掉（1.2.34 就是这样漏掉的）。
+            long Tick() => coord.GetAllLibraryStates().First(x => x.Profile.Id == "s").Progress.ScanDoneTick;
+            coord.RefreshSnapshotForLibrary(idx);   // 预热：让缓存里有旧条目（生产上界面早就刷过）
+            var tickBefore = Tick();
             coord.ScanLibrary("s");
-            WaitUntil(() => coord.RefreshSnapshotForLibrary(idx).ScanDoneTick > tickBefore, 15000,
+            WaitUntil(() => Tick() > tickBefore, 15000,
                 "第 " + round + " 次：没有新文档时点名也要发「处理结束」信号");
             WaitUntil(() => !pending.ContainsKey("s"), 5000, "第 " + round + " 次：点名被消费");
             Assert.Equal(1, coord.GetWorkspaceSummary().TotalVisibleDocs);
@@ -328,9 +332,11 @@ public sealed class SchedulerFixTests : IDisposable
 
         coord.IsUserIdleOverrideForTests = () => false;      // 机器正忙
         var pending = (ConcurrentDictionary<string, byte>)Get(coord, "_pendingRetryLibs")!;
-        var tickBefore = coord.RefreshSnapshotForLibrary(idx).ScanDoneTick;
+        long Tick() => coord.GetAllLibraryStates().First(x => x.Profile.Id == "s").Progress.ScanDoneTick;
+        coord.RefreshSnapshotForLibrary(idx);   // 预热：让缓存里有旧条目（生产上界面早就刷过）
+        var tickBefore = Tick();
         coord.ScanLibrary("s");                              // 用户明确点的更新：不该等空闲
-        WaitUntil(() => coord.RefreshSnapshotForLibrary(idx).ScanDoneTick > tickBefore, 15000, "机器忙时用户点的更新也要马上处理");
+        WaitUntil(() => Tick() > tickBefore, 15000, "机器忙时用户点的更新也要马上处理");
         WaitUntil(() => !pending.ContainsKey("s"), 5000, "点名被消费");
     }
 }

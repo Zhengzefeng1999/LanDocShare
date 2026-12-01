@@ -810,6 +810,9 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                                 // 不经过它自己的收尾段。2026-12-01 发 1.2.33 后在工作台实测：卡片点「立即更新」后
                                 // 一直显示「更新中」，后台其实几毫秒就处理完了，只是没发信号。
                                 _scanDone[idx.Profile.Id] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                                // 界面读的是缓存快照（_progress），只写字典不重建快照，界面就永远看不到「处理结束」——
+                                // 1.2.34 现场实测：prune 之类的操作顺手重建快照后时间戳立刻就有了。
+                                try { RefreshSnapshotForLibrary(idx); } catch { }
                             }
                         }
 

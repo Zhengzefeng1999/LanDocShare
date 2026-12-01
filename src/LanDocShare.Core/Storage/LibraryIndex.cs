@@ -2962,6 +2962,75 @@ public sealed class LibraryIndex : IDisposable
         return map;
     }
 
+    /// <summary>
+    /// 【第五批·灰度兼容】按「纯文件名」找候选 rel_path（不带目录、带或不带 .md 均可），
+    /// 供混跑期老桌面端 / 老 query.py 用 path=&lt;纯文件名&gt; 取表时做兜底。
+    /// 只返回路径**字符串**（不向调用方泄露，由调用方判唯一性后再取表）：
+    /// 只有全库唯一命中时才允许返回，多目录同名的一律由上层失败关闭。
+    /// 安全约束同 ExtractTables：只认 .md 记录，直连挂载的表格类文件一律不给。
+    /// </summary>
+    public List<string> FindDocumentPathsByPureFileName(string pureFileName, bool includeWithdrawn = false)
+    {
+        var empty = new List<string>();
+        if (!CanReadDocuments) return empty;
+        var name = (pureFileName ?? "").Replace('\\', '/').Trim();
+        if (name.Length == 0) return empty;
+        // 带了目录分隔符就说明调用方是在试“路径”，不该走纯文件名兜底
+        if (name.Contains('/') || name.Contains('\\')) return empty;
+        var withMd = name.EndsWith(".md", StringComparison.OrdinalIgnoreCase) ? name : name + ".md";
+        // 外层扩展名（规程.xlsx.md 这种）不能是表格类
+        var innerExt = Path.GetExtension(Path.GetFileNameWithoutExtension(withMd));
+        if (AppConstants.SkippedTableExtensions.Contains(innerExt)) return empty;
+
+        // 自建库索引里的 rel_path 是「源相对路径 + .md」（规程.md → 规程.md.md），
+        // 所以候选末尾可能是 <name> / <name>.md / <name>.md.md 三种；粗筛用两种 LIKE 兜住，精确判定放在内存里做。
+
+        try
+        {
+            using var conn = OpenPrimaryConnection(readOnly: true);
+            var cols = GetColumns(conn, "documents");
+            var cond = (!includeWithdrawn && cols.Contains("withdrawn")) ? " AND withdrawn = 0" : "";
+            cond += DirectMountTableFilterSql(cols);
+
+            // 先用 SQL 粗筛（末尾匹配 + ESCAPE 转义，防文件名里的 % _ 当通配符），再在内存里做精确的同名判定：
+            // 自建库的 rel_path 是「源相对路径 + .md」（规程.md → 规程.md.md），所以候选末尾可能是
+            // <name> / <name>.md / <name>.md.md；三个 LIKE 全部试过，唯一的精确判定在内存里做（fail-closed）。
+            var sql = "SELECT rel_path FROM documents WHERE (lower(COALESCE(rel_path,'')) LIKE $pat ESCAPE '\\' OR lower(COALESCE(rel_path,'')) LIKE $pat2 ESCAPE '\\' OR lower(COALESCE(rel_path,'')) LIKE $pat3 ESCAPE '\\')" + cond;
+            var hits = new List<string>();
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = sql;
+                cmd.Parameters.AddWithValue("$pat", "%" + EscapeLikePattern(name.ToLowerInvariant()));
+                cmd.Parameters.AddWithValue("$pat2", "%" + EscapeLikePattern(name.ToLowerInvariant()) + ".md");
+                cmd.Parameters.AddWithValue("$pat3", "%" + EscapeLikePattern(withMd.ToLowerInvariant()) + ".md");
+                using var r = cmd.ExecuteReader();
+                while (r.Read() && hits.Count <= 64) hits.Add(r.GetString(0));
+            }
+            if (hits.Count == 0) return empty;
+
+            var wanted = Path.GetFileName(withMd);
+            // 自建库的 rel_path 是「源相对路径 + .md」（规程.md → 规程.md.md），老客户端拿到/记住的纯文件名是「规程.md」。
+            // 同名判定时把候选末尾的一个 .md 去掉再比对，两种写法都能命中。
+            static string StripOneMd(string s)
+                => s.EndsWith(".md", StringComparison.OrdinalIgnoreCase) ? s[..^3] : s;
+            return hits
+                .Select(h => NormalizeRelPath(h))
+                .Where(h => h.EndsWith(".md", StringComparison.OrdinalIgnoreCase))
+                .Where(h =>
+                {
+                    var fileName = Path.GetFileName(h);
+                    return string.Equals(fileName, wanted, StringComparison.OrdinalIgnoreCase) ||
+                           string.Equals(StripOneMd(fileName), wanted, StringComparison.OrdinalIgnoreCase);
+                })
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+        catch
+        {
+            return empty;
+        }
+    }
+
     /// <summary>当前库内是否存在该 rel_path（取表前做一次存在性确认，避免拿 doc_ref 探测不存在的路径）。</summary>
     public bool HasDocument(string relPath, bool includeWithdrawn = false)
     {

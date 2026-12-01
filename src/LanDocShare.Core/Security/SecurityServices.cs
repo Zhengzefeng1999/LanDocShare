@@ -453,6 +453,39 @@ public sealed class NodeIdentityStore
             return false;
         }
     }
+
+    /// <summary>
+    /// 【第五批·灰度兼容】花名册角色表的独立签名。单独一个前缀，与 <c>landoc-dept-roster|</c> 互不干扰：
+    /// Members 的签名字节保持 v1.2.36 原样（老客户端验得过），角色另走这一条。
+    /// </summary>
+    public string SignDepartmentRosterRoles(string department, long rosterVersion, string rolesJson)
+    {
+        using var ecdsa = ECDsa.Create();
+        ecdsa.ImportFromPem(PrivateKeyPem);
+        var canonical = $"landoc-dept-roles|{department.Trim()}|{rosterVersion}|{Sha256Hex(rolesJson ?? "{}")}";
+        var bytes = Encoding.UTF8.GetBytes(canonical);
+        return Convert.ToBase64String(ecdsa.SignData(bytes, HashAlgorithmName.SHA256));
+    }
+
+    /// <summary>【第五批·灰度兼容】校验角色表签名（fail-closed：任何异常/空参都是 false）。</summary>
+    public static bool VerifyDepartmentRosterRoles(string? publicKeyPem, string department, long rosterVersion, string rolesJson, string signatureBase64)
+    {
+        if (string.IsNullOrWhiteSpace(publicKeyPem) || string.IsNullOrWhiteSpace(signatureBase64))
+            return false;
+        try
+        {
+            using var ecdsa = ECDsa.Create();
+            ecdsa.ImportFromPem(publicKeyPem.Trim());
+            var canonical = $"landoc-dept-roles|{department.Trim()}|{rosterVersion}|{Sha256Hex(rolesJson ?? "{}")}";
+            var bytes = Encoding.UTF8.GetBytes(canonical);
+            var sig = Convert.FromBase64String(signatureBase64);
+            return ecdsa.VerifyData(bytes, sig, HashAlgorithmName.SHA256);
+        }
+        catch
+        {
+            return false;
+        }
+    }
 }
 
 public sealed record FenceStatus(

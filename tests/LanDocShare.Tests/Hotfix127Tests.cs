@@ -136,11 +136,16 @@ public sealed class Hotfix127Tests : IDisposable
         const string path = "/register";
         var body = JsonSerializer.Serialize(new { name = h.UserName, port = 8766, lib_name = "王五的资料库", doc_count = 3, version = "1.2.27" });
 
-        // P1-4：带请求体的写接口不再接受「不绑定请求体哈希」的旧格式签名（改包重放验不出来）→ 403
+        // 【第五批·灰度兼容】/register 不再一刀切拒绝 v1 旧格式：v1.2.30~v1.2.36 的老客户端首次启动拿到中心版本前
+        // 只会对 /register 发 v1 签名，兼容放行（仍受禁空白 Base64、low-S 重放保护）。
+        // 新客户端依旧发 v2（nonce + 目标主机 + 请求体哈希），安全性不降。两行都应 200 且 verified=true。
         var legacy = Signed(h.Device, false, HttpMethod.Post, h.HubUrl, path, h.UserName, body);
         legacy.Content = new StringContent(body, Encoding.UTF8, "application/json");
         using var legacyResp = await h.Http.SendAsync(legacy);
-        Assert.Equal(HttpStatusCode.Forbidden, legacyResp.StatusCode);
+        var legacyBody = await legacyResp.Content.ReadAsStringAsync();
+        Assert.True(legacyResp.StatusCode == HttpStatusCode.OK, $"{(int)legacyResp.StatusCode} {legacyBody}");
+        using (var legacyDoc = JsonDocument.Parse(legacyBody))
+            Assert.True(legacyDoc.RootElement.GetProperty("verified").GetBoolean());
 
         var v2 = Signed(h.Device, true, HttpMethod.Post, h.HubUrl, path, h.UserName, body);
         v2.Content = new StringContent(body, Encoding.UTF8, "application/json");

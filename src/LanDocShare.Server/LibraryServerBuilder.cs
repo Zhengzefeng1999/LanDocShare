@@ -1029,7 +1029,33 @@ public static class LibraryServerBuilder
             var tables = index.ExtractTables(candidate, includeWithdrawn: isOwner);
             if (tables is not null) return (tables, index);
         }
-        return (null, null);
+
+        // 【第五批·灰度兼容】混跑期兜底：新版库对普通成员的 /api/search 只回纯文件名 + doc_ref，
+        // 还没升级的老桌面端 / 老 query.py 拿不到 doc_ref，只能拿纯文件名来 /api/tables?path=<纯文件名>。
+        // 仅当：①按完整 rel_path 一律没命中（上面循环已全失败）；②reqPath 不含任何路径分隔符；
+        // ③调用方是普通成员（库主/管理员看得到目录，按完整路径取表，静默改按文件名猜反而会拿错文件）。
+        // 命中要求全部已授权库内只有 1 篇同名文档，多目录同名歧义一律不猜（保持 404，引导用 doc_ref）。
+        if (isOwner) return (null, null);
+        var pureName = PeerAuthService.PureFileName(documentPath);
+        if (pureName.Length == 0) return (null, null);
+        if (pureName.Contains('/') || pureName.Contains('\\')) return (null, null);
+
+        List<TableBlockDto>? uniqueTables = null;
+        LibraryIndex? uniqueIndex = null;
+        int matches = 0;
+        foreach (var (_, index) in libraries)
+        {
+            foreach (var rel in index.FindDocumentPathsByPureFileName(pureName, includeWithdrawn: isOwner))
+            {
+                var tables = index.ExtractTables(rel, includeWithdrawn: isOwner);
+                if (tables is null) continue;
+                matches++;
+                if (matches > 1) return (null, null);   // 同名歧义：不猜，交给 doc_ref
+                uniqueTables = tables;
+                uniqueIndex = index;
+            }
+        }
+        return matches == 1 ? (uniqueTables, uniqueIndex) : (null, null);
     }
 
     /// <summary>

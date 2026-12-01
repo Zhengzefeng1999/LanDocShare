@@ -244,7 +244,10 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
         Config = config ?? WorkspaceConfig.LoadOrCreate(configFilePath);
         ShareCertificate = shareCertificate;
         Identity = NodeIdentityStore.LoadOrCreate(_appDataDir);
+        // 【第五批·灰度兼容】从磁盘加载 dept_roster.json 时同样要“先验 Members、再验角色表后回填 Role”。
+        // 验不过/被篹改 → 全员回退 Member（fail-closed）；Members 本身的签名哈希交给上层同步流程把关。
         _deptRoster = DepartmentRosterSnapshot.LoadOrEmpty(_appDataDir);
+        ApplyVerifiedRolesInPlace(_deptRoster, TrustedHubKeysForRoles());
         Fence = new IntranetFenceService(() => Config, () => IsCurrentUserSuperAdmin);
         Auth = new PeerAuthService(
             () => Config,
@@ -313,9 +316,60 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
     /// <summary>旧配置迁移的一次性提示（如「仅指定同事」库被收紧为仅本机自用）。</summary>
     public string MigrationNotice { get; private set; } = "";
 
+    /// <summary>
+    /// 【第五批】角色表签名可信任的中心公钥集合（与花名册同步用的是同一套：配置/随包预置的中心公钥 + 备用中心）。
+    /// 取不到就返回空集 → 角色一律回退 Member，宁丢失管理能力也不误授权。
+    /// </summary>
+    private List<string> TrustedHubKeysForRoles()
+    {
+        var keys = new List<string>();
+        try
+        {
+            var pinned = (Config.Fence.PinnedHubPublicKeyPem ?? "").Trim();
+            if (pinned.Length == 0) pinned = WorkspaceConfig.TryReadShippedHubPublicKeyPem().Trim();
+            if (pinned.Length > 0) keys.Add(pinned);
+            if (Config.TrustedPeerHubPublicKeys is { Count: > 0 })
+                keys.AddRange(Config.TrustedPeerHubPublicKeys.Where(k => !string.IsNullOrWhiteSpace(k)));
+            // 本机就是登记中心时，花名册是本机自己的身份签的 —— 它也是可信签发者，否则重启后角色会静默退回 Member
+            if (Config.EnableHubServer && !string.IsNullOrWhiteSpace(Identity.PublicKeyPem))
+                keys.Add(Identity.PublicKeyPem);
+        }
+        catch { }
+        return keys;
+    }
+
     public DepartmentRosterSnapshot GetDepartmentRosterSnapshot()
     {
         lock (_deptRosterLock) return _deptRoster;
+    }
+
+    /// <summary>
+    /// 【第五批·灰度兼容】把已验签的 MemberRoles 回填到 Members 的 Role 上（原地修改）。
+    /// 规则：
+    ///   1) snap.Members 的签名校验（VerifyDepartmentRoster）必须已经通过才能调用本方法；
+    ///   2) 只有 RolesSignature 也验过（且 MemberRoles 非空）才按名字回填角色；
+    ///   3) 没验过、为空、被篡改、名字对不上 —— 一律回退 UserRole.Member（fail-closed）。
+    /// 只用于“库端自己消费”的快照，绝不把原快照直接回传（老客户端拿到多出来的字段只会忽略，但没必要）。
+    /// </summary>
+    public void ApplyVerifiedRolesInPlace(DepartmentRosterSnapshot snap, IEnumerable<string?> trustedHubKeys)
+    {
+        var roles = snap.MemberRoles;
+        var rolesSig = snap.RolesSignature;
+        bool rolesOk = false;
+        if (roles is { Count: > 0 } && !string.IsNullOrWhiteSpace(rolesSig))
+        {
+            var rolesJson = snap.CanonicalMemberRolesJson();
+            rolesOk = trustedHubKeys
+                .Where(k => !string.IsNullOrWhiteSpace(k))
+                .Any(k => NodeIdentityStore.VerifyDepartmentRosterRoles(k, snap.Department, snap.RosterVersion, rolesJson, rolesSig));
+        }
+        foreach (var m in snap.Members)
+        {
+            m.Role = rolesOk && !string.IsNullOrWhiteSpace(m.Username) &&
+                     roles.TryGetValue(m.Username.Trim(), out var role)
+                ? role
+                : UserRole.Member;
+        }
     }
 
     /// <summary>
@@ -351,7 +405,9 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                 Name = m.Username,
                 Department = m.Department,
                 // 第二批 P1-9：角色跟着花名册一起下发到库端，库端才能区分「普通成员」与「管理员」；
-                // 老中心不下发 Role → 反序列化默认 Member（最小权限）
+                // 老中心不下发角色 → 反序列化/回填后都是 Member（最小权限）。
+                // 第五批·灰度兼容：Role 由 ApplyVerifiedRolesInPlace 按 RolesSignature 验过后回填，
+                // 验不过就是 Member。
                 Role = m.Role,
                 StaticIps = m.StaticIps.ToList(),
                 BoundDevices = devices
@@ -380,6 +436,8 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             {
                 var snap = HubStore.GetDepartmentRosterForUser(Config.OwnerName);
                 if (snap is null) return false;
+                // 中心就在本进程内，它自己刚签的 RolesSignature 必然成立；依旧走一遍校验（fail-closed）
+                ApplyVerifiedRolesInPlace(snap, [ Identity.PublicKeyPem ]);
                 lock (_deptRosterLock) _deptRoster = snap;
                 snap.Save(_appDataDir);
                 _lastRosterSyncUtc = DateTimeOffset.UtcNow;
@@ -425,11 +483,9 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                         snapEl.GetRawText(), new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
                     if (snap is null) continue;
 
-                    var membersJson = System.Text.Json.JsonSerializer.Serialize(snap.Members, new System.Text.Json.JsonSerializerOptions
-                    {
-                        WriteIndented = false,
-                        PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase
-                    });
+                    // 【第五批·灰度兼容】Members 的规范 JSON 必须与中心签名时逐字节一致（= 只含 v1.2.36 的字段集）：
+                    // 用与中心同一个序列化器重建，而不是直接拿当前类的字段集（后者带着第二批新增字段）。
+                    var membersJson = DepartmentRosterSnapshot.SerializeMembersCanonical(snap.Members);
                     var trustedKeys = new List<string> { pinnedKey };
                     if (Config.TrustedPeerHubPublicKeys is { Count: > 0 })
                         trustedKeys.AddRange(Config.TrustedPeerHubPublicKeys);
@@ -437,6 +493,10 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                     bool verified = trustedKeys.Any(k =>
                         NodeIdentityStore.VerifyDepartmentRoster(k, snap.Department, snap.RosterVersion, membersJson, snap.Signature));
                     if (!verified) continue;
+
+                    // 【第五批·灰度兼容】Members 验过后，再独立校角色表（RolesSignature），
+                    // 验不过/为空/被篡改 → 全员回退 Member（fail-closed），不因为角色校验失败丢掉整份花名册。
+                    ApplyVerifiedRolesInPlace(snap, trustedKeys);
 
                     // 快照有效期：签名有效但过旧的快照也不该被当成新数据（复审第四轮「主备名单」项）
                     if (!string.IsNullOrWhiteSpace(snap.SyncedAt) &&

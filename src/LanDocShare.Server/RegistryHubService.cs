@@ -349,7 +349,9 @@ public sealed class RegistryHubStore
             if (rosterHasMember && headers is not null)
             {
                 // 设备签名是权威身份（设备标识由公钥推导，无法伪造），与报的名字无关
-                signer = active.FirstOrDefault(u => VerifyUserDeviceHeadersUnsafe(u, method, pathAndQuery, headers, out _, bodySha256));
+                // 第五批·灰度兼容：/register 传 requireV2ForBody:false —— 老客户端首轮只用 v1 签名；
+                // 带了 X-LanDoc-Nonce 的新客户端仍然严格按 v2 + Target + bodySha256 验（见 VerifyUserDeviceHeadersUnsafe）。
+                signer = active.FirstOrDefault(u => VerifyUserDeviceHeadersUnsafe(u, method, pathAndQuery, headers, out _, bodySha256, requireV2ForBody: false));
                 sigProven = signer is not null;
             }
             if (namedUser is not null)
@@ -1469,6 +1471,8 @@ public sealed class RegistryHubStore
                     BindDeviceToUserUnsafe(user, deviceId, string.IsNullOrWhiteSpace(deviceLabel) ? "本机工作台" : deviceLabel, publicKeyPem, normIp, "Admin", allowKeyReplacement: true);
             }
             // 2) 已绑定漫游设备的 ECDSA 签名验证（办公 Wi-Fi 动态 IP 笔记本）
+            //    第五批·灰度兼容：这里的库端心跳/刷新路径不强制 v2（老客户端首轮只发 v1 签名）；
+            //    带了 X-LanDoc-Nonce 的新客户端仍按 v2 严格验。
             else if (VerifyUserDeviceHeadersUnsafe(user, method, pathAndQuery, headers, out var matchedDev, bodySha256))
             {
                 authMode = "DeviceKey";
@@ -1581,7 +1585,9 @@ public sealed class RegistryHubStore
             bool loopbackProven = NetworkUtils.IsLoopback(normIp) && IsLocalAdminToken(headers);
             string authMode;
             BoundDevice? keyDevice = null;
-            if (VerifyUserDeviceHeadersUnsafe(user, method, pathAndQuery, headers, out var matched, bodySha256) && matched is not null)
+            // 第五批·灰度兼容：/api/v2/auth/refresh 允许 v1 签名（老客户端首轮刷新过渡），
+            // 带 X-LanDoc-Nonce 的新客户端仍按 v2 + Target + bodySha256 严格验。
+            if (VerifyUserDeviceHeadersUnsafe(user, method, pathAndQuery, headers, out var matched, bodySha256, requireV2ForBody: false) && matched is not null)
             {
                 authMode = "DeviceKey";
                 keyDevice = matched;
@@ -1870,7 +1876,10 @@ public sealed class RegistryHubStore
         {
             Username = u.Username,
             Department = u.Department.Trim(),
-            // 第二批 P1-9：角色随花名册下发（签名覆盖整个 members JSON），库端据此决定是否放宽目录分层
+            // 第二批 P1-9：角色随花名册下发；
+            // 第五批·灰度兼容：Role 带 [JsonIgnore]，**不进 Members 的 JSON** —— 老客户端(v1.2.30~v1.2.36)
+            // 的 DepartmentMemberAuth 没有 Role，丢掉这个字段再重新序列化验签会整份失败。
+            // 角色改走快照外层的 MemberRoles + RolesSignature 独立签名（下面）。
             Role = u.Role,
             StaticIps = u.StaticIps.Where(s => !string.IsNullOrWhiteSpace(s)).Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
             BoundDevices = u.BoundDevices
@@ -1884,12 +1893,20 @@ public sealed class RegistryHubStore
                 .ToList()
         }).ToList();
 
-        var canonicalJson = JsonSerializer.Serialize(members, new JsonSerializerOptions
-        {
-            WriteIndented = false,
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-        });
+        // Members 的规范字节必须与 v1.2.36 完全一致（只含 username / department / staticIps / boundDevices，
+        // BoundDevice 也只写 v1.2.36 那 9 个字段）：老客户端重新序列化才能得到同一串字节、验签才能通过。
+        var canonicalJson = DepartmentRosterSnapshot.SerializeMembersCanonical(members);
         var rv = RosterVersion;
+
+        // 【第五批·灰度兼容】角色表：按用户名排序（StringComparer.OrdinalIgnoreCase）后单独签名。
+        var memberRoles = new Dictionary<string, UserRole>(StringComparer.OrdinalIgnoreCase);
+        foreach (var u in matchingUsers)
+            memberRoles[u.Username.Trim()] = u.Role;
+        var rolesJson = JsonSerializer.Serialize(
+            memberRoles.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                       .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase),
+            DepartmentRosterSnapshot.CanonicalOpts);
+
         return new DepartmentRosterSnapshot
         {
             Department = scopeDeptTag,
@@ -1897,7 +1914,9 @@ public sealed class RegistryHubStore
             SyncedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
             HubDeviceId = _identity.DeviceId,
             Signature = _identity.SignDepartmentRoster(scopeDeptTag, rv, canonicalJson),
-            Members = members
+            Members = members,
+            MemberRoles = memberRoles,
+            RolesSignature = _identity.SignDepartmentRosterRoles(scopeDeptTag, rv, rolesJson)
         };
     }
 
@@ -2132,7 +2151,8 @@ public sealed class RegistryHubStore
         IReadOnlyDictionary<string, string>? headers,
         out BoundDevice? matched,
         string? bodySha256 = null,
-        bool consumeReplay = true)
+        bool consumeReplay = true,
+        bool requireV2ForBody = true)
     {
         matched = null;
         if (headers is null) return false;
@@ -2163,8 +2183,11 @@ public sealed class RegistryHubStore
         }
         else
         {
-            // P1-4：带请求体的请求不再降级到旧格式（旧格式不绑定请求体哈希）
-            if (!string.IsNullOrWhiteSpace(bodySha256)) return false;
+            // P1-4：带请求体的请求默认不再降级到旧格式（旧格式不绑定请求体哈希）。
+            // 第五批·灰度兼容：/register 与 /api/v2/auth/refresh 传 requireV2ForBody:false ——
+            // v1.2.30~v1.2.36 的老客户端在首次心跳/首轮刷新时（拿到中心版本前）只会发 v1 签名，
+            // 一刀切会让过渡期办公 Wi-Fi 笔记本首轮 403/401。管理写接口仍强制 true，安全强度不降。
+            if (requireV2ForBody && !string.IsNullOrWhiteSpace(bodySha256)) return false;
             verified = NodeIdentityStore.VerifyRequestSignature(bound.PublicKeyPem, method, pathAndQuery, devId, ts, sig);
         }
         if (!verified) return false;

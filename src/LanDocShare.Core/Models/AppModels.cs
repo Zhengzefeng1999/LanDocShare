@@ -68,7 +68,13 @@ public sealed class DepartmentMemberAuth
     /// <summary>
     /// 该成员在登记中心花名册里的角色（第二批 P1-9 / 目录分层）。
     /// 老中心不下发这个字段 → 反序列化后是 Member（最小权限），不会被误升成管理员。
+    ///
+    /// 【第五批·灰度兼容】Role 绝不能进 JSON：Role 是第二批才加进 Members 的字段，而 v1.2.30~v1.2.36 老客户端的
+    /// DepartmentMemberAuth 没有 Role，会丢掉 role 字段再重新序列化去验签 —— 只要 Members 里带了 role，
+    /// 老客户端必然验签失败、整份花名册被丢弃。所以 Members 的序列化字节必须与 v1.2.36 完全一致，
+    /// 角色改走快照外层的 MemberRoles + RolesSignature 独立签名下发。
     /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
     public UserRole Role { get; set; } = UserRole.Member;
 
     public List<string> StaticIps { get; set; } = [];
@@ -84,6 +90,16 @@ public sealed class DepartmentRosterSnapshot
     public string Signature { get; set; } = "";
     public List<DepartmentMemberAuth> Members { get; set; } = [];
 
+    /// <summary>
+    /// 【第五批·灰度兼容】成员角色表（用户名 → 角色），与 Members 分离。
+    /// 老客户端的快照类型没有这两个字段，反序列化时直接忽略；Members 字节保持 v1.2.36 原样，
+    /// 因此老客户端的 VerifyDepartmentRoster 依旧通过。新库端用 RolesSignature 单独验角色。
+    /// </summary>
+    public Dictionary<string, UserRole> MemberRoles { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>【第五批·灰度兼容】MemberRoles 的独立签名（landoc-dept-roles| 前缀）。</summary>
+    public string RolesSignature { get; set; } = "";
+
     private static readonly JsonSerializerOptions DeptJsonOpts = new()
     {
         WriteIndented = true,
@@ -94,13 +110,112 @@ public sealed class DepartmentRosterSnapshot
     public static string DefaultFilePath(string? appDataDir = null)
         => Path.Combine(appDataDir ?? WorkspaceConfig.DefaultAppDataDir(), "dept_roster.json");
 
+    /// <summary>Members / MemberRoles 的规范序列化选项：中心签发与库端复核必须逐字节一致。</summary>
+    public static readonly JsonSerializerOptions CanonicalOpts = new()
+    {
+        WriteIndented = false,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true
+    };
+
+    /// <summary>
+    /// Members 的规范 JSON —— trim 成只含 v1.2.36 的字段集（username / department / staticIps / boundDevices），
+    /// 不写 role，也不写第二批以后给 BoundDevice 新增的任何字段。
+    /// 老客户端(v1.2.30~v1.2.36)就是用这四/九个字段反序列化后重新序列化去验签的。
+    /// </summary>
+    public string CanonicalMembersJson() => SerializeMembersCanonical(Members);
+
+    /// <summary>把成员列表序列化成与 v1.2.36 逐字节一致的规范 JSON（中心签发与库端复核共用）。</summary>
+    public static string SerializeMembersCanonical(IEnumerable<DepartmentMemberAuth>? members)
+    {
+        var arr = (members ?? []).Select(m => new Dictionary<string, object?>
+        {
+            ["username"] = m.Username ?? "",
+            ["department"] = m.Department ?? "",
+            ["staticIps"] = (m.StaticIps ?? []).ToList(),
+            ["boundDevices"] = (m.BoundDevices ?? []).Select(d => new Dictionary<string, object?>
+            {
+                // 严格只写 v1.2.36 的 9 个字段，顺序也按当时类里的声明顺序
+                ["deviceId"] = d.DeviceId ?? "",
+                ["deviceLabel"] = d.DeviceLabel ?? "",
+                ["publicKeyPem"] = d.PublicKeyPem ?? "",
+                ["browserTokenHash"] = d.BrowserTokenHash ?? "",
+                ["browserTokenExpiresAt"] = d.BrowserTokenExpiresAt,
+                ["boundAt"] = d.BoundAt ?? "",
+                ["lastIp"] = d.LastIp ?? "",
+                ["lastUsedAt"] = d.LastUsedAt ?? "",
+                ["boundSource"] = d.BoundSource ?? ""
+            }).ToList()
+        }).ToList();
+        // Dictionary 的键序在 .NET 里保留插入顺序，所以出来的字段顺序就是上面这个顺序。
+        return JsonSerializer.Serialize(arr, CanonicalOpts);
+    }
+
+    /// <summary>从老客户端重新序列化出来的 Members JSON 回读（只读 v1.2.36 那几个字段）。</summary>
+    public static List<DepartmentMemberAuth> DeserializeMembersCanonical(string canonicalMembersJson)
+    {
+        var list = new List<DepartmentMemberAuth>();
+        if (string.IsNullOrWhiteSpace(canonicalMembersJson)) return list;
+        try
+        {
+            using var doc = JsonDocument.Parse(canonicalMembersJson);
+            foreach (var el in doc.RootElement.EnumerateArray())
+            {
+                var m = new DepartmentMemberAuth
+                {
+                    Username = el.TryGetProperty("username", out var un) ? un.GetString() ?? "" : "",
+                    Department = el.TryGetProperty("department", out var dp) ? dp.GetString() ?? "" : ""
+                };
+                if (el.TryGetProperty("staticIps", out var ips) && ips.ValueKind == JsonValueKind.Array)
+                    m.StaticIps = ips.EnumerateArray().Select(x => x.GetString() ?? "").ToList();
+                if (el.TryGetProperty("boundDevices", out var devs) && devs.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var d in devs.EnumerateArray())
+                    {
+                        m.BoundDevices.Add(new BoundDevice
+                        {
+                            DeviceId = d.TryGetProperty("deviceId", out var di) ? di.GetString() ?? "" : "",
+                            DeviceLabel = d.TryGetProperty("deviceLabel", out var dl) ? dl.GetString() ?? "" : "",
+                            PublicKeyPem = d.TryGetProperty("publicKeyPem", out var pk) ? pk.GetString() ?? "" : "",
+                            BrowserTokenHash = d.TryGetProperty("browserTokenHash", out var bh) ? bh.GetString() ?? "" : "",
+                            BrowserTokenExpiresAt = d.TryGetProperty("browserTokenExpiresAt", out var be) && be.ValueKind == JsonValueKind.String && DateTimeOffset.TryParse(be.GetString(), out var beVal) ? beVal : null,
+                            BoundAt = d.TryGetProperty("boundAt", out var ba) ? ba.GetString() ?? "" : "",
+                            LastIp = d.TryGetProperty("lastIp", out var li) ? li.GetString() ?? "" : "",
+                            LastUsedAt = d.TryGetProperty("lastUsedAt", out var lu) ? lu.GetString() ?? "" : "",
+                            BoundSource = d.TryGetProperty("boundSource", out var bs) ? bs.GetString() ?? "" : ""
+                        });
+                    }
+                }
+                list.Add(m);
+            }
+        }
+        catch
+        {
+            list.Clear();
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// 【第五批】MemberRoles 的规范 JSON：按用户名（OrdinalIgnoreCase）排序后再序列化，
+    /// 保证同样的角色集合永远得到同样的字节，签名才可比对。
+    /// </summary>
+    public string CanonicalMemberRolesJson() => JsonSerializer.Serialize(
+        MemberRoles.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                  .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase),
+        CanonicalOpts);
+
     public static DepartmentRosterSnapshot LoadOrEmpty(string? appDataDir = null)
     {
         var path = DefaultFilePath(appDataDir);
         if (!File.Exists(path)) return new DepartmentRosterSnapshot();
         try
         {
-            return JsonSerializer.Deserialize<DepartmentRosterSnapshot>(File.ReadAllText(path), DeptJsonOpts) ?? new DepartmentRosterSnapshot();
+            var snap = JsonSerializer.Deserialize<DepartmentRosterSnapshot>(File.ReadAllText(path), DeptJsonOpts)
+                       ?? new DepartmentRosterSnapshot();
+            snap.MemberRoles ??= new Dictionary<string, UserRole>(StringComparer.OrdinalIgnoreCase);
+            snap.RolesSignature ??= "";
+            return snap;
         }
         catch
         {
@@ -114,6 +229,8 @@ public sealed class DepartmentRosterSnapshot
         var dir = Path.GetDirectoryName(path)!;
         Directory.CreateDirectory(dir);
         var tmp = path + ".tmp";
+        // 【第五批】dept_roster.json 落盘保留 MemberRoles / RolesSignature，重加载时校验后回填 Role。
+        // Members 里不带 role（JsonIgnore），所以这个文件的 Members 段与 v1.2.36 的写法一致。
         File.WriteAllText(tmp, JsonSerializer.Serialize(this, DeptJsonOpts));
         File.Move(tmp, path, overwrite: true);
     }
@@ -264,6 +381,10 @@ public sealed class BoundDevice
     /// 服务端只保存哈希，明文令牌只在 /api/v2/hub/skill/bind 那一次响应里返回给客户端；
     /// 以一条 BoundDevice 记在用户名下 → 现有「管理后台 → 撤销设备」即可一键吊销。
     /// 空字符串表示这把设备不是 Skill 凭据（普通设备钥匙 / 浏览器令牌）。
+    ///
+    /// 【第五批·灰度兼容】它只在 v1.2.36 之后才有，**不进花名册的签名规范串**
+    /// （见 DepartmentRosterSnapshot.SerializeMembersCanonical）。
+    /// users.json 的读写走自己的选项，不受影响。
     /// </summary>
     public string SkillTokenHash { get; set; } = "";
 }

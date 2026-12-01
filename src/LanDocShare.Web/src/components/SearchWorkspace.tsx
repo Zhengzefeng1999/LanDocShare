@@ -182,7 +182,7 @@ export const SearchWorkspace: React.FC<Props> = ({
         const libs = res.libraries || [];
         setAccessibleLibs(isOwnerWorkbench ? libs.filter((lib) => !lib.directOnly) : libs.filter((lib) => lib.directOnly));
         setDirectoryUrl(directHttpUrl(res.directoryUrl));
-        if (isOwnerWorkbench && libs.length <= 1 && !initialLibFilter) {
+        if (isOwnerWorkbench && libs.length <= 1 && !initialLibFilter && !initialOwnerFilter) {
           setMode('local');
         }
       })

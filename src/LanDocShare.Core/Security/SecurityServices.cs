@@ -556,6 +556,12 @@ public sealed class IntranetFenceService : IDisposable
         bool effectiveEnforce = !isSuper || fence.EnforceIntranetOnly;
         bool effectiveRequireAnchor = (!isSuper && !string.IsNullOrWhiteSpace(cfg.RegistryUrl)) || fence.RequireAnchorProbe;
         var adapters = _getAdapters().Where(a => !a.IsVirtual).ToList();
+        // P2-4：配了中心之后，锚点验签失败 / 公钥指纹不匹配 / 未预置公钥都要 fail-closed，
+        // 绝不退回「无认证的 TCP 端口探测」（同网段任何人都能开一个端口冒充「单位内网」）。
+        // 这里是「配置了中心就禁止回落」的唯一判定点，ProbeIntranetAnchor 与 RefreshCore 共用。
+        bool centerConfigured = !string.IsNullOrWhiteSpace(cfg.RegistryUrl) ||
+                                (cfg.BackupRegistryUrls?.Any(u => !string.IsNullOrWhiteSpace(u)) ?? false);
+        bool allowTcpFallback = !centerConfigured;
 
         FenceStatus next;
         if (!effectiveEnforce)
@@ -570,81 +576,100 @@ public sealed class IntranetFenceService : IDisposable
         }
         else
         {
-            // 查找符合单位允许内网网段且未命中黑名单的物理网卡
-            var matched = adapters.FirstOrDefault(a =>
-                !NetworkUtils.IpMatchesCidrs(a.Ip, fence.DeniedCidrs) &&
-                NetworkUtils.IpMatchesCidrs(a.Ip, fence.AllowedIntranetCidrs));
-
-            if (string.IsNullOrEmpty(matched.Ip))
+            // P2-4：双网卡 / 多网卡环境下的黑名单判断。
+            // 原来只看「被选中的那一张」网卡是否命中 DeniedCidrs：插着手机热点（172.20.10.x）
+            // 同时接着单位网线时，匹配到单位网卡就放行，共享流量实际可能从热点网卡出去。
+            // 现在只要任一活跃物理网卡命中黑名单就整体 fail-closed 锁共享。
+            var deniedAdapter = adapters.FirstOrDefault(a => NetworkUtils.IpMatchesCidrs(a.Ip, fence.DeniedCidrs));
+            if (!string.IsNullOrEmpty(deniedAdapter.Ip))
             {
                 lock (_lock) _lastAnchorVerifiedIp = "";
-                var first = adapters[0];
-                var homeHint = NetworkUtils.IsTypicalHomeOrHotspotIp(first.Ip)
-                    ? $"检测到家庭路由器/个人热点网段（{first.Ip}）"
-                    : $"当前网络（{first.Ip}）不在单位允许的内网网段内";
                 next = new FenceStatus(
                     false,
                     "HomeOrExternalBlocked",
-                    first.Ip,
-                    first.AdapterName,
-                    $"{homeHint} · 已自动熔断对外共享（仅本机可检索）",
+                    deniedAdapter.Ip,
+                    deniedAdapter.AdapterName,
+                    $"检测到已接入黑名单网络（{deniedAdapter.Ip}）· 已自动熔断对外共享（仅本机可检索）",
                     DateTime.Now);
             }
             else
             {
-                bool anchorPassed = true;
-                string anchorNote = "";
-                if (effectiveRequireAnchor)
-                {
-                    bool canUseGraceCache;
-                    lock (_lock)
-                    {
-                        if (!string.Equals(_lastAnchorVerifiedIp, matched.Ip, StringComparison.OrdinalIgnoreCase))
-                            _lastAnchorVerifiedUtc = DateTimeOffset.MinValue;
-                        canUseGraceCache = string.Equals(_lastAnchorVerifiedIp, matched.Ip, StringComparison.OrdinalIgnoreCase) &&
-                            DateTimeOffset.UtcNow - _lastAnchorVerifiedUtc <= AnchorGraceWindow;
-                    }
+                // 查找符合单位允许内网网段且未命中黑名单的物理网卡
+                var matched = adapters.FirstOrDefault(a =>
+                    !NetworkUtils.IpMatchesCidrs(a.Ip, fence.DeniedCidrs) &&
+                    NetworkUtils.IpMatchesCidrs(a.Ip, fence.AllowedIntranetCidrs));
 
-                    if (ProbeIntranetAnchor(cfg, out var anchorError))
-                    {
-                        lock (_lock)
-                        {
-                            _lastAnchorVerifiedIp = matched.Ip;
-                            _lastAnchorVerifiedUtc = DateTimeOffset.UtcNow;
-                        }
-                    }
-                    else if (canUseGraceCache)
-                    {
-                        anchorNote = "（登记中心短暂离线，5 分钟锚点容错窗口有效）";
-                    }
-                    else
-                    {
-                        anchorPassed = false;
-                        anchorNote = anchorError;
-                    }
-                }
-
-                if (!anchorPassed)
+                if (string.IsNullOrEmpty(matched.Ip))
                 {
+                    lock (_lock) _lastAnchorVerifiedIp = "";
+                    var first = adapters[0];
+                    var homeHint = NetworkUtils.IsTypicalHomeOrHotspotIp(first.Ip)
+                        ? $"检测到家庭路由器/个人热点网段（{first.Ip}）"
+                        : $"当前网络（{first.Ip}）不在单位允许的内网网段内";
                     next = new FenceStatus(
                         false,
                         "HomeOrExternalBlocked",
-                        matched.Ip,
-                        matched.AdapterName,
-                        $"内网锚点身份校验未通过（{anchorNote}）· 已锁定对外共享",
+                        first.Ip,
+                        first.AdapterName,
+                        $"{homeHint} · 已自动熔断对外共享（仅本机可检索）",
                         DateTime.Now);
                 }
                 else
                 {
-                    var kind = matched.IsWireless ? "OfficeWiFi" : "WiredIntranet";
-                    var label = matched.IsWireless ? "单位办公 Wi-Fi" : "单位有线内网";
-                    next = new FenceStatus(
-                        true,
-                        kind,
-                        matched.Ip,
-                        matched.AdapterName,
-                        $"已接入{label}（{matched.Ip}）· 允许按授权范围共享{anchorNote}",
-                        DateTime.Now);
+                    bool anchorPassed = true;
+                    string anchorNote = "";
+                    if (effectiveRequireAnchor)
+                    {
+                        bool canUseGraceCache;
+                        lock (_lock)
+                        {
+                            if (!string.Equals(_lastAnchorVerifiedIp, matched.Ip, StringComparison.OrdinalIgnoreCase))
+                                _lastAnchorVerifiedUtc = DateTimeOffset.MinValue;
+                            canUseGraceCache = string.Equals(_lastAnchorVerifiedIp, matched.Ip, StringComparison.OrdinalIgnoreCase) &&
+                                DateTimeOffset.UtcNow - _lastAnchorVerifiedUtc <= AnchorGraceWindow;
+                        }
+
+                        if (ProbeIntranetAnchor(cfg, allowTcpFallback, out var anchorError))
+                        {
+                            lock (_lock)
+                            {
+                                _lastAnchorVerifiedIp = matched.Ip;
+                                _lastAnchorVerifiedUtc = DateTimeOffset.UtcNow;
+                            }
+                        }
+                        else if (canUseGraceCache)
+                        {
+                            anchorNote = "（登记中心短暂离线，5 分钟锚点容错窗口有效）";
+                        }
+                        else
+                        {
+                            anchorPassed = false;
+                            anchorNote = anchorError;
+                        }
+                    }
+
+                    if (!anchorPassed)
+                    {
+                        next = new FenceStatus(
+                            false,
+                            "HomeOrExternalBlocked",
+                            matched.Ip,
+                            matched.AdapterName,
+                            $"内网锚点身份校验未通过（{anchorNote}）· 已锁定对外共享",
+                            DateTime.Now);
+                    }
+                    else
+                    {
+                        var kind = matched.IsWireless ? "OfficeWiFi" : "WiredIntranet";
+                        var label = matched.IsWireless ? "单位办公 Wi-Fi" : "单位有线内网";
+                        next = new FenceStatus(
+                            true,
+                            kind,
+                            matched.Ip,
+                            matched.AdapterName,
+                            $"已接入{label}（{matched.Ip}）· 允许按授权范围共享{anchorNote}",
+                            DateTime.Now);
+                    }
                 }
             }
         }
@@ -661,7 +686,13 @@ public sealed class IntranetFenceService : IDisposable
         return next;
     }
 
-    private bool ProbeIntranetAnchor(WorkspaceConfig cfg, out string error)
+    /// <param name="allowTcpFallback">
+    /// 是否允许回落到无认证的 <see cref="IntranetFenceConfig.IntranetProbeTargets"/> TCP 探测。
+    /// P2-4：配置了中心（主/备 RegistryUrl）时必须为 false —— 中心锚点验签失败、公钥指纹不符、
+    /// 或本机尚未预置中心公钥，都说明「这台机器身份没证成」，此时再用「有台机器在端口 X 上监听」当内网凭证，
+    /// 等于把围栏换成一句「连得上就算」。
+    /// </param>
+    private bool ProbeIntranetAnchor(WorkspaceConfig cfg, bool allowTcpFallback, out string error)
     {
         error = "";
         var candidates = new List<string>();
@@ -716,6 +747,13 @@ public sealed class IntranetFenceService : IDisposable
                 if (string.IsNullOrWhiteSpace(error))
                     error = $"无法连接院内登记中心锚点 ({ex.GetType().Name})";
             }
+        }
+
+        if (!allowTcpFallback)
+        {
+            if (string.IsNullOrWhiteSpace(error)) error = "未配置可达的院内登记中心锚点";
+            error += "（本机已配置登记中心，不再回落到无认证的 TCP 端口探测）";
+            return false;
         }
 
         foreach (var target in cfg.Fence.IntranetProbeTargets)

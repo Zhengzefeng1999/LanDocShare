@@ -180,6 +180,29 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     }
   };
 
+  /**
+   * P2-15：把手改 `mountedIndexDbPath` 与「浏览选择…」按钮的清理逻辑收进同一个函数。
+   * 两个入口以前各写一份（手改那份只清了 mountedMarkdownDir，没清 mountedMarkdownDirSource），
+   * 结果手改路径后 mountedMarkdownDirSource 仍留着 'Auto'，保存到服务端后被当成「服务端探测的目录」，
+   * 下一次换库不会重新探测，读到的是上一个库的文本。清理只做一次、两处共用。
+   */
+  const clearAutoDetectedMarkdownDir = (next: typeof editing, nextDb: string): typeof editing => {
+    if (!next) return next;
+    const prevAuto = autoFilledMdDirRef.current;
+    autoFilledMdDirRef.current = '';
+    const keepManual =
+      !!next.mountedMarkdownDir &&
+      next.mountedMarkdownDir !== prevAuto &&
+      (next.mountedMarkdownDirSource || '') === 'Manual';
+    return {
+      ...next,
+      mountedIndexDbPath: nextDb,
+      mountedMarkdownDir: keepManual ? next.mountedMarkdownDir : '',
+      mountedMarkdownDirSource: keepManual ? 'Manual' : '',
+      mountedMarkdownDirAutoFilled: keepManual ? !!next.mountedMarkdownDirAutoFilled : false,
+    };
+  };
+
   const handleBrowseSourceFolder = async () => {
     const picked = await pickNativePath('folder', '选择要纳入知识库的文档文件夹（自动排除 Excel/CSV）');
     if (picked && editing) {
@@ -193,26 +216,8 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     const picked = await pickNativePath('db', '选择已有的个人知识库 index.db / library.db 文件');
     if (picked && editing) {
       // 换库时清掉上一次自动探测填入的 Markdown 路径（手工选的保留），
-      // 否则两个库有同名相对路径时会读到旧目录的正文/表格（复审报告第 7 项）
-      const prevAuto = autoFilledMdDirRef.current;
-      autoFilledMdDirRef.current = '';
-      setEditing((prev) =>
-        prev
-          ? {
-              ...prev,
-              mountedIndexDbPath: picked,
-              // 只有「明确是手动选的」才保留；Auto 与历史未知都清空，由服务端重新探测
-              mountedMarkdownDir:
-                prev.mountedMarkdownDir &&
-                prev.mountedMarkdownDir !== prevAuto &&
-                (prev.mountedMarkdownDirSource || '') === 'Manual'
-                  ? prev.mountedMarkdownDir
-                  : '',
-              mountedMarkdownDirSource:
-                prev.mountedMarkdownDir && (prev.mountedMarkdownDirSource || '') === 'Manual' ? 'Manual' : '',
-            }
-          : null
-      );
+      // 否则两个库有同名相对路径时会读到旧目录的正文/表格（复审报告第 7 项）——与手改共用同一套清理
+      setEditing((prev) => clearAutoDetectedMarkdownDir(prev, picked));
       inspectDbPath(picked, picked);
     }
   };
@@ -254,22 +259,30 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
   // 而外层对 dashboard 做了去重，内容没变就不触发 → 永远卡在「更新中」。
   // 现在：后端每个库的进度都带一个「最近一轮处理结束」的时刻（scanDoneTick），这里用独立的定时器看它——
   // 时间戳比点击时新、且这一库不在转换中，才是真的做完了。
-  const scanWatch = React.useRef<{ libId: string; name: string; startedAt: number; beforeDone: number; beforeVisible: number } | null>(null);
+  // P2-15：watch 必须是「按 libId 独立的 Map」。以前只有一个 scanWatch.current ——
+  // 连续点两张卡片的「立即更新」时，后一次把前一次覆盖掉，第一张卡片的完成提示永远不来，
+  // 界面就一直停在「更新中…」。现在每个库各有自己的 watcher，互不影响。
+  const scanWatches = React.useRef(new Map<string, { libId: string; name: string; startedAt: number; beforeDone: number; beforeVisible: number }>());
   const [watchTick, setWatchTick] = useState(0);
-  const finishWatch = (msg: string) => {
-    scanWatch.current = null;
-    setScanningOne(null);
+  const finishWatch = (libId: string, msg: string) => {
+    scanWatches.current.delete(libId);
+    setScanningOne((cur) => (cur === libId ? null : cur));
     setWatchTick((n) => n + 1);
     onNotify(msg);
   };
   React.useEffect(() => {
-    if (!scanWatch.current) return;
+    if (scanWatches.current.size === 0) return;
     const check = () => {
-      const w = scanWatch.current;
-      if (!w) return;
+      // 遍历所有在跟踪的库：达成条件各自收尾，互不阻塞
+      for (const [libId, w] of Array.from(scanWatches.current.entries())) {
+        checkOne(libId, w);
+      }
+    };
+    const checkOne = (libId: string, w: { libId: string; name: string; startedAt: number; beforeDone: number; beforeVisible: number }) => {
+      if (!scanWatches.current.has(libId)) return;
       const p = dashboard.libraries.find((x) => x.profile.id === w.libId)?.progress;
       if (!p) {
-        finishWatch('「' + w.name + '」已从列表消失，更新中止');
+        finishWatch(libId, '「' + w.name + '」已从列表消失，更新中止');
         return;
       }
       const running = p.phase === 'converting';
@@ -281,14 +294,14 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
         // 挂载源读不出来（共享盘掉线、目录权限被改）时时间戳照样变新，卡片就误报「已完成更新」。
         const outcome = p.lastScanOutcome ?? '';
         if (finished && outcome === 'failed') {
-          finishWatch('「' + w.name + '」更新失败：' + (p.lastScanMessage || '源目录或索引不可访问，请检查后重试'));
+          finishWatch(libId, '「' + w.name + '」更新失败：' + (p.lastScanMessage || '源目录或索引不可访问，请检查后重试'));
           return;
         }
         if (finished && outcome === 'cancelled') {
-          finishWatch('「' + w.name + '」更新已取消' + (p.lastScanMessage ? '：' + p.lastScanMessage : ''));
+          finishWatch(libId, '「' + w.name + '」更新已取消' + (p.lastScanMessage ? '：' + p.lastScanMessage : ''));
           return;
         }
-        finishWatch(finished
+        finishWatch(libId, finished
           ? '「' + w.name + '」已完成更新' + (gained > 0 ? '：新增/更新 ' + gained + ' 篇' : '，没有待处理的新文档')
           : '「' + w.name + '」更新还没结束（文档多时会久一些），可以稍后看这张卡片的状态');
       }
@@ -315,9 +328,9 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
       });
       onNotify('已开始更新「' + item.profile.name + '」（只更新这个知识库）');
       onRefresh();
-      scanWatch.current = {
+      scanWatches.current.set(item.profile.id, {
         libId: item.profile.id, name: item.profile.name, startedAt: Date.now(), beforeDone, beforeVisible,
-      };
+      });
       setWatchTick((n) => n + 1);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '更新失败');
@@ -702,17 +715,11 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                         value={editing.mountedIndexDbPath}
                         onChange={(e) => {
                           // 手输新 DB 路径时，同样要清掉上一次自动探测填进来的 Markdown 目录，
-                          // 否则会读到旧库的同名文件（复审第四轮「挂载界面」项）
+                          // 否则会读到旧库的同名文件（复审第四轮「挂载界面」项）。
+                          // P2-15：与「浏览选择…」共用 clearAutoDetectedMarkdownDir（含 mountedMarkdownDirSource）。
                           const nextDb = e.target.value;
-                          const prevAuto = autoFilledMdDirRef.current;
-                          if (nextDb !== editing.mountedIndexDbPath) autoFilledMdDirRef.current = '';
-                          const keepMd = editing.mountedMarkdownDir && editing.mountedMarkdownDir !== prevAuto;
-                          setEditing({
-                            ...editing,
-                            mountedIndexDbPath: nextDb,
-                            mountedMarkdownDir: keepMd ? editing.mountedMarkdownDir : '',
-                            mountedMarkdownDirAutoFilled: keepMd ? !!editing.mountedMarkdownDirAutoFilled : false,
-                          });
+                          if (nextDb === editing.mountedIndexDbPath) return;
+                          setEditing((prev) => clearAutoDetectedMarkdownDir(prev, nextDb));
                         }}
                         onBlur={(e) => inspectDbPath(e.target.value, e.target.value)}
                         placeholder="例如：D:\MyKB\index.db"
@@ -749,10 +756,14 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                         id="library-markdown-path"
                         value={editing.mountedMarkdownDir}
                         onChange={(e) => {
-                  // 手工改写目录 → 立刻把来源标成 Manual，避免残留 Auto 标记导致换库被清空
-                  autoFilledMdDirRef.current = '';
-                  setEditing({ ...editing, mountedMarkdownDir: e.target.value, mountedMarkdownDirSource: 'Manual', mountedMarkdownDirAutoFilled: false });
-                }}
+                          // 手工改写目录 → 立刻把来源标成 Manual，避免残留 Auto 标记导致换库被清空
+                          autoFilledMdDirRef.current = '';
+                          setEditing((prev) =>
+                            prev
+                              ? { ...prev, mountedMarkdownDir: e.target.value, mountedMarkdownDirSource: 'Manual', mountedMarkdownDirAutoFilled: false }
+                              : prev
+                          );
+                        }}
                         placeholder="选完 index.db 会自动探测同级 markdown/ 目录，也可手动指定"
                         className="min-w-0 flex-1 rounded-xl border border-slate-200 px-3.5 py-2 font-mono text-xs focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
                       />

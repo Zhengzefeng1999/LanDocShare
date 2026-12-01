@@ -404,7 +404,12 @@ public sealed class WorkspaceConfig
     // 内置登记中心（Hub）模式配置
     public bool EnableHubServer { get; set; } = false;
     public int HubPort { get; set; } = AppConstants.DefaultRegistryPort;
-    public bool HubRosterPublic { get; set; } = true;
+    /// <summary>
+    /// /roster.csv 是否对全中心公开（P2-7：默认 false）。
+    /// 花名册含全院姓名 + 固定 IP，属于可枚举的组织信息；以前默认公开，任何能访问中心端口的机器都能拉走。
+    /// 现在默认只给「严格回环 + 本机管理员令牌」，需要给旧客户端用的人可在设置里显式打开。
+    /// </summary>
+    public bool HubRosterPublic { get; set; } = false;
     public string HubPackageZipPath { get; set; } = "";
 
     /// <summary>
@@ -552,6 +557,10 @@ public sealed class WorkspaceConfig
         var migrated = TryMigrateLegacyPythonConfig();
         if (migrated is not null)
         {
+            // P2-14：旧 Python 配置里没有 site_defaults 的预置项（中心地址/中心公钥/发版公钥/证书指纹），
+            // 不在这里补一遍，从极旧版升级上来的机器会永远拿不到预置中心公钥 → 围栏锚点验签必然失败 →
+            // 对外共享被锁死，且用户看不出原因。新建配置分支本来就会补，这边不能漏。
+            MigrateShippedSiteDefaults(migrated);
             migrated.Save(target);
             return migrated;
         }

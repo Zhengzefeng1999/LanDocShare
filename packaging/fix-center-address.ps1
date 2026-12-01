@@ -14,10 +14,28 @@
 
 param(
     [Parameter(Mandatory = $true)]
-    [string]$NewHub
+    [string]$NewHub,
+    # 可选：同时清掉旧会话（账号会话里还记着老中心的公钥/地址，留着会让围栏继续拿老锚点验签）
+    [switch]$ClearSession,
+    # 可选：新中心 HTTPS 证书的 SHA-256 指纹（十六进制，无分隔符），用于自签名证书校验
+    [string]$HubCertSha256 = '',
+    # 可选：非交互执行（由管理脚本 / 远程批量调用）。此时不弹任何 Read-Host，
+    # 「是否关闭正在运行的 LanDocShare」按「不关」处理并直接中止（绝不擅自杀掉生产实例）。
+    [switch]$NonInteractive
 )
 
 $ErrorActionPreference = 'Stop'
+
+# 统一的人机交互入口：非交互模式下 Read-Host 会直接抛错（PowerShell 处于非交互模式），
+# 那样脚本会在改配置之前就崩，运维以为「跑过了」。这里统一回默认值。
+function Ask-Text([string]$Prompt, [string]$Default = '') {
+    if ($NonInteractive -or -not [Environment]::UserInteractive) { return $Default }
+    return (Read-Host $Prompt)
+}
+function Wait-Enter {
+    if ($NonInteractive -or -not [Environment]::UserInteractive) { return }
+    [void](Read-Host '按回车退出')
+}
 
 $NewHub = $NewHub.Trim().TrimEnd('/')
 if ($NewHub -notmatch '^https?://[^/\s]+(:\d+)?$') {
@@ -79,8 +97,37 @@ $cfgPath = Join-Path $env:LOCALAPPDATA 'LanDocShare\workspace.json'
 if (-not (Test-Path $cfgPath)) {
     Write-Host ("  找不到配置文件：{0}" -f $cfgPath) -ForegroundColor Yellow
     Write-Host '  说明这台机器还没运行过 LanDocShare，先双击运行一次再执行本脚本。'
-    Read-Host '按回车退出'
+    Wait-Enter
     exit 1
+}
+
+# 配置正在被运行中的程序持有：它退出时会把内存里的旧配置整体写回，覆盖我们刚改的值
+# （现场现象：改完地址重启，中心地址又变回老地址）。
+$running = @(Get-Process -Name 'LanDocShare' -ErrorAction SilentlyContinue)
+if ($running.Count -gt 0) {
+    Write-Host ('  LanDocShare 正在运行（PID {0}）。' -f (($running | ForEach-Object { $_.Id }) -join ',')) -ForegroundColor Yellow
+    Write-Host '  必须先退出程序再改地址，否则程序退出时会把旧地址写回，改动会丢失。' -ForegroundColor Yellow
+    $answer = Ask-Text '  现在关闭它并继续？(Y/N)' 'N'
+    if ($answer -notmatch '^[Yy]') {
+        Write-Host '  已取消：请先右键托盘图标退出 LanDocShare，然后重新运行本脚本。' -ForegroundColor Red
+        Wait-Enter
+        exit 1
+    }
+    foreach ($p in $running) {
+        try { Stop-Process -Id $p.Id -Force -ErrorAction Stop; Write-Host ('  已关闭 PID {0}' -f $p.Id) -ForegroundColor Green }
+        catch { Write-Host ('  关闭 PID {0} 失败（可能需要管理员权限）：{1}' -f $p.Id, $_.Exception.Message) -ForegroundColor Red }
+    }
+    # 等它真正退出并写完配置，再把文件读进来（否则读到的是退出前那一版）
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $deadline -and @(Get-Process -Name 'LanDocShare' -ErrorAction SilentlyContinue).Count -gt 0) {
+        Start-Sleep -Milliseconds 300
+    }
+    Start-Sleep -Milliseconds 500
+    if (@(Get-Process -Name 'LanDocShare' -ErrorAction SilentlyContinue).Count -gt 0) {
+        Write-Host '  LanDocShare 仍未退出，中止修改以免改动被覆盖。' -ForegroundColor Red
+        Wait-Enter
+        exit 1
+    }
 }
 
 $bak = $cfgPath + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
@@ -105,8 +152,43 @@ if ($json.enableHubServer -eq $true) {
     $json.enableHubServer = $false
 }
 
+# 旧会话里的 HubUrl / HubPublicKeyPem 还指着老中心：不清掉的话围栏会继续拿老锚点验签，
+# 表现是「地址改了但一直锁着共享」。
+if ($ClearSession) {
+    if ($null -ne $json.accountSession) {
+        $json.accountSession = $null
+        Write-Host '  accountSession 已清空（下次启动重新登录新中心）' -ForegroundColor Yellow
+    } else {
+        Write-Host '  accountSession 本来就是空的，无需清理' -ForegroundColor DarkGray
+    }
+}
+
+# 新中心如果是自签名 HTTPS，必须同时钉住证书指纹，否则连不上（系统信任链不认自签证书）
+if ($HubCertSha256) {
+    $fp = ($HubCertSha256 -replace '[^0-9A-Fa-f]', '').ToLowerInvariant()
+    if ($fp.Length -ne 64) {
+        Write-Host '  -HubCertSha256 不是合法的 SHA-256 指纹（应为 64 位十六进制）' -ForegroundColor Red
+        Wait-Enter
+        exit 1
+    }
+    if ($null -eq $json.fence) { $json | Add-Member -NotePropertyName fence -NotePropertyValue ([pscustomobject]@{}) -Force }
+    $json.fence | Add-Member -NotePropertyName pinnedHubCertSha256 -NotePropertyValue $fp -Force
+    Write-Host ("  已钉住中心证书指纹 = {0}" -f $fp) -ForegroundColor Green
+}
+
 $out = $json | ConvertTo-Json -Depth 12
-[System.IO.File]::WriteAllText($cfgPath, $out, (New-Object System.Text.UTF8Encoding($true)))
+
+# 原子写回：先写同目录临时文件，再整体替换。直接 WriteAllText 到 workspace.json 时，
+# 若此刻断电 / 被杀进程，留下的是半截 JSON —— 下次启动 LoadOrCreate 解析失败会退回「全新配置」，
+# 用户的库列表、围栏规则、已绑设备全丢。
+$tmp = $cfgPath + '.tmp-' + [Guid]::NewGuid().ToString('N')
+[System.IO.File]::WriteAllText($tmp, $out, (New-Object System.Text.UTF8Encoding($true)))
+# File.Replace 需要目标存在；不存在就直接 Move
+if (Test-Path -LiteralPath $cfgPath) {
+    [System.IO.File]::Replace($tmp, $cfgPath, $null)
+} else {
+    [System.IO.File]::Move($tmp, $cfgPath)
+}
 
 Write-Host ("  新 registryUrl        = {0}" -f $NewHub) -ForegroundColor Green
 Write-Host '  新 backupRegistryUrls = (已清空)' -ForegroundColor Green
@@ -115,13 +197,18 @@ Write-Host '  新 backupRegistryUrls = (已清空)' -ForegroundColor Green
 Write-Host ''
 Write-Host '[3/3] 验证能否连上新中心' -ForegroundColor Cyan
 
+# 端口探测必须有超时：TcpClient.Connect 默认要等系统 SYN 超时（约 21 秒），中心不在时脚本像死机
 $reachable = $false
+$tcp = New-Object System.Net.Sockets.TcpClient
 try {
-    $tcp = New-Object System.Net.Sockets.TcpClient
-    $tcp.Connect($hubHost, $hubPort)
-    $reachable = $tcp.Connected
-    $tcp.Close()
-} catch { }
+    $iar = $tcp.BeginConnect($hubHost, $hubPort, $null, $null)
+    if ($iar.AsyncWaitHandle.WaitOne(3000)) {
+        $tcp.EndConnect($iar)
+        $reachable = $tcp.Connected
+    }
+} catch { } finally {
+    try { $tcp.Close() } catch { }
+}
 
 if ($reachable) {
     Write-Host ("  端口 {0}:{1} 可连通" -f $hubHost, $hubPort) -ForegroundColor Green
@@ -133,4 +220,4 @@ Write-Host ''
 Write-Host '完成。现在重新打开 LanDocShare，用本人姓名登录即可。' -ForegroundColor Cyan
 Write-Host '（配置已备份，如需还原：把 .bak-时间戳 改回 workspace.json）' -ForegroundColor DarkGray
 Write-Host ''
-Read-Host '按回车退出'
+Wait-Enter

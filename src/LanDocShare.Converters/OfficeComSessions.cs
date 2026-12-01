@@ -486,7 +486,15 @@ public sealed class StaComSession : IDisposable
             bool hasPwdBox = cancelled ? DetectModalPasswordDialog(owned) : verdict.Outcome == ComWaitPolicy.Outcome.PasswordDialog;
             TerminateOwnedProcesses(owned);
             _dead = true;
-            ReleaseApp();
+            // P2-13：超时 / 取消是在**调用方线程**（MTA）上走到这里的，而 ReleaseComObject 必须回 STA 线程做：
+            // COM 的引用计数是进程级的，但在错误的套间里 Release 会让代理与真实对象配对错位，
+            // 严重时表现为 RPC_E_WRONG_THREAD 甚至把 Office 进程拖死。
+            // 这里改成「投递一个收尾任务给 STA 线程」，由它自己 ReleaseApp()；
+            // 若 STA 线程正卡在那个超时的 COM 调用里，任务会等它返回后再执行（那时才真正安全）。
+            // 注意不要在这里把 _app 置空：ReleaseApp 是在 STA 线程里读 _app 再释放的，
+            // 提前置空等于把 COM 对象直接丢掉（泄漏），而不是释放。
+            // _dead 已经为 true，后续 Invoke 会在第一行就抛「会话已失效」，不会有新对象被挂上来。
+            try { _jobs.Add(ReleaseApp); } catch { /* 队列已关闭（正在 Dispose）：交给 Dispose 兜底 */ }
             if (cancelled)
                 throw new OperationCanceledException("用户停止扫描，已放弃当前文档的 COM 转换", ct);
             if (hasPwdBox)
@@ -590,6 +598,13 @@ public sealed class StaComSession : IDisposable
             dynamic? doc = null;
             try
             {
+                // P2-13：附着在用户已打开的 Word 上时，「宏已强制禁用」是创建会话那一刻的状态。
+                // 用户中途在「信任中心」里改回启用、或 WPS 自己重置了 AutomationSecurity，
+                // 我们后面每一个 Open 都会以「宏启用」状态打开文档。所以每次 Open 前都复核一遍，
+                // 复核不通过就直接放弃这篇（fail-closed），而不是照常打开。
+                if (NeedsMacroDisable && !OfficeComHardening.TryDisableMacros(app))
+                    throw new ConverterUnavailableException(MacroGuardUnavailablePrefix +
+                        "打开文档前复核「强制禁用宏」失败（本机组件把设置重置了），这类文档暂不入库");
                 try
                 {
                     doc = OfficeComHardening.OpenWordDocument(app, fullPath);
@@ -624,6 +639,10 @@ public sealed class StaComSession : IDisposable
             dynamic? pres = null;
             try
             {
+                // P2-13：与 Word 同理 —— 每次 Open 前复核宏禁用，复核失败就不打开
+                if (NeedsMacroDisable && !OfficeComHardening.TryDisableMacros(app))
+                    throw new ConverterUnavailableException(MacroGuardUnavailablePrefix +
+                        "打开演示文稿前复核「强制禁用宏」失败（本机组件把设置重置了），这类文档暂不入库");
                 try
                 {
                     pres = OfficeComHardening.OpenPresentation(app, fullPath);
@@ -717,11 +736,18 @@ public sealed class StaComSession : IDisposable
                     throw new InvalidOperationException("Acrobat 无法打开该 PDF 文档");
 
                 int numPages = (int)pd.GetNumPages();
-                var pageTexts = new List<string>(numPages);
+                // P2-13：页数上限与 Pdfium / PdfPig 保持一致。Acrobat 的 COM 每页要 AcquirePage + CreateTextSelect
+                // 两次跨进程往返，几千页的 PDF 会把整轮扫描卡在 10 分钟硬上限上，还一直占着 Acrobat 实例。
+                if (numPages > PdfAndOcrEngine.MaxPdfPages)
+                    throw new DocumentConversionTimeoutException(
+                        $"PDF 共 {numPages} 页，超过上限 {PdfAndOcrEngine.MaxPdfPages} 页，跳过 Acrobat 抽取");
+                var pageTexts = new List<string>(Math.Min(numPages, 256));
                 for (int p = 0; p < numPages; p++)
                 {
                     ct.ThrowIfCancellationRequested();
                     dynamic? page = null;
+                    dynamic? rect = null;
+                    dynamic? sel = null;
                     short width = 0, height = 0;
                     try
                     {
@@ -729,31 +755,42 @@ public sealed class StaComSession : IDisposable
                         dynamic sz = page.GetSize();
                         width = (short)sz.x;
                         height = (short)sz.y;
+
+                        rect = Activator.CreateInstance(rectType)!;
+                        rect.Left = (short)0;
+                        rect.Right = width;
+                        rect.Bottom = (short)0;
+                        rect.Top = height;
+
+                        sel = pd.CreateTextSelect(p, rect);
+                        if (sel is null) continue;
+                        int tokenCount = (int)sel.GetNumText();
+                        var tokens = new List<string>(tokenCount);
+                        for (int t = 0; t < tokenCount; t++)
+                            tokens.Add((string)sel.GetText(t) ?? "");
+
+                        var joined = JoinAcrobatTokens(tokens);
+                        if (!string.IsNullOrWhiteSpace(joined))
+                            pageTexts.Add(joined);
                     }
                     finally
                     {
+                        // 页对象 / Rect / TextSelect 都要在每页结束前释放：
+                        // 以前 rect / sel 从不释放，几千页下来就是几千个挂在进程里的 COM 对象，
+                        // 表现为「转换越跑越慢、最后 Acrobat 直接无响应」。
+                        if (sel is not null)
+                        {
+                            try { Marshal.FinalReleaseComObject(sel); } catch { }
+                        }
+                        if (rect is not null)
+                        {
+                            try { Marshal.FinalReleaseComObject(rect); } catch { }
+                        }
                         if (page is not null)
                         {
                             try { Marshal.FinalReleaseComObject(page); } catch { }
                         }
                     }
-
-                    dynamic rect = Activator.CreateInstance(rectType)!;
-                    rect.Left = (short)0;
-                    rect.Right = width;
-                    rect.Bottom = (short)0;
-                    rect.Top = height;
-
-                    dynamic? sel = pd.CreateTextSelect(p, rect);
-                    if (sel is null) continue;
-                    int tokenCount = (int)sel.GetNumText();
-                    var tokens = new List<string>(tokenCount);
-                    for (int t = 0; t < tokenCount; t++)
-                        tokens.Add((string)sel.GetText(t) ?? "");
-
-                    var joined = JoinAcrobatTokens(tokens);
-                    if (!string.IsNullOrWhiteSpace(joined))
-                        pageTexts.Add(joined);
                 }
 
                 return string.Join("\n\n", pageTexts);
@@ -812,6 +849,13 @@ public sealed class StaComSession : IDisposable
 
         _jobs.CompleteAdding();
         _staThread.Join(TimeSpan.FromSeconds(3));
+
+        // P2-13：前面超时路径把 ReleaseApp 投递到了 STA 队列；若 STA 线程仍卡在 COM 调用里、
+        // 3 秒内没排到那个任务，这里必须在 STA 上补一次释放 —— 但绝不能在 MTA 线程直接 ReleaseComObject。
+        // 做法：直接丢弃引用（_dead 已保证不再有调用），进程会在整个转换器被回收时一并消失；
+        // 只有在确认 STA 已停（Join 返回 true）且队列已清空时才由这边置空。
+        if (_app is not null && !_staThread.IsAlive)
+            _app = null;
 
         if (owned.Count > 0)
         {

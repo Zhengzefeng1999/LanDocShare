@@ -45,9 +45,15 @@ function parseGfmCells(line: string, heading: boolean): TableCell[] {
   }));
 }
 
+/**
+ * P2-17：markdown / context 兜底成空串。
+ * 后端在「只回片段」的成员视图里可能不带这两个字段（老服务端、脱敏响应），
+ * 直接 item.markdown.split 会抛 TypeError，整个抽屉白屏——用户以为表格坏了。
+ */
 function parseTable(item: TableItem): TableContent {
+  const markdown = item.markdown ?? '';
   if (item.kind === 'gfm') {
-    const lines = item.markdown.split('\n').filter((line) => line.trim());
+    const lines = markdown.split('\n').filter((line) => line.trim());
     return lines.length >= 2
       ? { header: [parseGfmCells(lines[0], true)], body: lines.slice(2).map((line) => parseGfmCells(line, false)), footer: [] }
       : { header: [], body: [], footer: [] };
@@ -56,7 +62,7 @@ function parseTable(item: TableItem): TableContent {
   // Template content stays inert. Only plain cell text and standard table spans
   // are read from it, and React constructs the visible elements.
   const template = document.createElement('template');
-  template.innerHTML = item.markdown;
+  template.innerHTML = markdown;
   const table = template.content.querySelector('table');
   const parsed: TableContent = { header: [], body: [], footer: [] };
   if (!table) return parsed;
@@ -67,13 +73,21 @@ function parseTable(item: TableItem): TableContent {
       cell.querySelectorAll('script, style, template, table').forEach((el) => el.remove());
       cell.querySelectorAll('br').forEach((el) => el.replaceWith('\n'));
       const heading = cell.tagName === 'TH';
-      const scope = cell.scope || (section === 'THEAD' ? 'col' : 'row');
+      const rawScope = (cell.scope || (section === 'THEAD' ? 'col' : 'row')).toLowerCase();
+      // P2-17：scope 只接受 HTML 规范里的四个值。其它值（含注入进来的任意字符串）
+      // 会被 React 原样写进 DOM 属性，既不合规范也可能被下游样式/脚本当成选择器。
+      const scope = rawScope === 'col' || rawScope === 'row' || rawScope === 'colgroup' || rawScope === 'rowgroup'
+        ? rawScope
+        : (section === 'THEAD' ? 'col' : 'row');
+      // P2-17：span 钳制。文档里一个 rowSpan="9999" 的单元格能把整张表撑到几百屏高，
+      // 抽屉就再也滚不到底；负数 / 零 / NaN 一律按 1 处理。
+      const clampSpan = (v: number) => (Number.isFinite(v) && v >= 1 ? Math.min(Math.floor(v), 50) : 1);
       return {
         heading,
         scope: heading ? scope : undefined,
         text: (cell.textContent || '').trim(),
-        colSpan: cell.colSpan,
-        rowSpan: cell.rowSpan,
+        colSpan: clampSpan(cell.colSpan),
+        rowSpan: clampSpan(cell.rowSpan),
       };
     });
     if (cells.length === 0) continue;
@@ -149,7 +163,7 @@ export const TableDrawer: React.FC<Props> = ({ open, title, docPath, rawPath, li
 
   const parsedTables = useMemo(() => tables.map((item, index) => {
     const content = parseTable(item);
-    const searchable = [item.context, ...[...content.header, ...content.body, ...content.footer].flat().map((cell) => cell.text)]
+    const searchable = [(item.context ?? ''), ...[...content.header, ...content.body, ...content.footer].flat().map((cell) => cell.text)]
       .join('\n')
       .toLowerCase();
     return { item, index, content, searchable };
@@ -162,7 +176,7 @@ export const TableDrawer: React.FC<Props> = ({ open, title, docPath, rawPath, li
         if (filterTerms.length === 0) {
           return { ...table, displayContent: table.content, totalRows: table.content.body.length };
         }
-        const captionText = table.item.context.toLowerCase();
+        const captionText = (table.item.context ?? '').toLowerCase();
         const headerText = table.content.header.flat().map((c) => c.text).join(' ').toLowerCase();
         const filteredBody = table.content.body.filter((row) => {
           const rowText = `${captionText} ${headerText} ${row.map((c) => c.text).join(' ')}`.toLowerCase();
@@ -264,7 +278,7 @@ export const TableDrawer: React.FC<Props> = ({ open, title, docPath, rawPath, li
                   </div>
                   <button
                     type="button"
-                    onClick={() => copySource(index, item.markdown)}
+                    onClick={() => copySource(index, (item.markdown ?? ''))}
                     className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium hover:bg-slate-100 dark:border-zinc-700 dark:bg-zinc-900"
                   >
                     {copiedIdx === index ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
@@ -292,7 +306,7 @@ export const TableDrawer: React.FC<Props> = ({ open, title, docPath, rawPath, li
                       readOnly
                       rows={4}
                       className="mt-2 w-full rounded-lg border border-slate-200 p-2 font-mono text-xs dark:border-zinc-700"
-                      value={item.markdown}
+                      value={(item.markdown ?? '')}
                       onFocus={(event) => event.currentTarget.select()}
                     />
                   </label>

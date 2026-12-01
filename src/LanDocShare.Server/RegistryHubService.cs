@@ -21,6 +21,12 @@ public sealed class RegisteredLibraryEntry
     public int Port { get; set; }
     public bool Https { get; set; }
     public string LibName { get; set; } = "";
+    /// <summary>
+    /// P3：本中心里「部门共享」库的名字（';' 分隔），即注册时公告的 lib_names。
+    /// 以前 Register 只把它拼进 LibName 就丢掉，桥接给对端中心时又变回单库名，
+    /// 于是对端看到的花名册永远比本机少几个库。这里独立保存并随条目下发。
+    /// </summary>
+    public string LibNames { get; set; } = "";
     public int DocCount { get; set; }
     public string Version { get; set; } = "";
     public string Department { get; set; } = "";
@@ -280,6 +286,10 @@ public sealed class RegistryHubStore
         string libName = (payload.TryGetProperty("lib_name", out var lb) ? lb.GetString() ?? "" : "").Trim();
         if (libName.Length > 60) libName = libName[..60];
         if (string.IsNullOrEmpty(libName)) libName = $"{(string.IsNullOrEmpty(name) ? peerIp : name)}的资料库";
+        // P3：lib_names（本机全部共享库名，';' 分隔）要保留下来并随条目下发。
+        // 以前只在注册时拼进 lib_name 就丢掉，桥接给对端中心时又退回单库名，对端看到的库永远少几个。
+        string libNames = (payload.TryGetProperty("lib_names", out var lnsP) ? lnsP.GetString() ?? "" : "").Trim();
+        if (libNames.Length > 600) libNames = libNames[..600];
 
         int docCount = payload.TryGetProperty("doc_count", out var dc) && dc.TryGetInt32(out var dv) ? Math.Max(0, dv) : 0;
         string version = payload.TryGetProperty("version", out var ver) ? ver.GetString() ?? "" : "";
@@ -381,6 +391,7 @@ public sealed class RegistryHubStore
             Port = port,
             Https = payload.TryGetProperty("https", out var scheme) && scheme.ValueKind == JsonValueKind.True,
             LibName = libName,
+            LibNames = libNames,
             DocCount = docCount,
             Version = version,
             Department = department,
@@ -459,6 +470,7 @@ public sealed class RegistryHubStore
                 ["ip"] = e.Ip,
                 ["port"] = e.Port,
                 ["lib_name"] = e.LibName,
+                ["lib_names"] = e.LibNames ?? "",
                 ["doc_count"] = e.DocCount,
                 ["version"] = e.Version,
                 ["department"] = e.Department ?? "",
@@ -572,6 +584,7 @@ public sealed class RegistryHubStore
                 Port = item.Port,
                 Https = item.Https,
                 LibName = Truncate(string.IsNullOrWhiteSpace(item.LibName) ? fallbackLibName : item.LibName, 60),
+                LibNames = Truncate(item.LibNames, 600),
                 DocCount = Math.Max(0, item.DocCount),
                 Version = Truncate(item.Version, 40),
                 Department = Truncate(item.Department, 40),
@@ -689,6 +702,10 @@ public sealed class RegistryHubStore
         {
             var hasAnySuperAdmin = _users.Values.Any(u => u.DeletedAtUnix == 0 && u.Enabled && u.Role == UserRole.SuperAdmin);
             var existing = FindUserByNameUnsafe(name);
+            // P2-6：本地账号时间戳统一成毫秒。这里是全库唯一还在写「秒」的地方，
+            // 而 UpsertUser / MergePeerUsers / 设备撤销墓碑都按毫秒比大小 —— 秒级时间戳比毫秒小 1000 倍，
+            // 结果是本机超管的一次修改永远「比别人的旧」，多中心合并时被对端静默覆盖。
+            var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             if (existing is null)
             {
                 existing = new HubUserAccount
@@ -697,7 +714,7 @@ public sealed class RegistryHubStore
                     Department = department?.Trim() ?? "",
                     Role = hasAnySuperAdmin ? UserRole.Admin : UserRole.SuperAdmin,
                     Enabled = true,
-                    UpdatedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+                    UpdatedAtUnix = nowMs
                 };
                 _users[name] = existing;
             }
@@ -706,7 +723,7 @@ public sealed class RegistryHubStore
                 existing.Role = UserRole.SuperAdmin;
                 existing.Enabled = true;
                 existing.DeletedAtUnix = 0;
-                existing.UpdatedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                existing.UpdatedAtUnix = Math.Max(nowMs, NormalizeUnixMs(existing.UpdatedAtUnix) + 1);
             }
 
             // 把中心机的活动网卡 IP 登记为库主的固定 IP（台式机身份）。
@@ -717,7 +734,7 @@ public sealed class RegistryHubStore
                 !existing.StaticIps.Contains(activeIp.Trim(), StringComparer.OrdinalIgnoreCase))
             {
                 existing.StaticIps.Add(activeIp.Trim());
-                existing.UpdatedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                existing.UpdatedAtUnix = Math.Max(nowMs, NormalizeUnixMs(existing.UpdatedAtUnix) + 1);
             }
 
             if (!string.IsNullOrWhiteSpace(localIdentity.DeviceId) &&
@@ -815,8 +832,23 @@ public sealed class RegistryHubStore
             var normalizedRole = role is UserRole.Admin or UserRole.SuperAdmin ? UserRole.Admin : UserRole.Member;
             if (_users.TryGetValue(cleanName, out var existing) && existing.DeletedAtUnix == 0)
             {
+                // P2-5：角色层级保护。
+                // 1) 超管不能被「编辑一下部门 / 补一个 IP」静默降级成普通管理员：
+                //    UpsertUser 的入参只有 Admin/Member 两档，调用方（编辑表单）本来就送不出 SuperAdmin，
+                //    以前就直推到 existing.Role，于是一次「改个部门」就把院内唯一超管降成管理员，
+                //    后续所有「仅超级管理员」的设置（围栏、中心、证书）从此打不开。
+                // 2) 普通管理员不允许动超管：改资料、停用、删号都不能。
+                bool existingIsSuper = existing.Role == UserRole.SuperAdmin;
+                if (existingIsSuper)
+                {
+                    if (actorRole != UserRole.SuperAdmin)
+                        return (false, "只有超级管理员可以修改超级管理员账号", null);
+                    normalizedRole = UserRole.SuperAdmin;
+                    enabled = true;   // 超管也不能被普通管理员停用；自己降自己由「必须保留一名管理员」规则兜底
+                }
+
                 bool wasActiveAdmin = existing.Enabled && existing.Role is UserRole.Admin or UserRole.SuperAdmin;
-                bool willBeActiveAdmin = enabled && normalizedRole == UserRole.Admin;
+                bool willBeActiveAdmin = enabled && normalizedRole is UserRole.Admin or UserRole.SuperAdmin;
                 if (wasActiveAdmin && !willBeActiveAdmin)
                 {
                     int otherAdmins = _users.Values.Count(u =>
@@ -873,6 +905,10 @@ public sealed class RegistryHubStore
             bool deletingAdmin = _users.Values.Any(u => u.DeletedAtUnix == 0 && u.Enabled && u.Role is UserRole.Admin or UserRole.SuperAdmin && targets.Contains(u.Username));
             if (deletingAdmin && remainingAdmins == 0)
                 return (false, "系统至少需要保留一名管理员账号，不能删除最后一位管理员。", 0);
+            // P2-5：普通管理员不得删超管（否则能被「先删超管再自封」夺权）
+            if (actorRole != UserRole.SuperAdmin &&
+                _users.Values.Any(u => u.DeletedAtUnix == 0 && u.Role == UserRole.SuperAdmin && targets.Contains(u.Username)))
+                return (false, "只有超级管理员可以删除超级管理员账号", 0);
 
             int removed = 0;
             foreach (var name in targets)
@@ -909,6 +945,12 @@ public sealed class RegistryHubStore
                 var name = (remote.Username ?? "").Trim();
                 if (string.IsNullOrEmpty(name)) continue;
 
+                // P2-6：历史版本（及极旧中心）写的是秒级时间戳，与毫秒混在一起比大小，
+                // 秒级值必然「更旧」→ 对端一条陈年记录就能覆盖本机的新修改。
+                // 读入时统一归一化到毫秒（< 1e10 视为秒，1e10 秒≈2286 年，正常毫秒值远大于它）。
+                var remoteUpdated = NormalizeUnixMs(remote.UpdatedAtUnix);
+                var remoteDeleted = NormalizeUnixMs(remote.DeletedAtUnix);
+
                 if (!_users.TryGetValue(name, out var local))
                 {
                     var created = new HubUserAccount
@@ -916,16 +958,16 @@ public sealed class RegistryHubStore
                         Username = name,
                         Department = (remote.Department ?? "").Trim(),
                         Role = remote.Role,
-                        StaticIps = remote.DeletedAtUnix > 0 ? [] : (remote.StaticIps?.Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? []),
-                        BoundDevices = remote.DeletedAtUnix > 0 ? [] : (remote.BoundDevices?.ToList() ?? []),
+                        StaticIps = remoteDeleted > 0 ? [] : (remote.StaticIps?.Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? []),
+                        BoundDevices = remoteDeleted > 0 ? [] : (remote.BoundDevices?.ToList() ?? []),
                         RevokedDevices = remote.RevokedDevices is not null
-                            ? new Dictionary<string, long>(remote.RevokedDevices, StringComparer.OrdinalIgnoreCase)
+                            ? remote.RevokedDevices.ToDictionary(kv => kv.Key, kv => NormalizeUnixMs(kv.Value), StringComparer.OrdinalIgnoreCase)
                             : new(StringComparer.OrdinalIgnoreCase),
-                        Enabled = remote.DeletedAtUnix == 0 && remote.Enabled,
+                        Enabled = remoteDeleted == 0 && remote.Enabled,
                         LastLoginIp = remote.LastLoginIp ?? "",
                         LastLoginAt = remote.LastLoginAt ?? "",
-                        UpdatedAtUnix = remote.UpdatedAtUnix,
-                        DeletedAtUnix = remote.DeletedAtUnix
+                        UpdatedAtUnix = remoteUpdated,
+                        DeletedAtUnix = remoteDeleted
                     };
                     ApplyDeviceRevocationTombstones(created);
                     _users[name] = created;
@@ -936,9 +978,11 @@ public sealed class RegistryHubStore
                 // 合并设备撤销墓碑（取最新撤销时间戳），并阻止旧副本复活已撤销设备
                 if (remote.RevokedDevices is { Count: > 0 })
                 {
-                    foreach (var (devId, revAt) in remote.RevokedDevices)
+                    foreach (var (devId, rawRevAt) in remote.RevokedDevices)
                     {
-                        if (!local.RevokedDevices.TryGetValue(devId, out var curRev) || revAt > curRev)
+                        var revAt = NormalizeUnixMs(rawRevAt);
+                        var curRev = local.RevokedDevices.TryGetValue(devId, out var existingRev) ? NormalizeUnixMs(existingRev) : 0;
+                        if (curRev == 0 || revAt > curRev)
                         {
                             local.RevokedDevices[devId] = revAt;
                             changed++;
@@ -964,18 +1008,18 @@ public sealed class RegistryHubStore
                     changed++;
 
                 // 按时间戳同步更新较新的删号墓碑、角色、部门、IP 与启用状态（绝不清空最后一位超管）
-                if (remote.UpdatedAtUnix > local.UpdatedAtUnix)
+                if (remoteUpdated > NormalizeUnixMs(local.UpdatedAtUnix))
                 {
                     bool protectLastSuper = local.DeletedAtUnix == 0 && local.Enabled && local.Role is UserRole.Admin or UserRole.SuperAdmin &&
-                        (remote.DeletedAtUnix > 0 || !remote.Enabled || remote.Role == UserRole.Member) &&
+                        (remoteDeleted > 0 || !remote.Enabled || remote.Role == UserRole.Member) &&
                         _users.Values.Count(u => u.DeletedAtUnix == 0 && !u.Username.Equals(local.Username, StringComparison.OrdinalIgnoreCase) &&
                             u.Enabled && u.Role is UserRole.Admin or UserRole.SuperAdmin) == 0;
                     if (!protectLastSuper)
                     {
                         local.Role = remote.Role;
-                        local.Enabled = remote.DeletedAtUnix == 0 && remote.Enabled;
-                        local.DeletedAtUnix = remote.DeletedAtUnix;
-                        if (remote.DeletedAtUnix > 0)
+                        local.Enabled = remoteDeleted == 0 && remote.Enabled;
+                        local.DeletedAtUnix = remoteDeleted;
+                        if (remoteDeleted > 0)
                         {
                             local.StaticIps.Clear();
                             local.BoundDevices.Clear();
@@ -984,7 +1028,7 @@ public sealed class RegistryHubStore
                     if (!string.IsNullOrWhiteSpace(remote.Department)) local.Department = remote.Department.Trim();
                     if (local.DeletedAtUnix == 0)
                         local.StaticIps = remote.StaticIps?.Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? local.StaticIps;
-                    local.UpdatedAtUnix = remote.UpdatedAtUnix;
+                    local.UpdatedAtUnix = remoteUpdated;
                     changed++;
                 }
             }
@@ -993,11 +1037,19 @@ public sealed class RegistryHubStore
         return changed;
     }
 
+    /// <summary>
+    /// P2-6：时间戳统一到毫秒。历史数据（极旧中心 / 本机旧版本 EnsureBootstrapAdmin）写的是秒，
+    /// 与毫秒混用于比大小会系统性判错，所以读入即归一化。<c>1e10</c> 判据：秒级 1e10 ≈ 2286 年，
+    /// 而毫秒级当前值约 1.8e12，两者不会混淆；0 / 负数原样返回。
+    /// </summary>
+    internal static long NormalizeUnixMs(long value)
+        => value > 0 && value < 10_000_000_000L ? value * 1000L : value;
+
     private static bool IsDeviceRevoked(HubUserAccount user, BoundDevice dev)
     {
         if (!user.RevokedDevices.TryGetValue(dev.DeviceId, out var revokedAtUnix))
             return false;
-        long revokedMs = revokedAtUnix < 10_000_000_000L ? revokedAtUnix * 1000L : revokedAtUnix;
+        long revokedMs = NormalizeUnixMs(revokedAtUnix);
         if (DateTimeOffset.TryParse(dev.BoundAt, out var boundAt))
             return boundAt.ToUnixTimeMilliseconds() <= revokedMs;
         return true;
@@ -1072,6 +1124,9 @@ public sealed class RegistryHubStore
             if (!user.Enabled) return (false, $"账号「{user.Username}」已被停用", null);
             if (actorRole == UserRole.Member)
                 return (false, "普通用户无权签发设备激活码", null);
+            // P2-5：普通管理员不超管发激活码（发了就能给超管账号添一台自己的设备，等于接管）
+            if (actorRole != UserRole.SuperAdmin && user.Role == UserRole.SuperAdmin)
+                return (false, "只有超级管理员可以给超级管理员账号签发激活码", null);
 
             foreach (var kv in _activationCodes)
             {
@@ -1116,6 +1171,10 @@ public sealed class RegistryHubStore
             if (user is null) return (false, "未找到该账号");
             if (actorRole == UserRole.Member)
                 return (false, "普通用户无权解绑设备");
+            // P2-5：普通管理员不得撤销超管的已绑设备（否则能把超管全部设备踢下线，
+            // 而超管账号恰好是唯一能处理围栏/中心设置的账号）。
+            if (actorRole != UserRole.SuperAdmin && user.Role == UserRole.SuperAdmin)
+                return (false, "只有超级管理员可以撤销超级管理员账号的设备");
             int removed = user.BoundDevices.RemoveAll(d => d.DeviceId.Equals(deviceId, StringComparison.OrdinalIgnoreCase));
             var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             if (removed > 0)
@@ -2255,6 +2314,27 @@ public static class RegistryHubServerHost
         });
 
         var app = builder.Build();
+        // P3：中心的基础安全响应头。中心是全院唯一的信任锚，页面里既渲染库名也渲染 URL，
+        // 不加 nosniff 就允许浏览器把响应当脚本执行、不加 X-Frame-Options 就能被第三方站点套 iframe
+        // 做点击劫持（诱导管理员点「删除账号」）。
+        app.Use(async (ctx, next) =>
+        {
+            ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
+            ctx.Response.Headers["X-Frame-Options"] = "DENY";
+            ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
+            try
+            {
+                await next();
+            }
+            catch (BadHttpRequestException ex) when (!ctx.Response.HasStarted)
+            {
+                // P3：请求体超限（ReadRawBodyAsync 抛 413）在这里统一成 JSON 错误，
+                // 而不是让框架回一个 500 —— 中心被大 body 打的时候，调用方要能看清是 413。
+                ctx.Response.Clear();
+                ctx.Response.StatusCode = ex.StatusCode;
+                await ctx.Response.WriteAsJsonAsync(new { error = ex.Message });
+            }
+        });
         var rateLimiter = new SlidingWindowRateLimiter(150, 60);
         // /libraries 响应体的序列化选项：与 Results.Json 的默认行为一致（Web 默认 + 非 ASCII 不转义），签名与返回用的是同一份字节
         var libsJsonOpts = new JsonSerializerOptions(JsonSerializerDefaults.Web)
@@ -2265,10 +2345,36 @@ public static class RegistryHubServerHost
         var nameQueryLimiter = new SlidingWindowRateLimiter(30, 60);
 
         // 读完整请求体：既给 JSON 解析用，也算 SHA-256 供 v2 请求签名（绑定请求体）校验
+        // P3：统一 JSON 解析入口 —— 以前 8 个接口直接 JsonDocument.Parse，畸形 JSON 会变成 500（还带堆栈）。
+        static JsonDocument? TryParseHubJson(string bodyJson, out IResult? error)
+        {
+            error = null;
+            try
+            {
+                return JsonDocument.Parse(string.IsNullOrWhiteSpace(bodyJson) ? "{}" : bodyJson);
+            }
+            catch (JsonException)
+            {
+                error = Results.Json(new { error = "请求体不是合法的 JSON" }, statusCode: 400);
+                return null;
+            }
+        }
+
+        // P3：请求体上限 2 MB。原来无上限 —— 未认证的 POST /api/v2/auth/login 让任何人能把中心内存吃满
+        // （一次几十 MB 的 body 直接进 MemoryStream）。
+        const int MaxHubBodyBytes = 2 * 1024 * 1024;
         static async Task<(string Text, string Sha256)> ReadRawBodyAsync(HttpContext ctx)
         {
             using var ms = new MemoryStream();
-            await ctx.Request.Body.CopyToAsync(ms, ctx.RequestAborted);
+            var buf = new byte[16 * 1024];
+            while (true)
+            {
+                int read = await ctx.Request.Body.ReadAsync(buf, ctx.RequestAborted);
+                if (read <= 0) break;
+                if (ms.Length + read > MaxHubBodyBytes)
+                    throw new BadHttpRequestException("请求体超过 2 MB 上限", StatusCodes.Status413PayloadTooLarge);
+                ms.Write(buf, 0, read);
+            }
             var bytes = ms.ToArray();
             // 请求体哈希按「去掉 UTF-8 BOM 之后的字节」计算：v2 请求签名是对字符串的 UTF-8 字节签的（不带 BOM），
             // 某些客户端/代理会在正文前加 BOM，不去掉的话验签必然对不上（1.2.26 回归：登录/刷新静默退回按 IP 认证）
@@ -2537,7 +2643,8 @@ public static class RegistryHubServerHost
         {
             if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
             var (bodyJson, bodySha) = await ReadRawBodyAsync(ctx);
-            using var doc = JsonDocument.Parse(bodyJson);
+            using var doc = TryParseHubJson(bodyJson, out var badJson);
+            if (doc is null) return badJson!;
             var root = doc.RootElement;
             var username = root.TryGetProperty("username", out var un) ? un.GetString() ?? "" : "";
             var deviceId = root.TryGetProperty("deviceId", out var di) ? di.GetString() ?? "" : "";
@@ -2545,7 +2652,7 @@ public static class RegistryHubServerHost
             var devLabel = root.TryGetProperty("deviceLabel", out var dl) ? dl.GetString() ?? "" : "";
             var activationCode = root.TryGetProperty("activationCode", out var ac) ? ac.GetString() ?? "" : "";
             var hostHeader = ctx.Request.Host.Value;
-            var hubUrl = string.IsNullOrWhiteSpace(hostHeader) ? $"http://127.0.0.1:{port}" : $"{ctx.Request.Scheme}://{hostHeader}";
+            var hubUrl = string.IsNullOrWhiteSpace(hostHeader) ? $"{(certificate is not null ? "https" : "http")}://127.0.0.1:{port}" : $"{ctx.Request.Scheme}://{hostHeader}";
 
             var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
             var (ok, needsCode, msg, session) = store.AuthenticateUser(
@@ -2568,12 +2675,13 @@ public static class RegistryHubServerHost
         {
             if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
             var (bodyJson, bodySha) = await ReadRawBodyAsync(ctx);
-            using var doc = JsonDocument.Parse(bodyJson);
+            using var doc = TryParseHubJson(bodyJson, out var badJson);
+            if (doc is null) return badJson!;
             var root = doc.RootElement;
             var username = root.TryGetProperty("username", out var un) ? un.GetString() ?? "" : "";
             var deviceId = root.TryGetProperty("deviceId", out var di) ? di.GetString() ?? "" : "";
             var hostHeader = ctx.Request.Host.Value;
-            var hubUrl = string.IsNullOrWhiteSpace(hostHeader) ? $"http://127.0.0.1:{port}" : $"{ctx.Request.Scheme}://{hostHeader}";
+            var hubUrl = string.IsNullOrWhiteSpace(hostHeader) ? $"{(certificate is not null ? "https" : "http")}://127.0.0.1:{port}" : $"{ctx.Request.Scheme}://{hostHeader}";
             var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
 
             var (ok, revoked, err, session) = store.RefreshUserSession(ip, username, deviceId, ExtractHeaders(ctx), ctx.Request.Method, pathAndQuery, hubUrl, bodySha);
@@ -2630,7 +2738,8 @@ public static class RegistryHubServerHost
             var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx), bodySha);
             if (actorRole is not (UserRole.Admin or UserRole.SuperAdmin))
                 return Results.Json(new { error = "仅管理员可修改全院账号" }, statusCode: 403);
-            using var doc = JsonDocument.Parse(bodyJson);
+            using var doc = TryParseHubJson(bodyJson, out var badJson);
+            if (doc is null) return badJson!;
             var root = doc.RootElement;
             var username = root.TryGetProperty("username", out var un) ? un.GetString() ?? "" : "";
             var department = root.TryGetProperty("department", out var dp) ? dp.GetString() ?? "" : "";
@@ -2656,7 +2765,8 @@ public static class RegistryHubServerHost
             var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx), bodySha);
             if (actorRole is not (UserRole.Admin or UserRole.SuperAdmin))
                 return Results.Json(new { error = "仅管理员可删除账号" }, statusCode: 403);
-            using var doc = JsonDocument.Parse(bodyJson);
+            using var doc = TryParseHubJson(bodyJson, out var badJson);
+            if (doc is null) return badJson!;
             var root = doc.RootElement;
             var names = new List<string>();
             if (root.TryGetProperty("username", out var un) && !string.IsNullOrWhiteSpace(un.GetString()))
@@ -2677,7 +2787,8 @@ public static class RegistryHubServerHost
             var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx), bodySha);
             if (actorRole is not (UserRole.Admin or UserRole.SuperAdmin))
                 return Results.Json(new { error = "仅管理员可批量导入全院账号" }, statusCode: 403);
-            using var doc = JsonDocument.Parse(bodyJson);
+            using var doc = TryParseHubJson(bodyJson, out var badJson);
+            if (doc is null) return badJson!;
             var csvText = doc.RootElement.TryGetProperty("csvText", out var ctProp) ? ctProp.GetString() ?? "" : "";
             var (imported, total, warnings) = store.ImportUsersFromCsv(csvText, actorRole.Value);
             if (imported == 0) return Results.Json(new { error = "未解析到有效的同事记录" }, statusCode: 400);
@@ -2692,7 +2803,8 @@ public static class RegistryHubServerHost
             var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx), bodySha);
             if (actorRole is not (UserRole.Admin or UserRole.SuperAdmin))
                 return Results.Json(new { error = "仅管理员可签发设备激活码" }, statusCode: 403);
-            using var doc = JsonDocument.Parse(bodyJson);
+            using var doc = TryParseHubJson(bodyJson, out var badJson);
+            if (doc is null) return badJson!;
             var username = doc.RootElement.TryGetProperty("username", out var un) ? un.GetString() ?? "" : "";
             var (ok, err, code) = store.CreateActivationCode(username, actorRole.Value);
             if (!ok) return Results.Json(new { error = err }, statusCode: 400);
@@ -2707,7 +2819,8 @@ public static class RegistryHubServerHost
             var actorRole = store.GetRequestActorRole(ip, ctx.Request.Method, pathAndQuery, ExtractHeaders(ctx), bodySha);
             if (actorRole is not (UserRole.Admin or UserRole.SuperAdmin))
                 return Results.Json(new { error = "仅管理员可解绑设备" }, statusCode: 403);
-            using var doc = JsonDocument.Parse(bodyJson);
+            using var doc = TryParseHubJson(bodyJson, out var badJson);
+            if (doc is null) return badJson!;
             var username = doc.RootElement.TryGetProperty("username", out var un) ? un.GetString() ?? "" : "";
             var deviceId = doc.RootElement.TryGetProperty("deviceId", out var di) ? di.GetString() ?? "" : "";
             var (ok, err) = store.RevokeUserDevice(username, deviceId, actorRole.Value);
@@ -3072,9 +3185,14 @@ public static class RegistryHubServerHost
         app.MapGet("/", (HttpContext ctx) =>
         {
             if (!GuardCidr(ctx, out var ip)) return Results.Content("403 Forbidden", "text/plain", Encoding.UTF8, ctx.Response.StatusCode);
-            var libs = store.GetVisibleLibraries(ip, "", ExtractHeaders(ctx), ctx.Request.Method, "/");
+            // P3：首页的库列表要按「中心允许的内网段」过滤（与 /libraries 一致）。
+            // 之前没传 allowedViewerCidrs，桥接过来的对端库在首页会整批消失。
+            var cfgForHome = getConfig();
+            var libs = store.GetVisibleLibraries(ip, "", ExtractHeaders(ctx), ctx.Request.Method, "/", cfgForHome.Fence.AllowedIntranetCidrs);
             var host = ctx.Request.Host.Value;
-            var baseUrl = string.IsNullOrWhiteSpace(host) ? $"http://127.0.0.1:{port}" : $"http://{host}";
+            // P3：中心上了 HTTPS 后首页仍写死 http:// —— 用户把页面上的地址复制给别人就是一条打不通的链接
+            var homeScheme = certificate is not null ? "https" : "http";
+            var baseUrl = string.IsNullOrWhiteSpace(host) ? $"{homeScheme}://127.0.0.1:{port}" : $"{homeScheme}://{host}";
             var nameCounts = libs
                 .GroupBy(l => Convert.ToString(l["name"]) ?? "", StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);

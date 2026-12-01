@@ -43,6 +43,10 @@ public static class WorkbenchNavigationPolicy
         if (!string.IsNullOrEmpty(uri.UserInfo)) return false;
         // 主机必须是 IP 字面量（Uri 已把 2130706433 / 0x7f.0.0.1 之类的旧写法规范成点分十进制）或 localhost；域名一律不开
         if (!IsLoopbackHost(uri.Host) && !IsIpLiteral(uri)) return false;
+        // P2-10：IP 字面量只放行私网 / 回环。以前任意 IP 字面量都放行，
+        // 意味着页面里一个 <a target="_blank" href="https://1.2.3.4/"> 就能把用户带到任意外网主机
+        // （IP 字面量常被用来绕过域名黑名单、且拿不到证书告警里的域名提示）。
+        if (!IsLoopbackHost(uri.Host) && !IsPrivateOrLinkLocalIp(uri.Host)) return false;
 
         var builder = new UriBuilder(uri)
         {
@@ -69,4 +73,30 @@ public static class WorkbenchNavigationPolicy
 
     private static bool IsIpLiteral(Uri uri)
         => uri.HostNameType == UriHostNameType.IPv4 || uri.HostNameType == UriHostNameType.IPv6;
+
+    /// <summary>
+    /// P2-10：私网 / 回环 / 链路本地地址判定。
+    /// A 类 10/8、B 类 172.16/12 与 169.254/16、C 类 192.168/16、以及 IPv6 的 ::1 / fc00::/7 / fe80::/10。
+    /// 解析失败一律返回 false（宁可不开）。
+    /// </summary>
+    public static bool IsPrivateOrLinkLocalIp(string host)
+    {
+        if (!System.Net.IPAddress.TryParse(host.Trim('[', ']'), out var ip)) return false;
+        if (System.Net.IPAddress.IsLoopback(ip)) return true;
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+
+        var b = ip.GetAddressBytes();
+        if (b.Length == 4)
+        {
+            if (b[0] == 10) return true;                                        // 10.0.0.0/8
+            if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;            // 172.16.0.0/12
+            if (b[0] == 192 && b[1] == 168) return true;                         // 192.168.0.0/16
+            if (b[0] == 169 && b[1] == 254) return true;                         // 169.254.0.0/16（链路本地）
+            if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) return true;           // 100.64.0.0/10（CGNAT/Tailscale）
+            return false;
+        }
+        if (ip.Equals(System.Net.IPAddress.IPv6Loopback)) return true;
+        if (ip.IsIPv6LinkLocal) return true;                                     // fe80::/10
+        return b.Length == 16 && (b[0] & 0xFE) == 0xFC;                          // fc00::/7（唯一本地地址）
+    }
 }

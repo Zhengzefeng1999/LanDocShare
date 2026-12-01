@@ -115,6 +115,9 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
       });
       onNotify(`已删除账号「${username}」`);
       await loadUsers();
+      // P2-17：删完成员必须刷新 dashboard —— 侧栏的「部门共享中 · N 人可查」与库卡片里的
+      // 「中心名单全员可查」都读 dashboard.departmentSync.memberCount，不刷新就会一直显示旧人数。
+      onRefreshDashboard();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '删除失败');
     }
@@ -285,11 +288,17 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
                 <button
                   type="button"
                   onClick={async () => {
-                    await navigator.clipboard.writeText(
-                      `打开 LanDocShare 登录页，输入姓名「${c.username}」，点击“办公 Wi-Fi 笔记本激活码登录”并输入 6 位激活码：${c.code}（10 分钟内有效）`
-                    );
-                    setCopiedCode(c.code);
-                    setTimeout(() => setCopiedCode(''), 1500);
+                    // P2-17：navigator.clipboard 在非安全上下文 / 无权限 / WebView2 某些策略下会 reject，
+                    // 未 catch 的话是「点了完全没反应」，用户以为按钮坏了。
+                    try {
+                      await navigator.clipboard.writeText(
+                        `打开 LanDocShare 登录页，输入姓名「${c.username}」，点击“办公 Wi-Fi 笔记本激活码登录”并输入 6 位激活码：${c.code}（10 分钟内有效）`
+                      );
+                      setCopiedCode(c.code);
+                      setTimeout(() => setCopiedCode(''), 1500);
+                    } catch {
+                      onNotify('自动复制失败：请手动选中激活码复制');
+                    }
                   }}
                   className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700"
                 >
@@ -367,13 +376,17 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
                   <span className="text-sm font-semibold text-slate-900 dark:text-zinc-100">{u.username}</span>
                   <span
                     className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-                      isUserAdmin
+                      u.role === 'SuperAdmin'
+                        ? 'bg-violet-50 text-violet-700 dark:bg-violet-950/60 dark:text-violet-300'
+                        : isUserAdmin
                         ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
                         : 'bg-slate-100 text-slate-600 dark:bg-zinc-800 dark:text-zinc-300'
                     }`}
                   >
                     {isUserAdmin && <Shield className="h-3 w-3" />}
-                    {isUserAdmin ? '管理员' : '普通用户'}
+                    {/* P2-17：不再把超级管理员显示成「管理员」——两级角色已经定型，
+                        超管是「能改围栏/中心/证书」的那一个，混在一起会让人以为谁都能改。 */}
+                    {u.role === 'SuperAdmin' ? '超级管理员' : isUserAdmin ? '管理员' : '普通用户'}
                   </span>
                   {u.department && (
                     <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] text-slate-500 dark:bg-zinc-800">
@@ -389,7 +402,7 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
                 </div>
 
                 {targetProtected ? (
-                  <span className="text-[11px] text-slate-400">仅超级管理员可任命或调整管理员</span>
+                  <span className="text-[11px] text-slate-400">仅超级管理员可任命或调整管理员；超级管理员账号只有超级管理员本人能修改</span>
                 ) : (
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
@@ -498,7 +511,7 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
                   className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-800"
                 >
                   <option value="Member">普通用户（管理个人资料库与部门共享，无成员管理与系统设置权限）</option>
-                  <option value="Admin">管理员（完整权限：成员与角色管理、Wi-Fi 激活码、内网围栏与登记中心设置）</option>
+                  <option value="Admin">管理员（成员与角色管理、Wi-Fi 激活码签发；内网围栏与登记中心设置仅超级管理员可改）</option>
                 </select>
               </div>
               <div>

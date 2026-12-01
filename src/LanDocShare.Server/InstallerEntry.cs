@@ -45,9 +45,14 @@ public static class InstallerEntry
                 if (!locationFull.Equals(appFull, StringComparison.OrdinalIgnoreCase)) continue;   // 不是这一份安装
 
                 var current = key.GetValue("DisplayVersion") as string ?? "";
-                var currentSize = key.GetValue("EstimatedSize");
+                // P3：EstimatedSize 正常情况下是 REG_DWORD，但被别的安装器 / 手工改成 REG_SZ、QWORD、
+                // REG_EXPAND_SZ 的情况真的存在。原来的 `(int)currentSize` 对非 int 值会抛 InvalidCastException，
+                // 而这里只 catch 了最外层 —— 结果整段同步直接跳过，连 DisplayVersion 都不再更新。
+                // 现在先用「安全取整数」读，读不出来就当成「未知大小」，继续同步版本号。
+                var currentSizeRaw = key.GetValue("EstimatedSize");
+                var currentSize = TryReadRegistryInt(currentSizeRaw);
                 bool versionOk = current == version;
-                bool sizeOk = currentSize is null || Math.Abs((int)currentSize - sizeKb) <= 1024;    // 相差不到 1 MB 就算一致（省得每次启动都写）
+                bool sizeOk = currentSize is null || Math.Abs(currentSize.Value - sizeKb) <= 1024;    // 相差不到 1 MB 就算一致（省得每次启动都写）
                 if (versionOk && sizeOk) return "卸载项已是 " + version;
 
                 var changed = new List<string>();
@@ -60,13 +65,14 @@ public static class InstallerEntry
                 var parts = version.Split('.');
                 if (parts.Length >= 2 && int.TryParse(parts[0], out var major) && int.TryParse(parts[1], out var minor))
                 {
+                    // P3：VersionMajor/Minor 也可能是字符串型（同上，强转 (int) 会崩）
                     foreach (var name in new[] { "VersionMajor", "MajorVersion" })
-                        if (key.GetValue(name) is int v && v != major) { key.SetValue(name, major, RegistryValueKind.DWord); changed.Add(name + " " + v + " → " + major); }
+                        if (TryReadRegistryInt(key.GetValue(name)) is { } v && v != major) { key.SetValue(name, major, RegistryValueKind.DWord); changed.Add(name + " " + v + " → " + major); }
                     foreach (var name in new[] { "VersionMinor", "MinorVersion" })
-                        if (key.GetValue(name) is int v && v != minor) { key.SetValue(name, minor, RegistryValueKind.DWord); changed.Add(name + " " + v + " → " + minor); }
+                        if (TryReadRegistryInt(key.GetValue(name)) is { } v && v != minor) { key.SetValue(name, minor, RegistryValueKind.DWord); changed.Add(name + " " + v + " → " + minor); }
                 }
 
-                if (currentSize is int size && sizeKb > 0 && !sizeOk)
+                if (currentSize is { } size && sizeKb > 0 && !sizeOk)
                 {
                     var newValue = (int)Math.Min(sizeKb, int.MaxValue);
                     key.SetValue("EstimatedSize", newValue, RegistryValueKind.DWord);
@@ -83,6 +89,28 @@ public static class InstallerEntry
             note.Append("核对卸载项时出错（").Append(ex.GetType().Name).Append("：").Append(ex.Message).Append("）");
         }
         return note.Length > 0 ? note.ToString() : "没有与本程序目录匹配的卸载项（便携版，或不是安装包装的）";
+    }
+
+    /// <summary>
+    /// P3：把注册表值安全读成 int。REG_DWORD 直接是 int；字符串 / QWORD / byte[] 尽力转换；
+    /// 转不出来返回 null（调用方视为「未知」，绝不因此抛异常中断整段同步）。
+    /// </summary>
+    internal static int? TryReadRegistryInt(object? raw)
+    {
+        switch (raw)
+        {
+            case null: return null;
+            case int i: return i;
+            case long l: return l is >= int.MinValue and <= int.MaxValue ? (int)l : null;
+            case short sh: return sh;
+            case byte b: return b;
+            case string s:
+                return int.TryParse(s.Trim(), out var parsed) ? parsed : null;
+            case byte[] bytes when bytes.Length == 4:
+                return BitConverter.ToInt32(bytes, 0);
+            default:
+                return int.TryParse(Convert.ToString(raw), out var conv) ? conv : null;
+        }
     }
 
     /// <summary>目录总大小（KB，整除 1024），与安装包写 EstimatedSize 的算法一致。读不了的目录按 0 算。</summary>

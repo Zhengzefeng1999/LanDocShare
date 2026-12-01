@@ -23,8 +23,13 @@ public static class LibraryServerBuilder
     private const string HttpBrowserTokenCookieName = "landoc_peer_token";
 
     /// <summary>复审第十轮 F-1：API JSON 与静态文件/SPA 统一的安全响应头（前端产物兼容性由 web 分支核对）。</summary>
+    /// <remarks>
+    /// P2-10：connect-src 从 `'self' http: https:` 收紧为 `'self'`。
+    /// 工作台的请求全是同源 /api/*；放开 http:/https: 等于「一旦页面被注入脚本，
+    /// 就能把检索词与令牌 POST 到外网任意域名」。
+    /// </remarks>
     internal const string SecurityCsp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
-                                      "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http: https:; " +
+                                      "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; " +
                                       "base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
     internal const int MaxAdminTokenLength = 64;
@@ -725,8 +730,11 @@ public static class LibraryServerBuilder
                 resp = resp with { Results = MaskPeerHits(resp.Results) };
             }
             // 复审第十轮 T2（B-2）：联合检索落审计；scope 规则与 /api/search 一致（点名 lib 才记）
+            // P2-17：libs 为空但 owners 非空时同样要点名（否则按 owner 定向的检索被当成泛搜，
+            // 「是不是只搜我的库」的审计可见性会判错）。
             GetAuthorizedLocalLibraries(ctx).FirstOrDefault().Index?.RecordAudit(
-                ip, dec.AuditName, "/api/v2/federated/search", 200, query, "", resp.Results.Count, fallback: false, scope: libsParam);
+                ip, dec.AuditName, "/api/v2/federated/search", 200, query, "", resp.Results.Count, fallback: false,
+                scope: !string.IsNullOrWhiteSpace(libsParam) ? libsParam : ownersParam);
             return Results.Json(resp);
         });
 
@@ -965,6 +973,44 @@ public static class LibraryServerBuilder
     internal static Task WriteJsonRequiredAsync(HttpContext ctx) => JsonRequired().ExecuteAsync(ctx);
 
     internal static bool HasJsonBody(HttpContext ctx) => ctx.Request.HasJsonContentType();
+
+    /// <summary>
+    /// P2-9：拒绝 UNC / 设备路径（两个反斜杠开头、两个斜杠开头，含 UNC 的设备写法）。
+    /// 这些路径交给 File.Exists / Directory.Exists / SQLite 会直接发起出站 SMB 连接或打开设备对象：
+    /// 既是内网横向探测的现成跳板，也能让普通成员用「挂载已有知识库」把服务卡在超时上。
+    /// 只按字符前缀判断，不落盘、不解析，调用方拿到 400 即可。
+    /// </summary>
+    internal static bool IsUnsafeLocalPath(string? path)
+    {
+        var p = (path ?? "").Trim();
+        if (p.Length < 2) return false;
+        // 反斜杠开头：UNC 共享与设备路径（问号 / 点号前缀）都归这一类
+        if (p[0] == (char)92 && p[1] == (char)92) return true;
+        // 斜杠开头：//server、//?/
+        if (p[0] == '/' && p[1] == '/') return true;
+        return false;
+    }
+
+    internal static IResult UnsafePathError(string path)
+        => Results.Json(new { error = $"不支持网络共享路径或设备路径（{path}），请选择本机硬盘上的位置" }, statusCode: 400);
+
+    /// <summary>P2-9：Hub 代理写接口的最大请求体（2 MB）。超限返回 null，调用方回 413。</summary>
+    internal const int HubAdminMaxBodyBytes = 2 * 1024 * 1024;
+
+    /// <summary>P2-9：限长读请求体。超过 <paramref name="maxBytes"/> 立刻返回 null，绝不把巨型 body 全读进内存。</summary>
+    internal static async Task<string?> ReadLimitedBodyAsync(HttpContext ctx, int maxBytes)
+    {
+        var buf = new byte[16 * 1024];
+        using var ms = new MemoryStream();
+        while (true)
+        {
+            int read = await ctx.Request.Body.ReadAsync(buf, ctx.RequestAborted);
+            if (read <= 0) break;
+            if (ms.Length + read > maxBytes) return null;
+            ms.Write(buf, 0, read);
+        }
+        return Encoding.UTF8.GetString(ms.ToArray());
+    }
 
     internal static bool IsCurrentNode(DiscoveredLibraryDto node, string selector) =>
         string.IsNullOrWhiteSpace(selector) || selector.Equals("self", StringComparison.OrdinalIgnoreCase) ||
@@ -1416,6 +1462,8 @@ public static class LibraryServerBuilder
             if (!HasJsonBody(ctx)) return JsonRequired();   // 复审第十轮 B-7
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             var dbPath = doc.RootElement.TryGetProperty("dbPath", out var p) ? p.GetString() ?? "" : "";
+            // P2-9：UNC / 设备路径直接拒绝（否则一次探测就能拖住工作台并出站 SMB）
+            if (IsUnsafeLocalPath(dbPath)) return UnsafePathError(dbPath);
             var (mdDir, docCount, hint, err) = LibraryIndex.InspectExistingIndexDb(dbPath);
             return Results.Json(new { ok = err is null, detectedMarkdownDir = mdDir ?? "", docCount, hint, error = err ?? "" });
         });
@@ -1453,6 +1501,8 @@ public static class LibraryServerBuilder
             bool reprobe;
             try
             {
+                // P2-9：先校内容类型（复审第十轮 B-7 的同类要求），避免 text/plain 简单请求直接进 JSON 解析
+                if (!HasJsonBody(ctx)) return JsonRequired();
                 // 复审第十轮 T10：请求可显式带 reprobe=true 强制重新探测 Markdown 目录（LibraryProfile 本身不含该字段）
                 using var reqDoc = await JsonDocument.ParseAsync(ctx.Request.Body);
                 reprobe = reqDoc.RootElement.ValueKind == JsonValueKind.Object &&
@@ -1499,6 +1549,10 @@ public static class LibraryServerBuilder
             {
                 var dbPath = (incoming.MountedIndexDbPath ?? "").Trim();
                 var mdDir = (incoming.MountedMarkdownDir ?? "").Trim();
+                // P2-9：UNC / 设备路径一律拒绝。挂载接口对所有成员开放，
+                // 不加这道校验就等于给普通成员一个「对内网主机发起 SMB 连接」的按钮。
+                if (IsUnsafeLocalPath(dbPath)) return UnsafePathError(dbPath);
+                if (IsUnsafeLocalPath(mdDir)) return UnsafePathError(mdDir);
                 if (string.IsNullOrEmpty(dbPath) && string.IsNullOrEmpty(mdDir))
                     return Results.Json(new { error = "直接挂载模式下，请指定已有的 index.db 文件路径或 markdown 文件夹路径" }, statusCode: 400);
                 if (!string.IsNullOrEmpty(dbPath))
@@ -1538,10 +1592,16 @@ public static class LibraryServerBuilder
                     return Results.Json(new { error = $"指定的 Markdown 目录不存在：{incoming.MountedMarkdownDir}" }, statusCode: 400);
             }
 
-            if (string.IsNullOrWhiteSpace(incoming.DataDir))
+            // P2-9 / P2-17：新建库未显式给范围时默认「仅本机自用」，不继承全局默认（可能是部门共享）；
+            // 非管理员不允许自定义任意 DataDir（否则能借索引写入落在任意目录，绕过挂载库只读的承诺）。
+            var idx = host.Config.Libraries.FindIndex(l => l.Id.Equals(incoming.Id, StringComparison.OrdinalIgnoreCase));
+            if (idx < 0 && !Enum.IsDefined(incoming.Scope))
+                incoming.Scope = ShareScope.LocalOnly;
+            if (!string.IsNullOrWhiteSpace(incoming.DataDir) && IsUnsafeLocalPath(incoming.DataDir))
+                return UnsafePathError(incoming.DataDir);
+            if (!host.IsCurrentUserAdmin)
                 incoming.DataDir = WorkspaceConfig.DefaultLibraryDir($"{incoming.Name}_{incoming.Id}");
 
-            var idx = host.Config.Libraries.FindIndex(l => l.Id.Equals(incoming.Id, StringComparison.OrdinalIgnoreCase));
             if (idx >= 0)
                 host.Config.Libraries[idx] = incoming;
             else
@@ -1921,9 +1981,18 @@ public static class LibraryServerBuilder
                 });
             }
 
+            // P2-8：非管理员（普通成员）**带 visitor / q 条件查询时**，把「只匹配点名我自己库」这层限制
+            // 下推到 SQL。以前是「先泛搜、再把越权行脱敏」，但 totalCount 仍然反映了带条件的命中数 ——
+            // 拿 visitor / q 当探针逐字节试（张三搜过…？张三搜过四…？），就能靠计数的变化反推出别人搜了什么。
+            // 不带这两个条件时保持原有行为（泛搜行照旧脱敏后展示，库主仍能看到「有人来过」）。
+            var probeQuery = !includeDenied &&
+                (!string.IsNullOrWhiteSpace(filter.Visitor) || !string.IsNullOrWhiteSpace(filter.QueryText));
+            AuditQueryFilter ScopedFilter(string libId, string libName)
+                => probeQuery ? filter with { RequireOwnScope = true, OwnScopeTokens = [libId, libName] } : filter;
+
             if (allStates.Count == 1)
             {
-                var res = allStates[0].Index.QueryAudit(filter);
+                var res = allStates[0].Index.QueryAudit(ScopedFilter(allStates[0].Profile.Id, allStates[0].Profile.Name));
                 return Results.Json(BuildAuditPayload(
                     res.Events, res.DeniedEvents, res.ZeroHitTerms, res.DistinctVisitors,
                     res.TotalCount, Math.Max(1, filter.Page), Math.Clamp(filter.PageSize, 10, 200),
@@ -1946,13 +2015,17 @@ public static class LibraryServerBuilder
             var zeroMap = new Dictionary<string, (int Misses, string LastTs)>(StringComparer.Ordinal);
             int totalSum = 0;
 
-            foreach (var (_, idx, _) in allStates)
+            foreach (var (profile, idx, _) in allStates)
             {
+                // P2-8：带 visitor / q 探针时，每库只统计/只返回点名这个库的记录（普通成员）
+                var libFilter = probeQuery
+                    ? perLibFilter with { RequireOwnScope = true, OwnScopeTokens = [profile.Id, profile.Name] }
+                    : perLibFilter;
                 AuditQueryResult? first = null;
                 int taken = 0;
                 for (int chunkPage = 1; taken < needed; chunkPage++)
                 {
-                    var r = idx.QueryAudit(perLibFilter with { Page = chunkPage });
+                    var r = idx.QueryAudit(libFilter with { Page = chunkPage });
                     first ??= r;
                     totalSum += chunkPage == 1 ? r.TotalCount : 0;
                     allEvents.AddRange(r.Events.Take(needed - taken));
@@ -2121,18 +2194,27 @@ public static class LibraryServerBuilder
         app.MapGet("/api/v2/admin/hub/users", async (HttpContext ctx) =>
             await ProxyHubAdminAsync(ctx, HttpMethod.Get, "/api/v2/hub/users"));
 
+        // P2-9：这几个代理写接口原来先读完整请求体、再在 ProxyHubAdminAsync 里鉴权 ——
+        // 未授权方可以不断提交巨大 body 让进程白白缓冲（每个请求几 MB，连接一多就是内存放大）。
+        // 统一改成「先鉴权、再读 body」，且读取本身也限制在 2 MB 内。
         app.MapPost("/api/v2/admin/hub/users/upsert", async (HttpContext ctx) =>
         {
+            if (!isAdmin(ctx)) { await Results.Json(new { error = "forbidden" }, statusCode: 403).ExecuteAsync(ctx); return; }
+            if (!host.IsCurrentUserAdmin) { await Results.Json(new { error = "仅管理员可管理全院账号与角色" }, statusCode: 403).ExecuteAsync(ctx); return; }
             if (!HasJsonBody(ctx)) { await WriteJsonRequiredAsync(ctx); return; }   // 复审第十轮 B-7
-            using var sr = new StreamReader(ctx.Request.Body, Encoding.UTF8);
-            await ProxyHubAdminAsync(ctx, HttpMethod.Post, "/api/v2/hub/users/upsert", await sr.ReadToEndAsync());
+            var body = await ReadLimitedBodyAsync(ctx, HubAdminMaxBodyBytes);
+            if (body is null) { await Results.Json(new { error = "请求体超过 2 MB 上限" }, statusCode: 413).ExecuteAsync(ctx); return; }
+            await ProxyHubAdminAsync(ctx, HttpMethod.Post, "/api/v2/hub/users/upsert", body);
         });
 
         app.MapPost("/api/v2/admin/hub/users/delete", async (HttpContext ctx) =>
         {
+            if (!isAdmin(ctx)) { await Results.Json(new { error = "forbidden" }, statusCode: 403).ExecuteAsync(ctx); return; }
+            if (!host.IsCurrentUserAdmin) { await Results.Json(new { error = "仅管理员可管理全院账号与角色" }, statusCode: 403).ExecuteAsync(ctx); return; }
             if (!HasJsonBody(ctx)) { await WriteJsonRequiredAsync(ctx); return; }   // 复审第十轮 B-7
-            using var sr = new StreamReader(ctx.Request.Body, Encoding.UTF8);
-            await ProxyHubAdminAsync(ctx, HttpMethod.Post, "/api/v2/hub/users/delete", await sr.ReadToEndAsync());
+            var body = await ReadLimitedBodyAsync(ctx, HubAdminMaxBodyBytes);
+            if (body is null) { await Results.Json(new { error = "请求体超过 2 MB 上限" }, statusCode: 413).ExecuteAsync(ctx); return; }
+            await ProxyHubAdminAsync(ctx, HttpMethod.Post, "/api/v2/hub/users/delete", body);
         });
 
         const long MaxCsvBytes = 2 * 1024 * 1024;
@@ -2144,6 +2226,9 @@ public static class LibraryServerBuilder
             var filePath = root.TryGetProperty("filePath", out var fp) ? fp.GetString() ?? "" : "";
             if (string.IsNullOrWhiteSpace(csvText) && !string.IsNullOrWhiteSpace(filePath))
             {
+                // P2-9：UNC / 设备路径直接拒绝：读一个网络共享上的 x.csv 就足以把工作台卡在 SMB 超时上
+                if (IsUnsafeLocalPath(filePath))
+                    return (false, "", "不支持网络共享路径或设备路径，请把 CSV 内容直接粘贴进对话框");
                 if (!File.Exists(filePath))
                     return (false, "", "指定的 CSV 文件不存在");
                 var info = new FileInfo(filePath);
@@ -2203,16 +2288,22 @@ public static class LibraryServerBuilder
 
         app.MapPost("/api/v2/admin/hub/users/activation-code", async (HttpContext ctx) =>
         {
+            if (!isAdmin(ctx)) { await Results.Json(new { error = "forbidden" }, statusCode: 403).ExecuteAsync(ctx); return; }
+            if (!host.IsCurrentUserAdmin) { await Results.Json(new { error = "仅管理员可管理全院账号与角色" }, statusCode: 403).ExecuteAsync(ctx); return; }
             if (!HasJsonBody(ctx)) { await WriteJsonRequiredAsync(ctx); return; }   // 复审第十轮 B-7
-            using var sr = new StreamReader(ctx.Request.Body, Encoding.UTF8);
-            await ProxyHubAdminAsync(ctx, HttpMethod.Post, "/api/v2/hub/users/activation-code", await sr.ReadToEndAsync());
+            var body = await ReadLimitedBodyAsync(ctx, HubAdminMaxBodyBytes);
+            if (body is null) { await Results.Json(new { error = "请求体超过 2 MB 上限" }, statusCode: 413).ExecuteAsync(ctx); return; }
+            await ProxyHubAdminAsync(ctx, HttpMethod.Post, "/api/v2/hub/users/activation-code", body);
         });
 
         app.MapPost("/api/v2/admin/hub/users/revoke-device", async (HttpContext ctx) =>
         {
+            if (!isAdmin(ctx)) { await Results.Json(new { error = "forbidden" }, statusCode: 403).ExecuteAsync(ctx); return; }
+            if (!host.IsCurrentUserAdmin) { await Results.Json(new { error = "仅管理员可管理全院账号与角色" }, statusCode: 403).ExecuteAsync(ctx); return; }
             if (!HasJsonBody(ctx)) { await WriteJsonRequiredAsync(ctx); return; }   // 复审第十轮 B-7
-            using var sr = new StreamReader(ctx.Request.Body, Encoding.UTF8);
-            await ProxyHubAdminAsync(ctx, HttpMethod.Post, "/api/v2/hub/users/revoke-device", await sr.ReadToEndAsync());
+            var body = await ReadLimitedBodyAsync(ctx, HubAdminMaxBodyBytes);
+            if (body is null) { await Results.Json(new { error = "请求体超过 2 MB 上限" }, statusCode: 413).ExecuteAsync(ctx); return; }
+            await ProxyHubAdminAsync(ctx, HttpMethod.Post, "/api/v2/hub/users/revoke-device", body);
         });
     }
 

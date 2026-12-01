@@ -225,7 +225,13 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
     private DepartmentRosterSnapshot _deptRoster;
     private DateTimeOffset _lastRosterSyncUtc = DateTimeOffset.MinValue;
     private long _sessionGeneration;
-    internal SemaphoreSlim SettingsLock { get; } = new(1, 1);
+    /// <summary>
+    /// 配置写锁（P2-12）：所有「拷贝—修改—写回」配置的动作都要持这把锁，
+    /// 包括 HTTP 的 /api/v2/admin/settings 与桌面托盘的暂停开关。
+    /// 公开是为了让 Desktop 程序集（不同 assembly）也能参与同一把锁 —— 托盘与设置页同时改配置时，
+    /// 不持锁的一方会把另一方刚保存的字段整体覆盖掉。
+    /// </summary>
+    public SemaphoreSlim SettingsLock { get; } = new(1, 1);
     private bool _ownsShareCertificate;
 
     public event Action? RuntimeStatusChanged;
@@ -477,15 +483,33 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// 保存配置。P2-12：后台线程（花名册同步、会话刷新、协同桥接）与 HTTP 设置接口/托盘都会改 Config，
+    /// 写入是「写同路径的 .tmp → Move 覆盖」。两个线程同时落盘时用的是同一个 .tmp 路径，
+    /// 先 Move 的一方会把文件拿走，后一方 Move 直接 IOException —— 那次修改静默丢失。
+    /// 这里统一持 <see cref="SettingsLock"/> 串行化落盘，也顺带让「拷贝—修改—写回」整段互斥。
+    /// 注意：调用方若已持有 SettingsLock（HTTP settings 分支），走 <see cref="SaveConfigUnlocked"/> 以免自锁。
+    /// </summary>
     public void SaveConfig()
     {
-        Config.Save(ConfigFilePath);
+        if (!SettingsLock.Wait(TimeSpan.FromSeconds(10)))
+        {
+            // 拿不到锁也不能把改动丢了：直接写（文件写入本身是原子替换，最坏是后写覆盖先写）
+            Config.Save(ConfigFilePath);
+            return;
+        }
+        try { Config.Save(ConfigFilePath); }
+        finally { SettingsLock.Release(); }
     }
 
+    /// <summary>调用方已持有 <see cref="SettingsLock"/> 时使用（SemaphoreSlim 不可重入，重复 Wait 会死锁）。</summary>
+    internal void SaveConfigUnlocked() => Config.Save(ConfigFilePath);
+
+    /// <summary>P2-12：调用方必须已持有 <see cref="SettingsLock"/>（HTTP settings 分支即如此）。</summary>
     internal void ApplySettings(WorkspaceConfig settings)
     {
-        settings.Save(ConfigFilePath);
         Config = settings;
+        SaveConfigUnlocked();
     }
 
     public async Task StartAsync(int? overridePort = null, CancellationToken ct = default)
@@ -791,7 +815,12 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             {
                 // 1) 桥接另一个（协同/备用）中心的在线知识库目录，兼容 snake_case 与 camelCase
                 // 复审 A-2：对端响应带签名头（X-LanDoc-Device/Ts/Sig/Nonce）时必须用受信任的对端中心公钥验签，
-                // 验不过整批丢弃；老对端不带签名 → 保持现状合并，但记录「未签名桥接」并按允许网段过滤条目。
+                // 验不过整批丢弃。
+                // P2-12：**已经配置了受信任的协同中心公钥之后，绝不再接受未签名响应**。
+                // 原来「老对端不带签名 → 保持现状合并」是给升级期留的兼容窗口，但攻击者不需要老版本：
+                // 只要在同网段起一个假中心、挂在一个备用地址上，回应里故意不带 X-LanDoc-Sig，
+                // 就能把「全院图书馆目录」整批替换成他自己掌控的条目（随后所有人的检索词都会发给他）。
+                // 所以只要有信任公钥，缺签名一律丢弃。
                 using var libReq = new HttpRequestMessage(HttpMethod.Get, $"{peerUrl}/libraries");
                 using var libResp = await HubSyncHttp().SendAsync(libReq, ct);
                 if (!libResp.IsSuccessStatusCode)
@@ -804,19 +833,27 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                     var respHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                     foreach (var h in libResp.Headers) respHeaders[h.Key] = string.Join(",", h.Value);
                     bool merged = false;
+                    var peerTrustedKeys = new List<string>();
+                    if (Config.TrustedPeerHubPublicKeys is { Count: > 0 })
+                        peerTrustedKeys.AddRange(Config.TrustedPeerHubPublicKeys);
+                    if (!string.IsNullOrWhiteSpace(Config.Fence.PinnedHubPublicKeyPem))
+                        peerTrustedKeys.Add(Config.Fence.PinnedHubPublicKeyPem);
+                    // 安全红线（P2-12）：信任集非空 → 必须验签，缺签名直接丢弃，不再「兼容合并」
+                    bool trustConfigured = peerTrustedKeys.Count > 0;
                     if (respHeaders.ContainsKey("X-LanDoc-Sig"))
                     {
-                        var trustedKeys = new List<string>();
-                        if (Config.TrustedPeerHubPublicKeys is { Count: > 0 })
-                            trustedKeys.AddRange(Config.TrustedPeerHubPublicKeys);
-                        if (!string.IsNullOrWhiteSpace(Config.Fence.PinnedHubPublicKeyPem))
-                            trustedKeys.Add(Config.Fence.PinnedHubPublicKeyPem);
-                        if (!VerifyPeerHubLibrariesSignature(respHeaders, body, trustedKeys))
+                        if (!VerifyPeerHubLibrariesSignature(respHeaders, body, peerTrustedKeys))
                         {
                             LastPeerBridgeNote = $"已丢弃对端 {peerUrl} 的库目录：签名校验失败（{(respHeaders.GetValueOrDefault("X-LanDoc-Device") ?? "?")}）";
                             libResp.Dispose();
                             continue;
                         }
+                    }
+                    else if (trustConfigured)
+                    {
+                        LastPeerBridgeNote = $"已丢弃对端 {peerUrl} 的库目录：本机已配置受信任的协同中心公钥，但该响应未签名";
+                        libResp.Dispose();
+                        continue;
                     }
                     else
                     {

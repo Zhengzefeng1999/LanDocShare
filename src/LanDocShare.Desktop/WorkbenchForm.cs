@@ -316,9 +316,24 @@ public sealed class WorkbenchForm : Form
 
     private void TogglePauseFromTray()
     {
-        _runtime.Config.Paused = !_runtime.Config.Paused;
-        _runtime.SaveConfig();
-        _runtime.Coordinator.ReloadLibraries();
+        // P2-10：托盘与设置页会同时改配置。原来这里不持锁直接改 Config 再 SaveConfig，
+        // 与 /api/v2/admin/settings 的「拷贝—改—写回」交错时，后写的一方会丢掉另一方刚保存的字段
+        // （典型现象：在设置页改完端口回到托盘点一下暂停，端口设置没了）。
+        if (!_runtime.SettingsLock.Wait(TimeSpan.FromSeconds(5)))
+        {
+            ShowBalloon("设置正在被其它操作修改，请稍后再试。");
+            return;
+        }
+        try
+        {
+            _runtime.Config.Paused = !_runtime.Config.Paused;
+            _runtime.SaveConfig();
+            _runtime.Coordinator.ReloadLibraries();
+        }
+        finally
+        {
+            _runtime.SettingsLock.Release();
+        }
         RefreshTrayUi();
     }
 
@@ -344,37 +359,78 @@ public sealed class WorkbenchForm : Form
         try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
     }
 
+    // P2-10：这两个回调由 HTTP 请求线程调用。窗口已释放时 BeginInvoke 会抛 InvalidOperationException，
+    // TaskCompletionSource 永远不完成 → 那次「选择文件夹」请求挂到超时，界面上是一个转不完的圈。
+    // 现在先判 IsDisposed / IsHandleCreated，并把 BeginInvoke 与对话框都包进 try/catch，任何异常都以空结果收尾。
     private Task<string?> PickFolderOnStaAsync(string title)
     {
         var tcs = new TaskCompletionSource<string?>();
-        BeginInvoke(() =>
+        if (IsDisposed || Disposing || !IsHandleCreated)
         {
-            using var dlg = new FolderBrowserDialog
+            tcs.TrySetResult("");
+            return tcs.Task;
+        }
+        try
+        {
+            BeginInvoke(() =>
             {
-                Description = title,
-                UseDescriptionForTitle = true,
-                ShowNewFolderButton = false
-            };
-            var res = dlg.ShowDialog(this);
-            tcs.TrySetResult(res == DialogResult.OK ? dlg.SelectedPath : "");
-        });
+                try
+                {
+                    using var dlg = new FolderBrowserDialog
+                    {
+                        Description = title,
+                        UseDescriptionForTitle = true,
+                        ShowNewFolderButton = false
+                    };
+                    var res = dlg.ShowDialog(this);
+                    tcs.TrySetResult(res == DialogResult.OK ? dlg.SelectedPath : "");
+                }
+                catch
+                {
+                    tcs.TrySetResult("");
+                }
+            });
+        }
+        catch
+        {
+            tcs.TrySetResult("");
+        }
         return tcs.Task;
     }
 
     private Task<string?> PickFileOnStaAsync(string title, string filter)
     {
         var tcs = new TaskCompletionSource<string?>();
-        BeginInvoke(() =>
+        if (IsDisposed || Disposing || !IsHandleCreated)
         {
-            using var dlg = new OpenFileDialog
+            tcs.TrySetResult("");
+            return tcs.Task;
+        }
+        try
+        {
+            BeginInvoke(() =>
             {
-                Title = title,
-                Filter = filter,
-                CheckFileExists = true
-            };
-            var res = dlg.ShowDialog(this);
-            tcs.TrySetResult(res == DialogResult.OK ? dlg.FileName : "");
-        });
+                try
+                {
+                    using var dlg = new OpenFileDialog
+                    {
+                        Title = title,
+                        Filter = filter,
+                        CheckFileExists = true
+                    };
+                    var res = dlg.ShowDialog(this);
+                    tcs.TrySetResult(res == DialogResult.OK ? dlg.FileName : "");
+                }
+                catch
+                {
+                    tcs.TrySetResult("");
+                }
+            });
+        }
+        catch
+        {
+            tcs.TrySetResult("");
+        }
         return tcs.Task;
     }
 
@@ -382,13 +438,25 @@ public sealed class WorkbenchForm : Form
     {
         _ = Task.Run(() =>
         {
-            while (!IsDisposed)
+            while (true)
             {
-                if (_activateSignal.WaitOne(1000))
+                try
                 {
+                    // P2-10：窗口释放后 _activateSignal 会被 Dispose，WaitOne 抛 ObjectDisposedException。
+                    // 原来只判 IsDisposed，退出瞬间仍可能踩在「已释放但还没置位」的窗口里，把异常抛到线程池。
+                    if (!_activateSignal.WaitOne(1000)) continue;
                     if (!IsDisposed && IsHandleCreated)
                         BeginInvoke(PresentWindow);
                 }
+                catch (ObjectDisposedException)
+                {
+                    return;   // 正常退出：信号量已释放，监听自然结束
+                }
+                catch (InvalidOperationException)
+                {
+                    // 句柄在判活与 BeginInvoke 之间被销毁：换下一轮再判
+                }
+                if (IsDisposed) return;
             }
         });
     }

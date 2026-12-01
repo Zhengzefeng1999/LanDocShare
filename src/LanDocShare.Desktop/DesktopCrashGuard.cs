@@ -52,25 +52,29 @@ public static class DesktopCrashGuard
                     return;
                 _lastText = text;
                 _lastAt = DateTime.UtcNow;
-            }
 
-            var dir = Path.GetDirectoryName(LogPath);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            // 单文件上限约 5 MB：超过后先改名为 .1（只保留一份历史）
-            var path = LogPath;
-            try
-            {
-                var fi = new FileInfo(path);
-                if (fi.Exists && fi.Length > 5 * 1024 * 1024)
+                // P2-10：轮转与追加写入也放进同一把锁。
+                // 原来只有「去重判定」在锁内，轮转（改名 / 删除）与 AppendAllText 都在锁外 ——
+                // 两个线程同时命中 5 MB 阈值时，一个正在 MoveTo、另一个正好追加到旧路径，
+                // IOException 被最外层 catch 吞掉，日志从此静默中断（恰好发生在崩溃最需要它的时候）。
+                var dir = Path.GetDirectoryName(LogPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                // 单文件上限约 5 MB：超过后先改名为 .1（只保留一份历史）
+                var path = LogPath;
+                try
                 {
-                    var prev = path + ".1";
-                    if (File.Exists(prev)) File.Delete(prev);
-                    fi.MoveTo(prev);
+                    var fi = new FileInfo(path);
+                    if (fi.Exists && fi.Length > 5 * 1024 * 1024)
+                    {
+                        var prev = path + ".1";
+                        if (File.Exists(prev)) File.Delete(prev);
+                        fi.MoveTo(prev);
+                    }
                 }
+                catch { }
+                var line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [pid {Environment.ProcessId}] {source}\n{ex}\n{new string('-', 60)}\n";
+                File.AppendAllText(path, line, Encoding.UTF8);
             }
-            catch { }
-            var line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [pid {Environment.ProcessId}] {source}\n{ex}\n{new string('-', 60)}\n";
-            File.AppendAllText(path, line, Encoding.UTF8);
         }
         catch
         {

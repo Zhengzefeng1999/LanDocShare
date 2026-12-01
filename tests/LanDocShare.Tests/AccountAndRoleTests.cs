@@ -67,7 +67,9 @@ public sealed class AccountAndRoleTests : IDisposable
 
         // 5) 保护最后一位管理员不可被删除或降级为普通用户
         Assert.False(store.DeleteUsers(["张三"]).Ok);
-        Assert.False(store.UpsertUser("张三", "规划院", UserRole.Member, ["10.91.249.206"]).Ok);
+        // 第四批 P2-5：默认 actorRole = SuperAdmin，而只有超管能改超管 —— 显式传 Admin 才是在测
+        // 「普通管理员不能把唯一的管理员降级」这条规则本身。
+        Assert.False(store.UpsertUser("张三", "规划院", UserRole.Member, ["10.91.249.206"], actorRole: UserRole.Admin).Ok);
     }
 
     [Fact]

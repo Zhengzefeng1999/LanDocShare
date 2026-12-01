@@ -303,8 +303,12 @@ begin
         IDCANCEL: Result := False;
       end;
   end;
-  if gRemoveUserData and gHubStateDetected and not UninstallSilent then
+  if gHubStateDetected and not UninstallSilent then
   begin
+    { P2-11：这段提示原来写成 `gRemoveUserData and gHubStateDetected and not UninstallSilent`，
+      但上面那段把 gRemoveUserData := True 的前提设成了 `not gHubStateDetected`，
+      两者互斥 → 这句永远不可达，中心机上卸载时用户看不到任何「账号库保留」的提示。
+      现在只要检测到中心数据就提示，与是否要删数据无关。 }
     gRemoveUserData := False;
     MsgBox(Fill1(CustomMessage('HubDataKept'), DataDir), mbInformation, MB_OK);
   end;

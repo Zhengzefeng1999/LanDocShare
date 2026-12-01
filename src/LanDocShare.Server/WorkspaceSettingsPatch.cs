@@ -54,6 +54,15 @@ internal sealed class WorkspaceSettingsPatch
         if (HubPort is < 1 or > 65535)
             return (null, "hubPort", "登记中心端口须在 1 到 65535 之间。");
 
+        // P2-9：目录类设置同样不接受 UNC / 设备路径。这些值最终会交给 Directory.Exists / Process.Start，
+        // 一个 \server\share 就足以让设置页每次刷新都卡在出站 SMB 超时上。
+        if (AcrobatToolDir is not null && IsUnsafePath(AcrobatToolDir))
+            return (null, "acrobatToolDir", "不支持网络共享路径或设备路径，请选择本机目录。");
+        if (HubCertPath is not null && IsUnsafePath(HubCertPath))
+            return (null, "hubCertPath", "不支持网络共享路径或设备路径，请选择本机证书文件。");
+        if (HubPackageZipPath is not null && IsUnsafePath(HubPackageZipPath))
+            return (null, "hubPackageZipPath", "不支持网络共享路径或设备路径，请选择本机安装包。");
+
         var registryUrl = RegistryUrl?.Trim().TrimEnd('/');
         if (!string.IsNullOrEmpty(registryUrl) && !IsValidHttpUrl(registryUrl))
             return (null, "registryUrl", "请填写有效的 HTTP 或 HTTPS 登记中心地址。");
@@ -115,6 +124,16 @@ internal sealed class WorkspaceSettingsPatch
         next.HubCertPath = HubCertPath?.Trim() ?? current.HubCertPath;
         next.HubCertPassword = HubCertPassword ?? current.HubCertPassword;
         return (next, null, null);
+    }
+
+    /// <summary>P2-9：UNC / 设备路径判定（与 LibraryServerBuilder.IsUnsafeLocalPath 同一口径）。</summary>
+    internal static bool IsUnsafePath(string? path)
+    {
+        var p = (path ?? "").Trim();
+        if (p.Length < 2) return false;
+        if (p[0] == (char)92 && p[1] == (char)92) return true;
+        if (p[0] == '/' && p[1] == '/') return true;
+        return false;
     }
 
     private static bool IsValidHttpUrl(string value) =>

@@ -400,19 +400,25 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         return false;
     }
 
-    /// <summary>文件自身或其任一级父目录（到 baseFolder 为止）是 junction / 符号链接 → 跳过（D-7：越界读取、循环递归）。</summary>
+    /// <summary>
+    /// 文件自身或其任一级父目录（到 baseFolder 为止）是真正的符号链接 / 目录联接 → 跳过（D-7：越界读取、循环递归）。
+    /// P2-13：判断改用 <c>LinkTarget is not null</c>，与 <c>LibraryIndex.IsLink</c> 口径一致。
+    /// 原来的做法是查 <c>FileAttributes.ReparsePoint</c>，而 OneDrive「按需下载」的占位文件、
+    /// WPS 云盘的占位文件同样带这个属性位 —— 于是把整个云同步目录里的知识库当成链接全部跳过，
+    /// 用户看到的现象是「我的 OneDrive 库一篇都索引不到」。真正的链接一定会暴露 LinkTarget。
+    /// </summary>
     public static bool HasReparsePointInChain(string baseFolder, string fullPath)
     {
         try
         {
             var full = Path.GetFullPath(fullPath);
             var stop = Path.GetFullPath(baseFolder).TrimEnd(Path.DirectorySeparatorChar);
-            if ((File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0) return true;
+            if (IsLinkPath(full)) return true;
             var dir = Path.GetDirectoryName(full);
             int guard = 0;
             while (!string.IsNullOrEmpty(dir) && guard++ < 128)
             {
-                if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) return true;
+                if (IsLinkPath(dir)) return true;
                 if (dir.TrimEnd(Path.DirectorySeparatorChar).Equals(stop, StringComparison.OrdinalIgnoreCase)) break;
                 dir = Path.GetDirectoryName(dir);
             }
@@ -422,6 +428,25 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         {
             // 文件已不存在/不可访问：按「非链接」处理，交给后续逻辑
             return false;
+        }
+    }
+
+    /// <summary>
+    /// 是否为符号链接 / 目录联接。用 LinkTarget 而不是 ReparsePoint 属性位：
+    /// 后者在 OneDrive / WPS 云盘占位文件上也为 true，按它判会把正常的云同步知识库整体废掉。
+    /// 判断不了时按「是链接」处理（fail-closed，不让越界读取）。
+    /// </summary>
+    private static bool IsLinkPath(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path)) return new DirectoryInfo(path).LinkTarget is not null;
+            if (File.Exists(path)) return new FileInfo(path).LinkTarget is not null;
+            return false;
+        }
+        catch
+        {
+            return true;
         }
     }
 

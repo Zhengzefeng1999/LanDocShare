@@ -16,10 +16,19 @@ public readonly record struct AdapterAddressInfo(
 
 public static class NetworkUtils
 {
+    /// <summary>
+    /// 常见虚拟 / VPN / 隧道网卡的名字特征（P2-4）。
+    /// 判错方向的代价不对称：把真物理网卡当虚拟网卡最多是「查不到内网」；
+    /// 把虚拟 / VPN 网卡当物理网卡则会让围栏认定「已接单位内网」，从家里经 Tailscale 也能对外共享。
+    /// 所以宁可多列，漏一个就补一个。
+    /// </summary>
     private static readonly string[] VirtualHints =
     [
         "vethernet", "vmware", "virtualbox", "hyper-v", "wsl", "docker",
-        "loopback", "tap-", "tun", "tailscale", "zerotier", "clash", "mihomo", "sing-box", "vpn"
+        "loopback", "tap-", "tun", "tailscale", "zerotier", "clash", "mihomo", "sing-box", "vpn",
+        // 2026-12-01 P2-4：企业侧常见的 VPN / 隧道 / 虚拟网卡（补全前它们被当物理网卡，国外网段也能过围栏）
+        "wireguard", "wintun", "cisco", "anyconnect", "fortinet", "forticlient",
+        "sangfor", "easyconnect", "easytier", "bluetooth", "rndis", "npcap", "hamachi", "openvpn"
     ];
 
     static NetworkUtils()

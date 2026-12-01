@@ -41,7 +41,16 @@ public sealed record AuditQueryFilter(
     string StatusFilter = "all",
     int Page = 1,
     int PageSize = 50,
-    bool IncludeDenied = true);
+    bool IncludeDenied = true,
+    /// <summary>
+    /// P2-8：非管理员查询时只匹配「点名我自己库」的记录（scope 命中本库 id 或库名）。
+    /// 不传表示不做这层限制（管理员 / 内部调用）。
+    /// 不加这一层的后果是一个隐私预言机：拿明文 visitor/q 去泛搜全库、再看脱敏后的计数，
+    /// 就能逐字节猜出「某人搜过什么」——每行都脱敏了，聚合计数仍然把明文答案吐了出来。
+    /// </summary>
+    IReadOnlyList<string>? OwnScopeTokens = null,
+    /// <summary>P2-8：明细行同样只保留 scope 命中本库的记录（否则分页里仍混进别人的泛搜行）。</summary>
+    bool RequireOwnScope = false);
 public sealed record AuditQueryResult(
     List<AuditEventDto> Events,
     int TotalCount,
@@ -2700,6 +2709,28 @@ public sealed class LibraryIndex : IDisposable
                 parameters.Add(("$qt", $"%{EscapeLikePattern(filter.QueryText.Trim())}%"));
             }
 
+            // P2-8：非管理员只能看「点名自己库」的行，且这层限制必须进 SQL（在过滤之前生效），
+            // 而不是「先泛搜再脱敏」—— 后者传 visitor/q 仍能从 totalCount 反推出明文命中。
+            if (filter.RequireOwnScope)
+            {
+                var ownTokens = (filter.OwnScopeTokens ?? [])
+                    .Where(t => !string.IsNullOrWhiteSpace(t))
+                    .Select(t => t.Trim())
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                if (ownTokens.Count == 0)
+                {
+                    // 本机一个库都没有 → 没有任何记录算「点名我的库」
+                    clauses.Add("1 = 0");
+                }
+                else
+                {
+                    var names = ownTokens.Select((_, i) => $"$own{i}").ToList();
+                    clauses.Add($"scope COLLATE NOCASE IN ({string.Join(",", names)})");
+                    for (int i = 0; i < ownTokens.Count; i++) parameters.Add((names[i], ownTokens[i]));
+                }
+            }
+
             switch ((filter.HitFilter ?? "all").Trim().ToLowerInvariant())
             {
                 case "hits":
@@ -2957,7 +2988,10 @@ public sealed class LibraryIndex : IDisposable
     {
         if (string.IsNullOrEmpty(text) || !text.StartsWith("---")) return text ?? "";
         var lines = text.Split('\n');
-        for (int i = 1; i < Math.Min(lines.Length, 35); i++)
+        // P3：上限从 35 行放宽到 100 行。YAML frontmatter 里有 tags / authors / abstract 时很容易过 35 行，
+        // 超过后原实现直接认为「没有 frontmatter」，整段 YAML 被当成正文进索引，检索结果里就会出现 title/tags 噪声。
+        // 仍保留上限：正文第一行恰好是 --- 的文档不会把全文当 frontmatter 扫。
+        for (int i = 1; i < Math.Min(lines.Length, 100); i++)
         {
             if (lines[i].Trim() == "---")
                 return string.Join("\n", lines[(i + 1)..]).TrimStart('\r', '\n');

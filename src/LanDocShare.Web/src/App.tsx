@@ -130,6 +130,29 @@ export const App: React.FC = () => {
     return () => clearInterval(timer);
   }, [session?.isOwnerWorkbench, session?.account?.requiresLogin]);
 
+  // P2-15：角色降级时自动离开「内网围栏与设置」（只有超管能进）。
+  // 原来只在 loadSessionAndDashboard 里判一次，3 秒轮询把 isAdmin 变成 false 之后页面仍停在设置页，
+  // 先渲染出一个空壳、再靠按钮失效拦住，体验上像「设置页打不开了」。
+  // 必须放在所有条件 return 之前，保证 hooks 顺序稳定。
+  const effectiveAccount = dashboard?.account ?? session?.account;
+  // 缺省（字段缺失）按「非管理员」处理，与下面的 isAdminRole 保持同一口径（fail-closed）
+  const effectiveIsAdmin = !!effectiveAccount && effectiveAccount.isAdmin === true;
+  const requiresLoginNow = effectiveAccount?.requiresLogin === true;
+  useEffect(() => {
+    if (session?.isOwnerWorkbench && !effectiveIsAdmin && nav === 'settings') setNav('search');
+  }, [session?.isOwnerWorkbench, effectiveIsAdmin, nav]);
+
+  // P2-15：登录态要同时看轮询回来的 dashboard.account 与初次 session.account。
+  // 中心把账号吊销后，dashboard 会先变成 requiresLogin=true，而 session 还停在旧值 ——
+  // 只盯 session 的话页面继续留在管理工作台，所有接口都在 401 却没人提示。
+  useEffect(() => {
+    if (!requiresLoginNow || !session || session.account?.requiresLogin) return;
+    setDashboard(null);
+    setNav('search');
+    loadSessionAndDashboard();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requiresLoginNow, session?.account?.requiresLogin]);
+
   const handleLogout = async () => {
     if (!confirm('确定退出当前院内账号并重新校验登录吗？')) return;
     try {
@@ -274,7 +297,10 @@ export const App: React.FC = () => {
   }
 
   const account = dashboard?.account ?? session.account;
-  const isAdminRole = account?.isAdmin ?? true;
+  // P2-15：isAdmin 缺省按「非管理员」处理（fail-closed）。
+  // 以前缺省 true —— 任何一次接口字段缺失（老服务端、脱敏响应、网络中间态）都会把普通成员
+  // 当成管理员，界面上直接露出「内网围栏与设置」「部门成员与角色」这些入口。
+  const isAdminRole = account?.isAdmin === true;
   const isSuperAdminRole = isAdminRole;
   const updateInfo = dashboard?.update;
   const hasUpdate = !!updateInfo?.hasUpdate;
@@ -570,7 +596,10 @@ export const App: React.FC = () => {
       {/* 右侧主内容区 */}
       <main className="min-w-0 flex-1 p-4 sm:p-6 lg:p-8">
         <div className="mx-auto max-w-5xl">
-          {hasUpdate && !updateBannerDismissed && (
+          {/* P2-15：中心主机不显示「立即更新」横幅 —— 在那台机器上升级会连带重启全院登记中心；
+              真正要升的是各客户端，由用户在客户端自己点。同时用 updateInfo?.applying 让按钮与后台状态一致，
+              避免「点了一下、按钮没变化、又点一下」。 */}
+          {hasUpdate && !updateBannerDismissed && !dashboard?.config.enableHubServer && (
             <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-200 bg-emerald-50/90 px-4 py-2.5 text-xs text-emerald-900 shadow-2xs dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200">
               <div className="flex flex-wrap items-center gap-2">
                 <ArrowUpCircle className="h-4 w-4 shrink-0 text-emerald-600" />
@@ -587,11 +616,11 @@ export const App: React.FC = () => {
                 <span className="text-emerald-400">·</span>
                 <button
                   type="button"
-                  disabled={applyingUpdate}
+                  disabled={applyingUpdate || updateInfo?.applying === true}
                   onClick={handleApplyUpdate}
                   className="rounded-lg bg-emerald-600 px-2.5 py-1 font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
                 >
-                  {applyingUpdate ? '准备更新中…' : '立即更新'}
+                  {applyingUpdate || updateInfo?.applying === true ? '准备更新中…' : '立即更新'}
                 </button>
               </div>
               <button

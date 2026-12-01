@@ -6,7 +6,6 @@ import {
   XCircle,
   Server,
   Activity,
-  UserPlus,
   Search,
   RotateCcw,
   ChevronLeft,
@@ -148,22 +147,6 @@ export const AuditPanel: React.FC<{
     setReloadKey((k) => k + 1);
   };
 
-  const quickAuthorizeIp = async (ip: string, suggestedName: string) => {
-    const name = prompt('确认将该同事 IP 加入授权名单？请输入同事姓名备注：', suggestedName !== '-' ? suggestedName : '');
-    if (!name || !name.trim()) return;
-    try {
-      await apiFetch('/api/v2/admin/peers/upsert', {
-        method: 'POST',
-        body: JSON.stringify({ name: name.trim(), department: '', ipsText: ip }),
-      });
-      onNotify(`已将 ${name.trim()} (${ip}) 加入授权名单`);
-      onRefreshDashboard();
-      setReloadKey((k) => k + 1);
-    } catch (err: any) {
-      onNotify(err.message);
-    }
-  };
-
   // 复审第八轮 #3 / 第九轮 #2（第十轮 T4）：翻页以服务端 hasMore 为准，不再附加本地禁用条件；
   // 只有旧服务端（单库路径不下发 hasMore）才回退到按 totalCount 估算。
   const hasMoreFromServer = typeof data.hasMore === 'boolean' ? data.hasMore : null;
@@ -242,7 +225,9 @@ export const AuditPanel: React.FC<{
               {isAdmin ? '实时检索访问流水' : '我的库被访问情况'}
             </h3>
             <p className="text-[11px] text-slate-400">
-              系统自动仅保留最近 30 天访问记录 · 当前共 {data.totalCount} 条匹配记录
+              {/* P2-17：多库聚合时 totalCount 是「可分页总数」，recordedTotal 才是各库真实总量；
+                  只显示前者会让人以为记录丢了。 */}
+              系统自动仅保留最近 30 天访问记录 · 当前共 {data.recordedTotal ?? data.totalCount} 条匹配记录
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -469,8 +454,10 @@ export const AuditPanel: React.FC<{
         {/* 分页 */}
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500 dark:border-zinc-800">
           <span>
-            第 {page} 页（每页 {pageSize} 条，本次范围 {data.totalCount ?? 0} 条
-            {showUnpageableNote ? `，另有 ${unpageableCount} 条较早记录未参与分页（服务端最多取最近 1000 条）` : ''}
+            第 {page} 页（每页 {pageSize} 条，本次范围 {data.recordedTotal ?? data.totalCount ?? 0} 条
+            {/* P2-17：多库聚合的取数上限实际是 5000 条（needed = min(page*pageSize+1, 5000)），
+                原来写「最近 1000 条」会让人以为翻两页就到头了。 */}
+            {showUnpageableNote ? `，另有 ${unpageableCount} 条较早记录未参与分页（服务端最多取最近 5000 条）` : ''}
             ）
           </span>
           <div className="flex items-center gap-1.5">
@@ -521,7 +508,6 @@ export const SettingsAndFencePanel: React.FC<{
   const [enableHub, setEnableHub] = useState(cfg.enableHubServer);
   const [hubPort, setHubPort] = useState(String(cfg.hubPort));
   const [hubRosterPublic, setHubRosterPublic] = useState(cfg.hubRosterPublic);
-  const [allowHttpPairing, setAllowHttpPairing] = useState(!!cfg.allowIntranetHttpPairing);
   const [hubCertPath, setHubCertPath] = useState(cfg.hubCertPath || '');
   const [hubCertPassword, setHubCertPassword] = useState('');
   const hubUsesHttps = !!(dashboard as any).hubUsesHttps;
@@ -546,7 +532,6 @@ export const SettingsAndFencePanel: React.FC<{
     enableHubServer: d.config.enableHubServer,
     hubPort: String(d.config.hubPort),
     hubRosterPublic: d.config.hubRosterPublic,
-    allowIntranetHttpPairing: !!d.config.allowIntranetHttpPairing,
     enforceIntranetOnly: d.config.fence?.enforceIntranetOnly ?? false,
     requireAnchorProbe: d.config.fence?.requireAnchorProbe ?? false,
     allowedCidrsText: (d.config.fence?.allowedIntranetCidrs ?? []).join(', '),
@@ -566,7 +551,6 @@ export const SettingsAndFencePanel: React.FC<{
     enableHubServer: () => enableHub,
     hubPort: () => String(hubPort),
     hubRosterPublic: () => hubRosterPublic,
-    allowIntranetHttpPairing: () => allowHttpPairing,
     enforceIntranetOnly: () => enforceIntranet,
     requireAnchorProbe: () => requireAnchor,
     allowedCidrsText: () => allowedCidrs,
@@ -586,7 +570,6 @@ export const SettingsAndFencePanel: React.FC<{
     enableHubServer: setEnableHub,
     hubPort: setHubPort,
     hubRosterPublic: setHubRosterPublic,
-    allowIntranetHttpPairing: setAllowHttpPairing,
     enforceIntranetOnly: setEnforceIntranet,
     requireAnchorProbe: setRequireAnchor,
     allowedCidrsText: setAllowedCidrs,
@@ -627,7 +610,6 @@ export const SettingsAndFencePanel: React.FC<{
         enableHubServer: enableHub,
         hubPort: String(hubPort),
         hubRosterPublic,
-        allowIntranetHttpPairing: allowHttpPairing,
         enforceIntranetOnly: enforceIntranet,
         requireAnchorProbe: requireAnchor,
         allowedCidrsText: allowedCidrs,
@@ -877,8 +859,13 @@ export const SettingsAndFencePanel: React.FC<{
                 value={hubCertPath}
                 onChange={(e) => setHubCertPath(e.target.value)}
                 placeholder="例如：D:\LanDocShare-v1\certs\hub.pfx"
+                aria-invalid={saveError?.field === 'hubCertPath' || undefined}
+                aria-describedby={saveError?.field === 'hubCertPath' ? 'hubCertPath-error' : undefined}
                 className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono dark:border-zinc-700 dark:bg-zinc-800"
               />
+              {/* P2-17：证书路径是后端会做校验的字段（证书校验未通过时返回 field=hubCertPath），
+                  此前这一项没有 fieldError，报错只显示在页面底部的通用提示里，用户不知道是哪个输入框的问题。 */}
+              {fieldError('hubCertPath')}
               <div className="mt-1 text-[11px] text-slate-400">
                 {hubUsesHttps
                   ? '当前已启用 HTTPS。客户端按 site_defaults.json 里的证书指纹校验。'
@@ -926,17 +913,6 @@ export const SettingsAndFencePanel: React.FC<{
                 />
                 随 Windows 开机自动后台驻留托盘运行
               </label>
-              <label className="flex items-start gap-2 font-medium text-amber-800 dark:text-amber-300">
-                <input
-                  type="checkbox"
-                  checked={allowHttpPairing}
-                  onChange={(e) => setAllowHttpPairing(e.target.checked)}
-                  className="mt-0.5 rounded text-amber-600"
-                />
-                <span>
-                  允许无 HTTPS 证书时在单位隔离内网使用 HTTP 配对（存在明文传输风险，默认关闭，仅建议过渡期使用）
-                </span>
-              </label>
             </div>
           </div>
         </div>
@@ -949,7 +925,10 @@ export const SettingsAndFencePanel: React.FC<{
             </h3>
           </div>
           <p className="text-xs leading-relaxed text-slate-500">
-            若你这台电脑是部门/院里的常开机器，开启下方开关即可同时在端口 <code>8767</code> 提供全院目录登记、办公 Wi-Fi 跨网段发现、全院通讯录同步与 AI Skill 分发服务（100% 兼容旧版客户端心跳）。
+            {/* P2-17：端口文案按实际配置渲染。写死 8767 时，把中心改到 8769（HTTPS 默认）的人会照着
+                8767 去配防火墙和同事的地址，怎么都不通。 */}
+            若你这台电脑是部门/院里的常开机器，开启下方开关即可同时在端口 <code>{hubPort || 8769}</code> 提供全院目录登记、办公 Wi-Fi 跨网段发现、全院通讯录同步与 AI Skill 分发服务（100% 兼容旧版客户端心跳）。
+            {hubUsesHttps && <>（当前以 HTTPS 提供服务，同事需访问 <code>https://本机IP:{hubPort || 8769}</code>）</>}
           </p>
 
           <div className="mt-4 space-y-3 text-xs">

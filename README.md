@@ -23,14 +23,16 @@
 
 ## 下载直接用
 
-去 [Releases](https://github.com/Zhengzefeng1999/LanDocShare/releases) 下载，两种方式任选其一（v1.2.28 起提供）：
+去 [Releases](https://github.com/Zhengzefeng1999/LanDocShare/releases) 下载。**只有一个自包含包**（v1.2.28 起）：
 
-| 文件 | 适合谁 | 怎么用 |
-|---|---|---|
-| `LanDocShare-Setup-版本.exe`（约 66 MB） | 大多数人 | 双击安装。装完桌面和开始菜单里有 LanDocShare，可勾选开机自动启动，能在「应用和功能」里卸载 |
-| `LanDocShare-v版本-win-x64.zip`（约 93 MB） | 不想安装的人 | 解压出来是一个 `LanDocShare` 文件夹（内含 `使用说明.txt` 和 `certs/hub.cer`），放到固定位置后双击 `LanDocShare.exe` |
+| 文件 | 怎么用 |
+|---|---|
+| `LanDocShare-Setup-版本.exe`（约 66 MB） | 双击安装。装完桌面和开始菜单里有 LanDocShare，可勾选开机自动启动，能在「应用和功能」里卸载 |
+| `LanDocShare-v版本-win-x64.zip`（约 93 MB） | 不想安装就选它。解压出来是一个 `LanDocShare` 文件夹（内含 `使用说明-免安装版.txt` 和 `certs/hub.cer`），放到固定位置后双击 `LanDocShare.exe` |
 
-**都不需要安装 .NET 或任何运行时，也不需要管理员权限。** 装好之后都可以在工作台里一键更新。
+两种都是**同一个自包含包**：程序、.NET 运行时、Edge WebView2 运行时需要的部分全在里面，
+不需要单独装 .NET，也不需要管理员权限。装好之后都能在工作台里一键更新，
+更新脚本换的也是同一份文件。早先那种「标准包 + 便携包」两种包互相不能覆盖更新的分叉已经取消。
 
 安装包默认装在当前用户的 `%LOCALAPPDATA%\Programs\LanDocShare`，安装时可以改到别的目录（比如 D 盘）。
 没有「为所有用户安装」的选项：装进 Program Files 后普通用户没有写权限，一键更新会失败。
@@ -38,13 +40,18 @@
 任务栏图标需要手动固定一次：打开 LanDocShare 窗口后，在任务栏图标上点右键 →「固定到任务栏」。
 Windows 不允许安装程序代劳，所以安装包里没有这一项。
 
-另有一个体积小得多的标准包 `LanDocShare.zip`（中心一键更新用的就是它），**需要机器上装有 .NET 8 桌面运行时和 ASP.NET Core 运行时**；没装的话请用上面两种。两种包不能互相覆盖更新。
-
 ## 快速开始（内网已有登记中心时）
 
-从院内登记中心下载 `LanDocShare.zip`，解压运行 `LanDocShare.exe`。
+从院内登记中心首页「下载桌面工作台」拿自包含安装包，装上后双击 `LanDocShare.exe`。
 
-首次启动选「新建知识库」挑选目录，或「直接挂载已有 index.db」。之后在「我的知识库」里把共享范围设成「部门共享」即可。
+首次启动在「我的知识库」里二选一：
+
+- **选择文件夹建库** —— 挑一个放报告/规程/方案的文件夹，程序自己转文本、建索引；
+- **挂载已有知识库** —— 你已经有 `index.db + markdown` 目录（比如以前用别的工具生成的），
+  直接指过去只读旁路挂载，原库一个字节都不改。所有成员都能用，不限于管理员。
+
+建完在**那张卡片上**逐库设置共享范围（「部门共享」或「仅本机自用」）——
+不需要再去「共享与同事」页切换，那里只维护花名册与角色。
 
 ## 开发
 
@@ -98,7 +105,7 @@ powershell -ExecutionPolicy Bypass -File packaging/build-release-portable.ps1
 | 登记、发现、更新（中心） | `/register` `/libraries` `/api/update` `/download` `/skill.zip` `/api/anchor-challenge` |
 | 账号与花名册（中心） | `/api/v2/auth/login` `/api/v2/auth/refresh` `/api/v2/hub/*` |
 
-检索类接口逐个请求校验来源：中心花名册登记的固定 IP、已绑定设备的签名，或浏览器配对令牌；只有**回环地址且带本机管理令牌**的请求才是库主。
+检索类接口逐个请求校验来源：中心花名册登记的固定 IP，或已绑定设备（含 Wi-Fi 激活码换来的只读凭据）的签名；只有**回环地址且带本机管理令牌**的请求才是库主。浏览器配对码机制已下线（接口保留 410，仅为旧客户端给出明确说明）。
 
 ## LICENSE
 

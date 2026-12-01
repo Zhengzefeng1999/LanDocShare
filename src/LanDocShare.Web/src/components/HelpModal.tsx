@@ -156,15 +156,26 @@ export const HelpModal: React.FC<Props> = ({ open, isAdmin, isSuperAdmin, onClos
                     </p>
                   </div>
                   <div className="rounded-xl border border-slate-200/90 bg-slate-50/60 p-4 dark:border-zinc-800 dark:bg-zinc-800/40">
-                    <div className="font-semibold text-slate-900 dark:text-zinc-100">2. 选择资料文件夹建库</div>
+                    <div className="font-semibold text-slate-900 dark:text-zinc-100">2. 建库：两种方式任选</div>
                     <p className="mt-1">
-                      打开左侧「我的资料库 / 我的知识库」→ 点击「选择文件夹建库」，选中存放报告、规范或纪要的文件夹。系统只读取内容建立本地索引，<strong>不会移动或改动任何原始文档</strong>。
+                      打开左侧「我的知识库」，两种按钮都能用：
+                    </p>
+                    <ul className="mt-1.5 space-y-1">
+                      <li>• <strong>选择文件夹建库</strong>：选中存放报告、规范或纪要的文件夹，程序自己转文本建索引。</li>
+                      <li>• <strong>挂载已有知识库</strong>：已有 <code>index.db + markdown</code> 目录（别的工具生成的也行）就指过去，
+                        只读旁路挂载，原库一个字节都不改。所有成员都能用，不限于管理员。</li>
+                    </ul>
+                    <p className="mt-1">
+                      两种方式都只读取内容，<strong>不会移动或改动任何原始文档</strong>；新建的库默认「仅本机自用」。
                     </p>
                   </div>
                   <div className="rounded-xl border border-slate-200/90 bg-slate-50/60 p-4 dark:border-zinc-800 dark:bg-zinc-800/40">
-                    <div className="font-semibold text-slate-900 dark:text-zinc-100">3. 开启部门共享或更新版本</div>
+                    <div className="font-semibold text-slate-900 dark:text-zinc-100">3. 在卡片上逐个库设置共享范围</div>
                     <p className="mt-1">
-                      在「共享与同事」选择「<strong>部门共享</strong>」即可对本部门全部同事开放（新入部同事自动实时同步，无需手动维护名单）；若需仅自己使用，可切换为「仅本机自用」。当左下角出现绿色升级箭头或顶部弹出新版横幅时，点「立即更新」即可一键升级。
+                      共享范围是<strong>逐库</strong>设置的：在「我的知识库」里找到那个库的卡片，把「共享范围」选成
+                      「<strong>部门共享</strong>」即对本部门全部同事开放（新入部同事自动实时同步，无需手动维护名单）；
+                      不需要分享的库保留「仅本机自用」即可。<strong>不要在「共享与同事」页找这个开关</strong> ——
+                      那里只维护花名册与角色。当左下角出现绿色升级箭头或顶部弹出新版横幅时，点「立即更新」即可一键升级。
                     </p>
                   </div>
                 </div>
@@ -239,11 +250,13 @@ export const HelpModal: React.FC<Props> = ({ open, isAdmin, isSuperAdmin, onClos
                     </p>
                   </div>
                   <div className="rounded-xl border border-slate-200/90 p-4 dark:border-zinc-800">
-                    <div className="font-semibold text-slate-900 dark:text-zinc-100">部门共享 vs 仅本机自用</div>
+                    <div className="font-semibold text-slate-900 dark:text-zinc-100">部门共享 vs 仅本机自用（逐库设置）</div>
                     <ul className="mt-1.5 space-y-1">
+                      <li>• <strong>在「我的知识库」的每张卡片上单独选</strong>。有多个库时可以有的共享、有的留给自己，互不影响；新库默认「仅本机自用」，不会被意外共享出去。</li>
                       <li>• <strong>部门共享</strong>：对登记中心花名册中的全部启用同事（包含各专业所）自动开放，无需手动挑人授权；新成员加入后系统自动实时同步，未登记 IP 一律拦截。</li>
                       <li>• <strong>仅本机自用</strong>：彻底关闭外部访问，只供本人与本机 AI 助手检索。</li>
                       <li>• <strong>访问与缺口审计</strong>：在「访问与缺口审计」可随时按今天 / 近 3 天 / 近 7 天 / 访问人 / 关键词回溯近 30 天内谁查阅过你的知识库。</li>
+                      <li>• <strong>普通成员也一样</strong>：路径隔离生效——别人查你的库只拿到「纯文件名 + 句柄」，看不到目录结构，也看不到你的本机路径。</li>
                     </ul>
                   </div>
                 </div>
@@ -277,6 +290,17 @@ export const HelpModal: React.FC<Props> = ({ open, isAdmin, isSuperAdmin, onClos
                     <p className="mt-1 text-[11px] text-slate-500">
                       需要本机有 Python 3.9+（Windows 上一般已自带或装了 Anaconda）。
                     </p>
+                    <p className="mt-2 font-semibold text-slate-800 dark:text-zinc-200">首次使用怎么认人</p>
+                    <ul className="mt-1 space-y-1">
+                      <li>• <strong>本机装了 LanDocShare</strong>：Skill 会自动复用本机程序，先查你自己的库（含「仅本机自用」），
+                        再叠加中心名单里同事共享的库 —— 不用额外登录。</li>
+                      <li>• <strong>没装 LanDocShare，走纯 Skill</strong>：办公<strong>有线固定 IP</strong> 零输入自动认人；
+                        办公 <strong>Wi-Fi</strong>（IP 会变）需要向管理员要一个 6 位激活码，执行一次
+                        <code>python query.py bind --name &lt;你的姓名&gt; --code &lt;6位激活码&gt;</code>，
+                        换来的只读凭据只存哈希，管理员在「撤销设备」里一删就失效。</li>
+                      <li>• 结果固定分两段：<code>=== 我的知识库 ===</code>（带完整路径）在前，
+                        <code>=== 同事共享知识库 ===</code>（只有库主人 + 文件名 + 句柄）在后。</li>
+                    </ul>
                   </div>
                   <div className="rounded-xl border border-slate-200/90 p-4 dark:border-zinc-800">
                     <div className="font-semibold text-slate-900 dark:text-zinc-100">方式二：MCP 直连（不需要 Python）</div>
@@ -304,8 +328,9 @@ export const HelpModal: React.FC<Props> = ({ open, isAdmin, isSuperAdmin, onClos
                   <div className="rounded-xl border border-amber-200/80 bg-amber-50/50 p-4 dark:border-amber-900/50 dark:bg-amber-950/20">
                     <div className="font-semibold text-amber-900 dark:text-amber-300">两级权限划分</div>
                     <ul className="mt-1.5 space-y-1">
-                      <li>• <strong>管理员</strong>：拥有完整管理权限，可在「共享与成员管理」统一维护部门全员花名册、角色与 Wi-Fi 激活码、查看被拒拦截记录，并管理「内网围栏与设置」与版本发布。</li>
-                      <li>• <strong>普通用户</strong>：使用「联合检索 / 我的资料库 / 共享与同事 / 访问与缺口审计（无被拒栏）」四页，强制开启单位内网与中心锚点校验。</li>
+                      <li>• <strong>超级管理员</strong>（通常就是登记中心那台机器的主人）：在管理员权限之外，独占「内网围栏与设置」、登记中心、HTTPS 证书与放行网段。超级管理员账号只有超级管理员本人能改，其他管理员改不了、也删不掉。</li>
+                      <li>• <strong>管理员</strong>：在「共享与成员管理」维护部门全员花名册、角色、Wi-Fi 激活码，并查看被拒拦截记录。</li>
+                      <li>• <strong>普通用户</strong>：使用「联合检索 / 我的知识库 / 共享与同事 / 访问与缺口审计（无被拒栏）」四页，强制开启单位内网与中心锚点校验。</li>
                     </ul>
                   </div>
                   <div className="rounded-xl border border-slate-200/90 p-4 dark:border-zinc-800">
@@ -315,9 +340,22 @@ export const HelpModal: React.FC<Props> = ({ open, isAdmin, isSuperAdmin, onClos
                     </p>
                   </div>
                   <div className="rounded-xl border border-slate-200/90 p-4 dark:border-zinc-800">
+                    <div className="font-semibold text-slate-900 dark:text-zinc-100">登记中心的 HTTPS 与端口</div>
+                    <p className="mt-1">
+                      登记中心默认走 <strong>HTTPS 8769</strong>（自签名证书 + SHA-256 指纹固定，客户端按指纹校验，不需要员手工装证书）。
+                      没配证书时才退回 HTTP，此时一次性激活码会明文过网，只建议临时过渡。
+                      端口与协议改完，同事的 Skill 包与浏览器地址都要跟着变 —— 设置页的提示文案会按当前实际端口显示。
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-slate-200/90 p-4 dark:border-zinc-800">
                     <div className="font-semibold text-slate-900 dark:text-zinc-100">多中心协同与旧版兼容</div>
                     <p className="mt-1">
-                      在「内网围栏与设置」中开启本机登记中心后，如需与另一个管理员中心互联，可在「协同 / 备用登记中心地址」填入对方中心地址（如 <code>https://10.0.0.10:8769</code>），系统会自动双向同步全院账号并桥接对方的在线库。
+                      在「内网围栏与设置」中开启本机登记中心后，如需与另一个管理员中心互联，可在「协同 / 备用登记中心地址」填入对方中心地址
+                      （如 <code>https://10.0.0.10:8769</code>），系统会自动双向同步全院账号并桥接对方的在线库。
+                    </p>
+                    <p className="mt-1">
+                      安全上有一条硬规则：<strong>只要本机配置了受信任的协同中心公钥，就不再接受未签名的库目录</strong>。
+                      未签名响应会被整批丢弃 —— 否则同网段任何人都能起个假中心，用「不带签名」把全院图书馆目录换成自己的。
                     </p>
                   </div>
                 </div>

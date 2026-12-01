@@ -15,6 +15,9 @@ internal static class Program
         // 进程级兜底必须排在所有模式分支之前：下面 --registry / --headless 两个分支会提前 return，
         // 排在它们后面就等于「独立登记中心」和「无界面服务」两种模式完全没有兜底（复审 R10）。
         DesktopCrashGuard.InstallProcessWide();
+        // 安装版：把「应用和功能」里显示的版本和大小核对成本程序的。放在启动这里而不是只放在更新脚本里，
+        // 是因为执行升级的脚本永远是旧版本生成的（2026-12-01 发 1.2.33 时实测）。后台做、失败不影响启动。
+        _ = Task.Run(() => InstallerEntry.Sync(AppContext.BaseDirectory, AppConstants.Version));
 
         // 1) 独立登记中心（Hub）命令行模式：LanDocShare.exe --registry [--port 8767]
         if (args.Contains("--registry", StringComparer.OrdinalIgnoreCase) ||

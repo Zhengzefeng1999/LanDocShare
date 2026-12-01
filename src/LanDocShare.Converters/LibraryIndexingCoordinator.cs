@@ -747,7 +747,6 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                            // 用户明确点的更新（卡片「立即更新」/ 右上角「立即扫描更新」）不受「2 分钟内同步过就跳过」的限制，
                            // 但卡片那个仍然是增量、不重读正文。
                            }, force: forced && idx.IsMountSyncDue(TimeSpan.Zero), ct: mountToken, userInitiated: forced || directed);
-                        _scanDone[idx.Profile.Id] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                         if (directed) _pendingRetryLibs.TryRemove(idx.Profile.Id, out _);
                         }
                         catch (OperationCanceledException)
@@ -755,17 +754,23 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                             // 用户点了「停止扫描」：保留上一次完整索引，本轮结果整体丢弃；
                             // 进度必须刷新回真实的停止状态，不能停留在「正在转换」（复审第九轮 #1 第三点）
                             LastScanError = "已停止本次挂载同步";
-                            _scanDone[idx.Profile.Id] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();   // 等它结束的界面不该一直等着
                             try { RefreshSnapshotForLibrary(idx); } catch { }
                             StateChanged?.Invoke();
                             break;
+                        }
+                        finally
+                        {
+                            // 不管这一轮怎么结束的（同步完、被停止、抛了别的异常），都告诉界面「处理结束了」
+                            _scanDone[idx.Profile.Id] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                         }
                         RefreshSnapshotForLibrary(idx);
                         StateChanged?.Invoke();
                     }
 
                     // 2) 自建库（SourceFolders）按空闲或强制策略执行重型转换
-                    bool canRunHeavy = forced || !cfg.IdleOnlyHeavyConversion
+                    // 用户明确点的更新（右上角「立即扫描更新」、卡片「立即更新」、重试）不该被「仅空闲时转换」推迟：
+                    // 他此刻就是要它跑。只有文件变动带来的后台工作才等空闲。
+                    bool canRunHeavy = forced || directed || !cfg.IdleOnlyHeavyConversion
                         || (_isUserIdleOverride?.Invoke() ?? SystemIdleDetector.IsUserIdleOrLocked(cfg.IdleMinutes));
                     // 轮询本身不跑自建库的一轮：只在「显式扫描」「有文件变动」「有人点了重试」时才跑。
                     // 否则每次 30 秒轮询都会把所有自建库全量 diff 一遍（目录大的库同样很慢）。
@@ -792,12 +797,19 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                             try
                             {
                                 // 重试的库用非强制：失败标记已清，diff 会自己挑出那些文件；强制会让它整库重读
-                                totalConverted += RunSourceLibraryPass(idx, cfg, forced, passToken);
+                                totalConverted += RunSourceLibraryPass(idx, cfg, forced, passToken, userInitiated: named);
                             }
                             catch (OperationCanceledException) { break; }
                             catch (Exception ex)
                             {
                                 LastScanError = $"{idx.Profile.Name}：{ex.GetType().Name} {ex.Message}";
+                            }
+                            finally
+                            {
+                                // 必须在这里发「处理结束」信号：RunSourceLibraryPass 在「没有新文档」时会提前 return，
+                                // 不经过它自己的收尾段。2026-12-01 发 1.2.33 后在工作台实测：卡片点「立即更新」后
+                                // 一直显示「更新中」，后台其实几毫秒就处理完了，只是没发信号。
+                                _scanDone[idx.Profile.Id] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                             }
                         }
 
@@ -831,7 +843,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         }
     }
 
-    private int RunSourceLibraryPass(LibraryIndex idx, WorkspaceConfig cfg, bool forced, CancellationToken ct)
+    private int RunSourceLibraryPass(LibraryIndex idx, WorkspaceConfig cfg, bool forced, CancellationToken ct, bool userInitiated = false)
     {
         var profile = idx.Profile;
         var scan = ScanCandidateFilesEx(profile.SourceFolders, ExcludedRootsFor(idx));
@@ -897,7 +909,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             {
                 if (_abortCurrentRun || ct.IsCancellationRequested || _getConfig().Paused || !ReferenceEquals(profile, idx.Profile))
                     break;
-                if (!forced && cfg.IdleOnlyHeavyConversion && !(_isUserIdleOverride?.Invoke() ?? SystemIdleDetector.IsUserIdleOrLocked(cfg.IdleMinutes)))
+                if (!forced && !userInitiated && cfg.IdleOnlyHeavyConversion && !(_isUserIdleOverride?.Invoke() ?? SystemIdleDetector.IsUserIdleOrLocked(cfg.IdleMinutes)))
                     break;
 
                 var item = pending[i];
@@ -976,7 +988,6 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             writerCom?.Dispose();
             pptCom?.Dispose();
             pdfCom?.Dispose();
-            _scanDone[idx.Profile.Id] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();   // 这一来所有路径（含提前返回）都算「处理结束」
             idx.SetMeta("last_scan", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
             // 停止/完成都回到真实快照（不在「正在转换」里停留）
             RefreshSnapshotForLibrary(idx);

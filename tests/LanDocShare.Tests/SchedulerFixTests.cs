@@ -257,4 +257,80 @@ public sealed class SchedulerFixTests : IDisposable
         // 老入口保持原行为
         Assert.Single(LibraryIndexingCoordinator.ScanCandidateFiles([ok, missing]));
     }
+
+    // ------------------------------------------------------------------ N3 在真实界面里暴露的漏洞（发 1.2.33 后实测）
+
+    [Fact]
+    public void N3_Scan_One_On_Source_Library_Without_New_Documents_Still_Signals_Completion()
+    {
+        // 最常见的情形：库没有变化，用户点了卡片上的「立即更新」。后台几毫秒就处理完（提前返回），
+        // 但界面等的是「处理结束」信号——此前这个信号只在「有新文档要转换」时才发，于是界面一直停在「更新中…」。
+        var src = Directory.CreateDirectory(Path.Combine(_root, "src")).FullName;
+        File.WriteAllText(Path.Combine(src, "a.txt"), "正文甲。");
+        var cfg = BaseConfig;
+        cfg.Libraries =
+        [
+            new LibraryProfile
+            {
+                Id = "s", Name = "自建库", Mode = LibraryMode.SourceFolders, DataDir = Path.Combine(_root, "d"),
+                SourceFolders = [src], Scope = ShareScope.LocalOnly
+            }
+        ];
+        using var coord = new LibraryIndexingCoordinator(() => cfg);
+        coord.IsUserIdleOverrideForTests = () => true;
+        coord.Start();
+        coord.TriggerImmediateScanAll();
+        WaitUntil(() => coord.GetWorkspaceSummary().TotalVisibleDocs >= 1, 20000, "首轮入库");
+        var idx = coord.GetPrimaryOrById("s")!;
+        foreach (var w in (List<FileSystemWatcher>)Get(coord, "_watchers")!) w.EnableRaisingEvents = false;
+        Thread.Sleep(2500);
+        Set(coord, "_mountDirty", false);
+        Set(coord, "_sourceDirty", false);
+
+        var pending = (ConcurrentDictionary<string, byte>)Get(coord, "_pendingRetryLibs")!;
+        for (int round = 1; round <= 2; round++)              // 连点两次，每次都要有信号
+        {
+            var tickBefore = coord.RefreshSnapshotForLibrary(idx).ScanDoneTick;
+            coord.ScanLibrary("s");
+            WaitUntil(() => coord.RefreshSnapshotForLibrary(idx).ScanDoneTick > tickBefore, 15000,
+                "第 " + round + " 次：没有新文档时点名也要发「处理结束」信号");
+            WaitUntil(() => !pending.ContainsKey("s"), 5000, "第 " + round + " 次：点名被消费");
+            Assert.Equal(1, coord.GetWorkspaceSummary().TotalVisibleDocs);
+            Thread.Sleep(300);
+        }
+    }
+
+    [Fact]
+    public void N3_User_Initiated_Scan_Is_Not_Postponed_By_IdleOnly_While_The_Machine_Is_Busy()
+    {
+        var src = Directory.CreateDirectory(Path.Combine(_root, "src")).FullName;
+        File.WriteAllText(Path.Combine(src, "a.txt"), "正文甲。");
+        var cfg = BaseConfig;
+        cfg.IdleOnlyHeavyConversion = true;                 // 开了「仅空闲时转换」
+        cfg.Libraries =
+        [
+            new LibraryProfile
+            {
+                Id = "s", Name = "自建库", Mode = LibraryMode.SourceFolders, DataDir = Path.Combine(_root, "d"),
+                SourceFolders = [src], Scope = ShareScope.LocalOnly
+            }
+        ];
+        using var coord = new LibraryIndexingCoordinator(() => cfg);
+        coord.IsUserIdleOverrideForTests = () => true;       // 先空闲，让首轮入库
+        coord.Start();
+        coord.TriggerImmediateScanAll();
+        WaitUntil(() => coord.GetWorkspaceSummary().TotalVisibleDocs >= 1, 20000, "首轮入库");
+        var idx = coord.GetPrimaryOrById("s")!;
+        foreach (var w in (List<FileSystemWatcher>)Get(coord, "_watchers")!) w.EnableRaisingEvents = false;
+        Thread.Sleep(2500);
+        Set(coord, "_mountDirty", false);
+        Set(coord, "_sourceDirty", false);
+
+        coord.IsUserIdleOverrideForTests = () => false;      // 机器正忙
+        var pending = (ConcurrentDictionary<string, byte>)Get(coord, "_pendingRetryLibs")!;
+        var tickBefore = coord.RefreshSnapshotForLibrary(idx).ScanDoneTick;
+        coord.ScanLibrary("s");                              // 用户明确点的更新：不该等空闲
+        WaitUntil(() => coord.RefreshSnapshotForLibrary(idx).ScanDoneTick > tickBefore, 15000, "机器忙时用户点的更新也要马上处理");
+        WaitUntil(() => !pending.ContainsKey("s"), 5000, "点名被消费");
+    }
 }

@@ -37,15 +37,18 @@ public class UpdateHealthCheckTests
         Assert.Contains("/api/health') -Headers $healthHeaders", script);
         Assert.Contains("/api/health\" -Headers $healthHeaders", script);
 
-        // 证书放行：编译委托是主路径
+        // 证书放行：编译委托是主路径，源码内联在脚本里（不从安装目录读文件、不依赖尚未赋值的变量）
         Assert.Contains("[LanDocUpdate.Cert]::Accept", script);
-        Assert.Contains("updater-cert.cs", script);
-
-        // 委托源码随包，且内容确实是一个放行一切的 RemoteCertificateValidationCallback
-        var cs = Path.Combine(AppContext.BaseDirectory, "updater-cert.cs");
-        Assert.True(File.Exists(cs), "updater-cert.cs 应随包输出到 " + AppContext.BaseDirectory);
-        var src = File.ReadAllText(cs);
-        Assert.Contains("RemoteCertificateValidationCallback", src);
-        Assert.Contains("return true;", src);
+        Assert.Contains("Add-Type -TypeDefinition $certSrc", script);
+        Assert.Contains("RemoteCertificateValidationCallback", script);
+        Assert.DoesNotContain("updater-cert.cs", script);
+        // 这段排在 $appDir 赋值之前，所以它的可执行语句里不能用到 $appDir（注释里提到不算）
+        var tls = script.IndexOf("# === updater-tls: begin ===", StringComparison.Ordinal);
+        var tlsEnd = script.IndexOf("# === updater-tls: end ===", StringComparison.Ordinal);
+        Assert.True(tls >= 0 && tlsEnd > tls, "脚本里找不到 updater-tls 段");
+        var codeLines = script.Substring(tls, tlsEnd - tls).Split('\n')
+            .Select(l => l.TrimStart()).Where(l => l.Length > 0 && l[0] != '#');
+        Assert.DoesNotContain(codeLines, l => l.Contains("$appDir"));
+        // 真实执行见 UpdaterScriptTests.Generated_Tls_Block_Loads_Compiled_Delegate_When_AppDir_Is_Undefined
     }
 }

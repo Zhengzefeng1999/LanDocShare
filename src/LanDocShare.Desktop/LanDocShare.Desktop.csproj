@@ -39,8 +39,4 @@
     <None Include="..\..\packaging\vendor\工具\content.INI" Link="工具\content.INI" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
-  <!-- 更新脚本健康检查用的证书放行委托源码（PowerShell 脚本块回调在工作线程上会崩，必须编译） -->
-  <ItemGroup>
-    <None Include="updater-cert.cs" CopyToOutputDirectory="PreserveNewest" />
-  </ItemGroup>
 </Project>

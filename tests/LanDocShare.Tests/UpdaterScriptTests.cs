@@ -388,4 +388,39 @@ public sealed class UpdaterScriptTests : IDisposable
         Assert.Equal(12345, TestUninstallEntries.GetInt(entry, "EstimatedSize"));   // 估计大小也没被改
         Assert.DoesNotContain("uninstall entry version updated", File.ReadAllText(logPath));
     }
+
+    // ------------------------------------------------------------------
+    // v1.2.32 的回归：证书放行那段排在 $appDir 定义之前，Join-Path $null 必抛异常 → 每次都退回会崩的脚本块。
+    // 当时的测试只对脚本文本做断言，所以没发现。这里把生成的这一段原样拿出来、在 $appDir 未定义的情况下真实执行。
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void Generated_Tls_Block_Loads_Compiled_Delegate_When_AppDir_Is_Undefined()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Directory.CreateDirectory(_root);
+        var script = BuildScript(@"C:\app", @"C:\app\u\a.zip", @"C:\app\u\staging", @"C:\app\LanDocShare.exe",
+            @"C:\app\u\update.log", @"C:\app\u\backup");
+        const string begin = "# === updater-tls: begin ===";
+        const string end = "# === updater-tls: end ===";
+        var a = script.IndexOf(begin, StringComparison.Ordinal);
+        var b = script.IndexOf(end, StringComparison.Ordinal);
+        Assert.True(a >= 0 && b > a, "生成的脚本里找不到 updater-tls 段");
+
+        // 故意不定义 $appDir（真实脚本里这段执行时它就是未定义的）
+        var sp = Path.Combine(_root, "tls.ps1");
+        var ps = "$ErrorActionPreference = 'Stop'\r\n" +
+                 "$appDir = $null\r\n" +
+                 script.Substring(a, b - a).Replace("\r\n", "\n").Replace("\n", "\r\n") +
+                 "\r\n$cb = [System.Net.ServicePointManager]::ServerCertificateValidationCallback\r\n" +
+                 "Write-Output ('TYPE=' + [bool]('LanDocUpdate.Cert' -as [type]))\r\n" +
+                 "Write-Output ('ACCEPT=' + $cb.Invoke($null, $null, $null, [System.Net.Security.SslPolicyErrors]::None))\r\n";
+        File.WriteAllText(sp, ps, new UTF8Encoding(true));
+
+        var (code, output) = RunScript(sp);
+        Assert.Equal(0, code);
+        // 走了编译委托这条路（不是退回脚本块），且回调确实放行
+        Assert.Contains("TYPE=True", output);
+        Assert.Contains("ACCEPT=True", output);
+    }
 }

@@ -487,6 +487,42 @@ public sealed class Round10ApiTests
         Assert.Contains("frame-ancestors 'none'", info.Headers.GetValues("Content-Security-Policy").Single());
     }
 
+    // ------------------------------------------------------------------ 2026-12-01 审查 H8 / H9
+
+    [Fact]
+    public async Task H8_Open_Local_By_RelPath_Is_Validated_And_Directory_Junctions_Are_Rejected()
+    {
+        await using var h = await Harness.StartAsync();
+        ClearDeniedBuckets();
+        using var http = h.NewClient(withToken: true);
+        var lib = h.Host.Coordinator.GetPrimaryOrById(LibAId)!;
+
+        // 索引里登记了一条「源文件在库目录之外」的记录。挂载库里这种记录是别人给的，我们管不了。
+        var outsideTxt = Path.Combine(h.Root, "outside-note.txt");
+        File.WriteAllText(outsideTxt, "别处的文件");
+        Assert.True(lib.UpsertDocument("外部/outside-note.txt.md", "outside-note", ".txt", outsideTxt, 12,
+            new DateTimeOffset(File.GetLastWriteTimeUtc(outsideTxt)).ToUnixTimeSeconds(), "别处的文件", writeMarkdownCopy: false));
+        // 按 relPath 打开：此前这个分支不过校验，直接拿索引里的路径去「打开」
+        var r = await http.PostAsJsonAsync("/api/v2/admin/open-local", new { relPath = "外部/outside-note.txt.md", libId = LibAId, reveal = false });
+        Assert.Equal(HttpStatusCode.BadRequest, r.StatusCode);
+        Assert.Contains("\"ok\":false", await r.Content.ReadAsStringAsync());
+
+        // 目录联接：字符串上在库目录下，实际指向库外
+        var outsideDir = Path.Combine(h.Root, "outside-dir");
+        Directory.CreateDirectory(outsideDir);
+        File.WriteAllText(Path.Combine(outsideDir, "secret.txt"), "s");
+        var link = Path.Combine(h.Config.Libraries[0].DataDir, "link");
+        JunctionHelper.Create(link, outsideDir);
+        var validate = typeof(LibraryServerBuilder).GetMethod("ValidateOpenLocalPath", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+        (bool Ok, string Err) V(string p, bool reveal) => ((bool, string))validate.Invoke(null, [h.Host, p, reveal])!;
+        var (ok, err) = V(Path.Combine(link, "secret.txt"), false);
+        Assert.False(ok);
+        Assert.Contains("符号链接", err);
+        Assert.False(V(Path.Combine(link, "secret.txt"), true).Ok);
+        // 库内的普通文件不受影响
+        Assert.True(V(Path.Combine(h.SrcA, "部门资料-甲.md"), false).Ok);
+    }
+
     // ------------------------------------------------------------------ 1.2.32：更新健康检查不该被 403 挡住
 
     // 2026-11-30，GPU 台式 41.41 上点「立即更新」连回滚 5 次：新版本其实启动成功，
@@ -512,6 +548,10 @@ public sealed class Round10ApiTests
         // 带令牌仍是完整应答
         using var full = JsonDocument.Parse(await h.NewClient(withToken: true).GetStringAsync("/api/health"));
         Assert.True(full.RootElement.TryGetProperty("doc_count", out _));
+
+        // 审计里不该留下误导人的 403「拒绝」记录（2026-12-01 审查 L3：此前每次升级都留一条）
+        // （带令牌的成功访问照常记 200；不该有的是「无令牌 → 403 拒绝」那一条）
+        Assert.DoesNotContain(h.ReadAccessLog(), e => e.ToString().Contains("/api/health") && e.TryGetProperty("status", out var st) && st.GetInt32() == 403);
     }
 
     // 回环 + 错误令牌：按第十轮设计是「不是库主、按普通访客走完整判定」，放不放行取决于围栏/花名册/IP 段，

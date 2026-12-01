@@ -598,7 +598,10 @@ public sealed class DiscoveryAndFederationService : IDisposable
         var ts = (tsEl.ValueKind == JsonValueKind.Number ? tsEl.GetRawText() : tsEl.GetString() ?? "").Trim();
         var sig = sigEl.GetString() ?? "";
         if (dev.Length == 0 || ts.Length == 0 || sig.Length == 0) return false;
-        if (!long.TryParse(ts, out var tsUnix) || Math.Abs(now.ToUnixTimeSeconds() - tsUnix) > 300) return false;
+        // 区间比较而不是 Math.Abs(差值)：极端的 ts 会让差值溢出（OverflowException 发生在验签之前，谁都能触发）
+        if (!long.TryParse(ts, out var tsUnix) || tsUnix <= 0) return false;
+        var nowUnix = now.ToUnixTimeSeconds();
+        if (tsUnix > nowUnix + 300 || tsUnix < nowUnix - 300) return false;
 
         var canonical = $"landoc-beacon|{owner}|{senderIp}|{port}|{ts}";
         foreach (var peer in _getDeptPeers() ?? Array.Empty<AuthorizedPeer>())
@@ -1223,6 +1226,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 catch (Exception ex)
                 {
                     itemSw.Stop();
+                    // 是用户主动取消（点了停止 / 关了页面）：在途请求的取消异常不算这个库超时，也不记它的延迟
+                    if (ct.IsCancellationRequested) throw;
                     // 是总预算先到点，不是这个库自己慢：不算它超时（否则下次给它的预算会被压小），原因也照实写
                     if (ex is OperationCanceledException && overallCts.IsCancellationRequested && !ct.IsCancellationRequested)
                     {

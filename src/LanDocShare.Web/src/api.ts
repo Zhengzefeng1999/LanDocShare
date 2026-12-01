@@ -157,6 +157,8 @@ export interface LibraryProgress {
   lastScanAt: string;
   currentFile: string;
   message: string;
+  /** 这个库最近一次「一轮处理结束」的时刻（Unix 毫秒）。卡片「立即更新」点完后，界面等的就是它变新。 */
+  scanDoneTick?: number;
 }
 
 export interface FailureRow {

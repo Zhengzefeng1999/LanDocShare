@@ -148,7 +148,12 @@ public static class PdfAndOcrEngine
 
             if (FileProbe.Classify(plainCopy) == FileContentKind.Plain)
             {
-                return ExtractPlainPdf(plainCopy, cfg, ct);
+                // 明文只在这一瞬间落盘：读进内存后立刻把磁盘上的副本截成 0 并删掉，后面的取字 / OCR 都用内存里的字节。
+                // 此前明文副本要在临时目录里躺完整个 OCR 周期，可达一两分钟（2026-12-01 审查 M3）。
+                byte[] plainBytes;
+                try { plainBytes = File.ReadAllBytes(plainCopy); }
+                finally { if (!WipeFile(plainCopy)) NotePlaintextLeftover(plainCopy); }
+                return ExtractPlainPdf(plainBytes, cfg, ct);
             }
             return new PdfExtractResult("", "skipped", "helper_no_output: 辅助阅读器未产出可读副本");
         }
@@ -161,7 +166,7 @@ public static class PdfAndOcrEngine
         {
             KillProcessTree(proc);
             proc?.Dispose();
-            DeleteDirectoryWithRetry(tempDir);
+            if (!DeleteDirectoryWithRetry(tempDir)) NotePlaintextLeftover(tempDir);
         }
     }
 
@@ -324,6 +329,8 @@ public static class PdfAndOcrEngine
     /// <summary>删除临时目录（明文副本）：进程退出后文件句柄可能要几百毫秒才释放，重试几次；仍失败则至少把文件截成 0 字节。</summary>
     public static bool DeleteDirectoryWithRetry(string dir)
     {
+        // 只读文件删不掉：先把目录里所有文件的只读属性去掉（解密工具「另存为」出来的副本可能带只读）
+        ClearReadOnly(dir);
         for (int attempt = 0; attempt < 6; attempt++)
         {
             try { Directory.Delete(dir, recursive: true); return true; }
@@ -340,6 +347,64 @@ public static class PdfAndOcrEngine
         return !Directory.Exists(dir);
     }
 
+    private static void ClearReadOnly(string dir)
+    {
+        try
+        {
+            if (!Directory.Exists(dir)) return;
+            foreach (var f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    var info = new FileInfo(f);
+                    if (info.Exists && info.IsReadOnly) info.IsReadOnly = false;
+                }
+                catch { }
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>解密出来的明文副本没能擦掉（被别的进程占着之类）：记一行，让运维能发现并手工清理。不再静默。</summary>
+    private static void NotePlaintextLeftover(string path)
+    {
+        try
+        {
+            var dir = Path.Combine(AppContext.BaseDirectory, "logs");
+            Directory.CreateDirectory(dir);
+            File.AppendAllText(Path.Combine(dir, "plaintext-leftover.log"),
+                $"{DateTime.Now:yyyy-MM-dd HH:mm:ss}\t没能擦除的明文副本（请手工删除）\t{path}\r\n", Encoding.UTF8);
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// 擦掉一个文件（解密出来的明文副本）：去掉只读 → 截成 0 → 删除。每一步都尽力，失败不抛；返回文件是否已经不在了。
+    /// 只动副本，源文件从不经过这里。
+    /// </summary>
+    public static bool WipeFile(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists) return true;
+            if (info.IsReadOnly) info.IsReadOnly = false;
+        }
+        catch { }
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Truncate, FileAccess.Write, FileShare.ReadWrite);
+        }
+        catch { }
+        for (int attempt = 0; attempt < 6; attempt++)
+        {
+            try { File.Delete(path); return !File.Exists(path); }
+            catch { }
+            try { System.Threading.Thread.Sleep(150); } catch { }
+        }
+        return !File.Exists(path);
+    }
+
     /// <summary>
     /// 明文 PDF 的取字顺序：
     ///   1) PdfPig（快，保留版面换行）。某一页字体有问题只丢那一页，不再把整份文档判成空白。
@@ -347,9 +412,13 @@ public static class PdfAndOcrEngine
     ///   3) 还不够 → 扫描件 OCR（开启时）。此前只有「前 3 页有图片」才肯做 OCR，
     ///      文字转曲的 PDF、字体损坏的 PDF 因此被直接判成「空白或纯图形」。
     /// </summary>
+    /// <summary>磁盘上的明文 PDF（没加密、直接读得到的那种）。</summary>
     private static PdfExtractResult ExtractPlainPdf(string filePath, WorkspaceConfig cfg, CancellationToken ct)
+        => ExtractPlainPdf(File.ReadAllBytes(filePath), cfg, ct);
+
+    private static PdfExtractResult ExtractPlainPdf(byte[] pdfBytes, WorkspaceConfig cfg, CancellationToken ct)
     {
-        var pig = ExtractTextWithPdfPig(filePath, ct);
+        var pig = ExtractTextWithPdfPig(pdfBytes, ct);
         if (pig.LimitReason is not null)
             return new PdfExtractResult("", "skipped", pig.LimitReason);
 
@@ -360,7 +429,7 @@ public static class PdfAndOcrEngine
 
         if (pig.HadError || pig.Text.Trim().Length < MinPdfTextChars)
         {
-            var alternative = PdfiumText.Extract(filePath, MaxPdfPages, ct);
+            var alternative = PdfiumText.Extract(pdfBytes, MaxPdfPages, ct);
             alternativeError = alternative.Error;
             if (pageCount <= 0 && alternative.PageCount > 0) pageCount = alternative.PageCount;
             if (alternative.Text.Trim().Length > best.Trim().Length)
@@ -378,7 +447,7 @@ public static class PdfAndOcrEngine
 
         if (cfg.OcrScannedPdfs && pageCount > 0)
         {
-            var (ocrText, ocrSkip) = RunScannedPdfOcrAsync(filePath, cfg.OcrDpi, cfg.OcrMaxPages, ct, hintHasImages: pig.HasImages).GetAwaiter().GetResult();
+            var (ocrText, ocrSkip) = RunScannedPdfOcrAsync(pdfBytes, cfg.OcrDpi, cfg.OcrMaxPages, ct, hintHasImages: pig.HasImages).GetAwaiter().GetResult();
             if (!string.IsNullOrWhiteSpace(ocrText))
                 return new PdfExtractResult(ocrText!, "ocr");
             if (ocrSkip is not null)
@@ -419,15 +488,15 @@ public static class PdfAndOcrEngine
 
     private sealed record PdfPigScan(string Text, bool HasImages, int PageCount, string? LimitReason, bool HadError);
 
-    private static PdfPigScan ExtractTextWithPdfPig(string filePath, CancellationToken ct)
+    private static PdfPigScan ExtractTextWithPdfPig(byte[] pdfBytes, CancellationToken ct)
     {
         try
         {
-            var size = new FileInfo(filePath).Length;
+            var size = pdfBytes.Length;
             if (size > MaxPdfInputBytes)
                 return new PdfPigScan("", false, 0, $"too_large: PDF {size / (1024 * 1024)} MB 超过文字层抽取上限 {MaxPdfInputBytes / (1024 * 1024)} MB", false);
 
-            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var fs = new MemoryStream(pdfBytes, writable: false);
             using var doc = PdfDocument.Open(fs);
             if (doc.NumberOfPages > MaxPdfPages)
                 return new PdfPigScan("", false, doc.NumberOfPages, $"too_many_pages: PDF 共 {doc.NumberOfPages} 页，超过上限 {MaxPdfPages} 页", false);
@@ -480,7 +549,21 @@ public static class PdfAndOcrEngine
         var size = new FileInfo(pdfPath).Length;
         if (size > MaxOcrInputBytes)
             return new OcrOutcome(null, $"ocr_too_large: 扫描件 {size / (1024 * 1024)} MB 超过 OCR 上限 {MaxOcrInputBytes / (1024 * 1024)} MB");
+        using var fileStream = new FileStream(pdfPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        return await RunScannedPdfOcrCoreAsync(fileStream, dpi, maxPages, ct, hintHasImages).ConfigureAwait(false);
+    }
 
+    /// <summary>内存里的明文 PDF：解密出来的副本读进内存之后，磁盘上就不留了（见 ExtractWithAcrobatHelper）。</summary>
+    public static async Task<OcrOutcome> RunScannedPdfOcrAsync(byte[] pdfBytes, int dpi = 250, int maxPages = 60, CancellationToken ct = default, bool hintHasImages = true)
+    {
+        if (pdfBytes.Length > MaxOcrInputBytes)
+            return new OcrOutcome(null, $"ocr_too_large: 扫描件 {pdfBytes.Length / (1024 * 1024)} MB 超过 OCR 上限 {MaxOcrInputBytes / (1024 * 1024)} MB");
+        using var memStream = new MemoryStream(pdfBytes, writable: false);
+        return await RunScannedPdfOcrCoreAsync(memStream, dpi, maxPages, ct, hintHasImages).ConfigureAwait(false);
+    }
+
+    private static async Task<OcrOutcome> RunScannedPdfOcrCoreAsync(Stream pdfStream, int dpi, int maxPages, CancellationToken ct, bool hintHasImages)
+    {
         OcrEngine? winOcr = TryCreateWindowsChineseOcr();
         string? tessExe = winOcr is null ? FileProbe.FindTesseractExe() : null;
         if (winOcr is null && tessExe is null)
@@ -491,12 +574,14 @@ public static class PdfAndOcrEngine
 
         // 必须用 Stream 重载。PDFtoImage 5.x 的 string 重载要的是 Base64 字符串而不是路径：
         // 1.2.26 把路径传了进去，所有扫描件的 OCR 第一步就抛 FormatException，全部记成 ocr_render_failed。
-        using var pdfStream = new FileStream(pdfPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         IList<System.Drawing.SizeF> sizes;
         try
         {
             pdfStream.Position = 0;
-            sizes = PDFtoImage.Conversion.GetPageSizes(pdfStream, leaveOpen: true);
+            lock (PdfiumGate.Sync)   // pdfium 不是线程安全的：与 PdfiumText 的取字共用这一把锁
+            {
+                sizes = PDFtoImage.Conversion.GetPageSizes(pdfStream, leaveOpen: true);
+            }
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
@@ -550,9 +635,19 @@ public static class PdfAndOcrEngine
             int handledInGroup = 0;
             try
             {
-                // 惰性序列：某一页渲染失败，要到迭代到那一页时才冒出来
-                foreach (var bmp in bitmaps)
+                // 惰性序列：某一页渲染失败，要到迭代到那一页时才冒出来。
+                // 真正调 pdfium 的是枚举时的 MoveNext：它要过 PdfiumGate（pdfium 不是线程安全的，防抖线程可能正在用
+                // PdfiumText 取另一份 PDF 的字）。OCR 在循环体里，不放在锁里——不必让别的线程等一整页的识别时间。
+                using var rendered = bitmaps.GetEnumerator();
+                while (true)
                 {
+                    SKBitmap? bmp;
+                    lock (PdfiumGate.Sync)
+                    {
+                        if (!rendered.MoveNext()) break;
+                        bmp = rendered.Current;
+                    }
+                    if (bmp is null) break;
                     using (bmp)
                     {
                         int pageIndex = pages[handledInGroup++];

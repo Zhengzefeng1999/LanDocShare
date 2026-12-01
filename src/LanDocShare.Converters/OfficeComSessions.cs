@@ -38,14 +38,35 @@ public static class OfficeComHardening
     /// <summary>占位口令：Word 对不需要口令的文档会忽略它；对带口令的文档则直接返回错误而不是弹出输入框。</summary>
     public const string DummyPassword = "landoc-no-password";
 
+    /// <summary>「宏已强制禁用」在 <see cref="Apply"/> 返回列表里的标记。只有设置后读回来确认了才会有。</summary>
+    public const string MacroDisableKey = "AutomationSecurity=3";
+
+    /// <summary>设「强制禁用宏」并读回确认。</summary>
+    public static bool TryDisableMacros(dynamic instance)
+    {
+        try
+        {
+            instance.AutomationSecurity = MsoAutomationSecurityForceDisable;
+            try { return (int)instance.AutomationSecurity == MsoAutomationSecurityForceDisable; }
+            catch { return false; }
+        }
+        catch { return false; }
+    }
+
+    /// <summary>文字 / 演示类组件必须确认宏已禁用，否则不能向它送任何文档。</summary>
+    public static bool MacroDisableConfirmed(IReadOnlyList<string> applied) => applied.Contains(MacroDisableKey);
+
     /// <returns>成功设置的项（供诊断与测试断言）</returns>
     public static List<string> Apply(dynamic instance, bool presentation = false)
     {
         var applied = new List<string>();
         if (instance is null) return applied;
 
-        // 1) 宏：强制禁用（优先级最高，任何 Open 之前必须先设）
-        try { instance.AutomationSecurity = MsoAutomationSecurityForceDisable; applied.Add("AutomationSecurity=3"); } catch { }
+        // 1) 宏：强制禁用（优先级最高，任何 Open 之前必须先设），设完必须读回来确认。
+        //    实测 WPS 演示（KWPP 12.0）：设置不报错，读回来还是 1（启用）。只看有没有异常会被它骗过去，
+        //    含宏文档就会以宏启用的状态被打开。
+        if (TryDisableMacros(instance)) applied.Add(MacroDisableKey);
+        // WordBasic.DisableMacros：Word 2000 时代的旧接口。实测 Word 16 / WPS 12 上都已调不通——只留个记录，不能当兜底。
         try { instance.WordBasic.DisableMacros(1); applied.Add("WordBasic.DisableMacros(1)"); } catch { }
 
         // 2) 选项：不更新链接、不弹确认框、不写自动恢复（Word）
@@ -203,6 +224,7 @@ public sealed class StaComSession : IDisposable
 
     private readonly string[] _progIds;
     private readonly string[] _processNames;
+    private readonly Func<string, object?>? _instanceFactory;   // 测试缝：不启动真实 Office 也能走「选组件」的逻辑
     private readonly BlockingCollection<Action> _jobs = new();
     private readonly Thread _staThread;
     private readonly HashSet<int> _baselinePids;
@@ -214,6 +236,10 @@ public sealed class StaComSession : IDisposable
     private long _instanceMainHwnd;
     private Dictionary<int, TimeSpan> _lastCpuSample = [];
     public int ProcessedCount { get; private set; }
+    /// <summary>最终在用的组件（ProgID）。确认不了宏禁用的那个会被换掉。</summary>
+    public string? ActiveProgId { get; private set; }
+    /// <summary>文字 / 演示类会话：所用组件是否已确认「宏强制禁用」生效。</summary>
+    public bool MacroDisableConfirmed { get; private set; }
 
     public StaComSession(string[] progIds, string[] processNames)
     {
@@ -227,6 +253,13 @@ public sealed class StaComSession : IDisposable
         };
         _staThread.SetApartmentState(ApartmentState.STA);
         _staThread.Start();
+    }
+
+    /// <summary>\u7528\u6307\u5b9a\u7684\u5de5\u5382\u521b\u5efa COM \u5b9e\u4f8b\uff08\u6d4b\u8bd5\u7528\uff1a\u4e0d\u542f\u52a8\u771f\u5b9e Office \u4e5f\u80fd\u9a8c\u8bc1\u300c\u6362\u7ec4\u4ef6\u300d\u7684\u903b\u8f91\uff09\u3002</summary>
+    public StaComSession(string[] progIds, string[] processNames, Func<string, object?> instanceFactory)
+        : this(progIds, processNames)
+    {
+        _instanceFactory = instanceFactory;
     }
 
     /// <summary>本会话自己启动、有权结束的进程 PID（供诊断/测试）。</summary>
@@ -256,38 +289,88 @@ public sealed class StaComSession : IDisposable
     {
         if (_app is not null) return _app;
         Exception? lastErr = null;
+        var rejected = new List<string>();
         foreach (var progId in _progIds)
         {
             var comType = Type.GetTypeFromProgID(progId, throwOnError: false);
-            if (comType is null) continue;
+            if (comType is null && _instanceFactory is null) continue;
             for (int attempt = 0; attempt < 2; attempt++)
             {
+                dynamic instance;
                 try
                 {
-                    dynamic instance = Activator.CreateInstance(comType)!;
-                    try { instance.Visible = false; } catch { }
-                    try { instance.Hide(); } catch { }
-                    // 安全加固必须在任何 Open 之前完成（宏禁用、不更新链接、不弹框）
-                    OfficeComHardening.Apply(instance, IsPresentation);
-                    _app = instance;
-                    if (TryGetInstanceWindow(instance, out long hwnd, out int instancePid))
-                    {
-                        _instanceMainHwnd = hwnd;
-                        _instancePid = instancePid;
-                    }
-                    _ownedPids = ComputeOwnedProcessIds(instance);
-                    return _app;
+                    instance = _instanceFactory is not null
+                        ? _instanceFactory(progId) ?? throw new InvalidOperationException("instance factory returned null")
+                        : Activator.CreateInstance(comType!)!;
                 }
                 catch (Exception ex)
                 {
                     lastErr = ex;
-                    ReleaseApp();
-                    if (attempt == 0) Thread.Sleep(800);
+                    break;   // 这个组件创建不出来，换下一个
                 }
+                try { instance.Visible = false; } catch { }
+                try { instance.Hide(); } catch { }
+
+                // 安全加固必须在任何 Open 之前完成（宏禁用、不更新链接、不弹框）
+                var applied = OfficeComHardening.Apply(instance, IsPresentation);
+                if (NeedsMacroDisable && !OfficeComHardening.MacroDisableConfirmed(applied))
+                {
+                    // 这个组件设不上「强制禁用宏」（实测 WPS 演示：设置不报错，读回来还是启用）。
+                    // 往它手里送文档，含宏的就会执行宏。换下一个组件；都换不到就不打开任何文档。
+                    rejected.Add(progId);
+                    DiscardFreshInstance(instance);
+                    break;
+                }
+                _app = instance;
+                ActiveProgId = progId;
+                MacroDisableConfirmed = OfficeComHardening.MacroDisableConfirmed(applied);
+                if (TryGetInstanceWindow(instance, out long hwnd, out int instancePid))
+                {
+                    _instanceMainHwnd = hwnd;
+                    _instancePid = instancePid;
+                }
+                _ownedPids = ComputeOwnedProcessIds(instance);
+                return _app;
             }
+        }
+        if (rejected.Count > 0 && _app is null)
+        {
+            // fail-closed：没有一个文字 / 演示组件能确认宏已禁用。宁可这类文档不入库，也不冒执行宏的险。
+            _dead = true;
+            throw new ConverterUnavailableException(MacroGuardUnavailablePrefix +
+                "本机的 WPS / Office 组件设不上「强制禁用宏」（设置后读回来仍是启用），为避免打开文档时执行宏，这类文档暂不入库" +
+                (rejected.Count < _progIds.Length ? "" : "；安装 Microsoft Office 后会自动改用它"));
         }
         throw new ConverterUnavailableException($"本机未找到可用的 COM 组件 ({string.Join("/", _progIds)}): {lastErr?.Message}");
     }
+
+    /// <summary>失败清单里的原因码：文字 / 演示组件确认不了宏禁用（前端据此显示中文说明）。</summary>
+    public const string MacroGuardUnavailablePrefix = "macro_guard_unavailable: ";
+
+    /// <summary>
+    /// 刚创建、还没开始用的实例：自己启动的空白实例收掉。只结束「创建瞬间新增」的进程；
+    /// 附着在用户已开的 WPS / Word 窗口上的不碰（ComputeOwnedProcessIds 对这种情况返回空）。
+    /// </summary>
+    private void DiscardFreshInstance(dynamic instance)
+    {
+        try
+        {
+            var owned = ComputeOwnedProcessIds(instance);
+            if (owned.Count > 0)
+            {
+                try { instance.Quit(); } catch { }
+                TerminateOwnedProcesses(owned);
+            }
+        }
+        catch { }
+        _ownedPids = [];
+        _app = instance;
+        ReleaseApp();
+    }
+
+    /// <summary>文字 / 演示类文档才需要宏禁用；PDF 阅读器（Acrobat）没有这个概念。</summary>
+    private bool NeedsMacroDisable => IsPresentation || _progIds.Any(p =>
+        p.Contains("Word", StringComparison.OrdinalIgnoreCase) || p.StartsWith("KWPS", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// 归属判定：只认「创建实例瞬间新增」且「正是该实例窗口所属」的进程。

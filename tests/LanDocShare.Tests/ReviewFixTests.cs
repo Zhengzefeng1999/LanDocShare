@@ -123,6 +123,21 @@ public sealed class ReviewFixTests : IDisposable
         Assert.False(f.VerifyBeaconSignature(beacon, "同事", "198.51.100.8", 8766, DateTimeOffset.UtcNow));
     }
 
+    [Fact]
+    public void L1_ExtremeBeaconTimestamp_Is_Rejected_Not_Thrown()
+    {
+        // ts = long.MinValue + now 会让 now - ts 正好等于 long.MinValue，Math.Abs 对它溢出（而且发生在验签之前，谁都能发）
+        var (f, _, _) = NewFederation("198.51.100.8");
+        var now = DateTimeOffset.UtcNow;
+        foreach (var ts in new object[] { long.MinValue + now.ToUnixTimeSeconds(), long.MinValue, long.MaxValue, -1, 0 })
+        {
+            var beacon = Json(new Dictionary<string, object> { ["dev"] = "dev1", ["ts"] = ts, ["sig"] = "x" });
+            var ex = Record.Exception(() => f.VerifyBeaconSignature(beacon, "同事", "198.51.100.8", 8766, now));
+            Assert.Null(ex);
+            Assert.False(f.VerifyBeaconSignature(beacon, "同事", "198.51.100.8", 8766, now));
+        }
+    }
+
     // ---------------------------------------------------------------- R6a
     // 实时监听到删一个文件，只应标这一篇缺失。此前会把「其它所有文档」当成一次完整扫描结果，
     // 那些已经标了缺失的文档因此被当成「在盘上」，缺失标记全被清掉。

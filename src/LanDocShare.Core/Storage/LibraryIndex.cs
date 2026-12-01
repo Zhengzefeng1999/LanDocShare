@@ -312,8 +312,11 @@ public sealed class LibraryIndex : IDisposable
             if (Environment.TickCount64 - _lastMountedSyncTick < (long)minInterval.TotalMilliseconds) return false;
             using var conn = OpenPrimaryConnection(readOnly: true);
             var saved = Convert.ToString(ExecuteScalar(conn, "SELECT value FROM meta WHERE key = 'mounted_src_db_sig'")) ?? "";
-            // 只比 index.db（100 字节头 + -wal 头）：源库没动就不用同步，md 目录的改动由文件监听负责触发
-            return !string.Equals(saved, ComputeExternalDbSignature(extDb), StringComparison.Ordinal);
+            // 只比 index.db（100 字节头 + -wal 头）：源库没动就不用同步，md 目录的改动由文件监听负责触发。
+            // 存的是完整签名「index.db签名|md目录|md签名」，所以按前缀比；老的存法只有第一段，也认。
+            // 此前拿整串去等值比较 → 永远不等 → 恒真，5 分钟节流形同虚设，「立即扫描更新」每次都整库重读（2026-12-01 审查 N5）。
+            var dbSig = ComputeExternalDbSignature(extDb);
+            return string.IsNullOrEmpty(dbSig) || (saved != dbSig && !saved.StartsWith(dbSig + "|", StringComparison.Ordinal));
         }
         catch
         {
@@ -321,15 +324,16 @@ public sealed class LibraryIndex : IDisposable
         }
     }
 
+    /// <param name="userInitiated">用户明确点的更新：不受「刚同步过就跳过」的节流（节流是给文件事件和定时轮询用的）。</param>
     public int RefreshMountedLibrary(Action<int, int, string>? onProgress = null, bool force = true,
-        CancellationToken ct = default)
+        CancellationToken ct = default, bool userInitiated = false)
     {
         if (Profile.Mode != LibraryMode.MountedIndex || _disposed) return 0;
         if (IsReadOnlyDirectTrigramMount) return Stats(includeWithdrawn: true);
         lock (_writeLock)
         {
             if (_disposed) return 0;
-            if (!force && CanReadDocuments && Environment.TickCount64 - _lastMountedSyncTick < 120_000)
+            if (!force && !userInitiated && CanReadDocuments && Environment.TickCount64 - _lastMountedSyncTick < 120_000)
                 return Stats(includeWithdrawn: true);
             var extDb = (Profile.MountedIndexDbPath ?? "").Trim();
             var sourceVersion = Interlocked.Read(ref _mountedSourceVersion);
@@ -918,7 +922,7 @@ public sealed class LibraryIndex : IDisposable
 
         using var tx = dst.BeginTransaction();
         int seen = 0;
-        foreach (var file in Directory.EnumerateFiles(fullRoot, "*.md", SearchOption.AllDirectories))
+        foreach (var file in EnumerateMarkdownFilesWithoutLinks(fullRoot))
         {
             // 纯 Markdown 分支也要能「停止扫描」（复审第六轮 #2 / 第七轮 #3）
             ct.ThrowIfCancellationRequested();
@@ -1330,7 +1334,9 @@ public sealed class LibraryIndex : IDisposable
         }
     }
 
-    public void UpdateMissingAndWithdrawnFlags(IReadOnlySet<string> currentScannedRels, LibraryProfile scannedProfile)
+    /// <param name="unreachableDirs">这次没能枚举到的目录（共享盘掉线、设备未就绪、访问被拒）。其中的已知文档保持原样：</param>
+    public void UpdateMissingAndWithdrawnFlags(IReadOnlySet<string> currentScannedRels, LibraryProfile scannedProfile,
+        IReadOnlyCollection<string>? unreachableDirs = null)
     {
         if (IsReadOnlyDirectTrigramMount) return;
         lock (_writeLock)
@@ -1345,6 +1351,10 @@ public sealed class LibraryIndex : IDisposable
                 bool sourceConfigured = IsConfiguredSource(info.SourcePath, Profile.SourceFolders);
                 bool wantWithdrawn = info.Withdrawn || !sourceConfigured;
                 bool wantMissing = sourceConfigured && !onDisk;
+                // 这次没能枚举到的目录里的文档，不能因为「没在盘上看到」就判缺失——保持原样。
+                // 此前整批被标缺失，管理员随后点「清理缺失源」，索引和 Markdown 副本就全删了（2026-12-01 审查 A2）。
+                if (wantMissing && !info.SourceMissing && unreachableDirs is not null && IsUnderAnyOf(info.SourcePath, unreachableDirs))
+                    continue;
 
                 if (info.Withdrawn != wantWithdrawn || info.SourceMissing != wantMissing)
                 {
@@ -1378,9 +1388,55 @@ public sealed class LibraryIndex : IDisposable
         }
     }
 
+    /// <summary>有没有现在访问不到的源目录 / 挂载来源目录（共享盘掉线、移动硬盘没插、路径写错）。</summary>
+    public bool HasUnreachableSourceFolder(out string firstUnreachable)
+    {
+        firstUnreachable = "";
+        if (Profile.Mode == LibraryMode.SourceFolders)
+        {
+            foreach (var f in Profile.SourceFolders)
+            {
+                if (string.IsNullOrWhiteSpace(f)) continue;
+                if (!Directory.Exists(f)) { firstUnreachable = f; return true; }
+            }
+        }
+        else if (Profile.Mode == LibraryMode.MountedIndex)
+        {
+            var md = MarkdownRootDir;
+            if (!string.IsNullOrWhiteSpace(md) && !Directory.Exists(md)) { firstUnreachable = md; return true; }
+            var db = (Profile.MountedIndexDbPath ?? "").Trim();
+            if (!string.IsNullOrWhiteSpace(db))
+            {
+                string? dir = null;
+                try { dir = Path.GetDirectoryName(Path.GetFullPath(db)); } catch { }
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) { firstUnreachable = dir; return true; }
+            }
+        }
+        return false;
+    }
+
+    private static bool IsUnderAnyOf(string fullPath, IEnumerable<string> dirs)
+    {
+        string full;
+        try { full = Path.GetFullPath(fullPath); } catch { return false; }
+        foreach (var raw in dirs)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            string root;
+            try { root = Path.GetFullPath(raw); } catch { continue; }
+            root = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (full.Equals(root, StringComparison.OrdinalIgnoreCase) ||
+                full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
     public int PruneGoneDocuments()
     {
         if (IsReadOnlyDirectTrigramMount) return 0;
+        // 有源目录现在访问不到时不清：表里的「缺失」可能只是因为这次没扫到（2026-12-01 审查 A2）
+        if (HasUnreachableSourceFolder(out _)) return 0;
         lock (_writeLock)
         {
             using var conn = OpenPrimaryConnection(readOnly: false);
@@ -2637,6 +2693,8 @@ public sealed class LibraryIndex : IDisposable
             var combined = Path.GetFullPath(Path.Combine([rootFull, .. parts]));
             if (!combined.StartsWith(rootFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
                 return null;
+            // 字符串上在根目录下还不够：中途任何一级是符号链接 / 目录联接，实际读到的就是别处（2026-12-01 审查 H9）
+            if (PathPassesThroughLink(rootFull, combined)) return null;
             // 注意：这里只负责「算路径」（WriteSourceMarkdownCopy 也用它算写入目标），「只读 .md」的限制放在读取处。
             if (File.Exists(combined)) return combined;
             if (!combined.EndsWith(".md", StringComparison.OrdinalIgnoreCase) && File.Exists(combined + ".md"))
@@ -2728,5 +2786,65 @@ public sealed class LibraryIndex : IDisposable
     {
         Interlocked.Increment(ref _searchVersion);
         _shortCache.Clear();
+    }
+
+
+    /// <summary>挂载库的 .md 目录枚举：不进入符号链接 / 目录联接（别人共享的目录里若混进一个指向库主本机别处的链接，就会把别处的文件索引进来）。</summary>
+    private static IEnumerable<string> EnumerateMarkdownFilesWithoutLinks(string root)
+    {
+        var pending = new Stack<string>();
+        pending.Push(root);
+        while (pending.Count > 0)
+        {
+            var dir = pending.Pop();
+            string[] subDirs;
+            string[] files;
+            try { subDirs = Directory.GetDirectories(dir); } catch { continue; }
+            try { files = Directory.GetFiles(dir, "*.md"); } catch { files = []; }
+            foreach (var sub in subDirs)
+            {
+                if (!IsLink(sub)) pending.Push(sub);
+            }
+            foreach (var f in files)
+            {
+                if (IsLink(f)) continue;          // 文件本身是符号链接的也不要
+                yield return f;
+            }
+        }
+    }
+
+    /// <summary>这个路径是不是符号链接 / 目录联接。用 LinkTarget 判断而不是 ReparsePoint 属性位：
+    /// 后者 OneDrive / WPS 云盘的同步文件也带，按它判会把云同步文件夹里的知识库整个废掉。</summary>
+    private static bool IsLink(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path)) return new DirectoryInfo(path).LinkTarget is not null;
+            if (File.Exists(path)) return new FileInfo(path).LinkTarget is not null;
+            return false;
+        }
+        catch { return true; }   // 判断不了就当是链接（不让读）
+    }
+
+    /// <summary>
+    /// 从 <paramref name="root"/>（不含它自己）通往 <paramref name="full"/> 的每一级里，有没有符号链接 / 目录联接。
+    /// 调用方已经保证 full 字符串上在 root 之下。判断不了一律按「有」算。
+    /// </summary>
+    public static bool PathPassesThroughLink(string root, string full)
+    {
+        try
+        {
+            var r = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var rel = Path.GetRelativePath(r, Path.GetFullPath(full));
+            if (rel == "." || rel.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(rel)) return false;
+            var cur = r;
+            foreach (var part in rel.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+            {
+                cur = Path.Combine(cur, part);
+                if (IsLink(cur)) return true;
+            }
+            return false;
+        }
+        catch { return true; }
     }
 }

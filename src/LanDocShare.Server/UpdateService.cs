@@ -626,24 +626,35 @@ public sealed class UpdateService
                 } catch { }
                 exit 1
             }
+            # === updater-tls: begin ===
             # 回环上的健康检查可能走 https（自签名证书）；PS 5.1 没有 -SkipCertificateCheck，只能用回调放行。
-            # 必须用编译好的 .NET 委托，不能用 PowerShell 脚本块 { $true }：.NET 在别的线程上回调它，
-            # 那个线程没有运行空间，回调会崩（表现为「基础连接已经关闭」；实测脚本块 0/20、委托 20/20）。
-            # 源码放在程序目录的 updater-cert.cs（随包发布）；找不到就用不含大括号的脚本块兜底。
+            # 必须用编译好的 .NET 委托，不能用 PowerShell 脚本块：.NET 在别的线程上回调它，那个线程没有运行空间，
+            # 回调会崩（表现为「基础连接已经关闭」；实测脚本块 0/20、委托 20/20）。
+            # 委托源码直接内联在下面：不从安装目录读文件，也不依赖任何还没赋值的变量。
+            # v1.2.32 把它放在 $appDir 定义之前，Join-Path $null 必抛异常，于是每台机器都退回了会崩的脚本块
+            # （用 HTTPS 监听的库因此升级必回滚）。
             try {
                 [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
-                $certSrcFile = Join-Path $appDir 'updater-cert.cs'
-                if (Test-Path -LiteralPath $certSrcFile) {
-                    if (-not ('LanDocUpdate.Cert' -as [type])) {
-                        Add-Type -TypeDefinition (Get-Content -LiteralPath $certSrcFile -Raw) -ErrorAction Stop
+                if (-not ('LanDocUpdate.Cert' -as [type])) {
+                    # 下面这段 C# 的大括号各占一行：整份脚本处在 C# 的原始内插字符串里，连续两个大括号会被当成插值定界。
+                    $certSrc = 'using System;using System.Net;using System.Net.Security;using System.Security.Cryptography.X509Certificates;
+                    namespace LanDocUpdate {
+                    public static class Cert {
+                    public static readonly RemoteCertificateValidationCallback Accept = new RemoteCertificateValidationCallback(AcceptAny);
+                    public static bool AcceptAny(object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors errors) {
+                    return true;
                     }
-                    [System.Net.ServicePointManager]::ServerCertificateValidationCallback = [LanDocUpdate.Cert]::Accept
-                } else {
-                    [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+                    }
+                    }'
+                    Add-Type -TypeDefinition $certSrc -Language CSharp -ErrorAction Stop
                 }
+                [System.Net.ServicePointManager]::ServerCertificateValidationCallback = [LanDocUpdate.Cert]::Accept
             } catch {
+                # 编译不了（极少见）才退回脚本块
                 [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
             }
+            # === updater-tls: end ===
+
             $targetPid = {{pid}}
             $zipPath = '{{Esc(zipPath)}}'
             $staging = '{{Esc(stagingDir)}}'

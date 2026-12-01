@@ -78,6 +78,11 @@ public sealed class HotfixRetryFeedbackTests : IDisposable
         Assert.NotNull(panel);
         // 单库扫描结束后必须给出「完成」类反馈（此前只有「已开始更新」，没有结束提示）
         Assert.Contains("已完成更新", panel!);
-        Assert.Contains("scanProgress", panel!);
+        // 「做完了没有」看后端给的明确信号（scanDoneTick），并用独立的定时器盯着它——
+        // 2026-12-01 审查 N3：此前点完立刻拿点击前的旧界面快照判完成（0 秒就报完成），之后又只靠界面刷新来触发判断。
+        Assert.Contains("scanDoneTick", panel!);
+        Assert.Contains("setInterval(check, 1000)", panel!);
+        Assert.Contains("(p.scanDoneTick ?? 0) > w.beforeDone && !running", panel!);
+        Assert.DoesNotContain("scanProgress", panel!);          // 旧的「看界面快照」写法已移除
     }
 }

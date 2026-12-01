@@ -231,6 +231,11 @@ public static class LibraryServerBuilder
 
         app.MapGet("/api/health", async (HttpContext ctx) =>
         {
+            // 本机回环、没带令牌的请求（更新脚本的健康检查就是这样的）：直接给「活着 + 版本 + 进程号」，
+            // 不进鉴权判定——否则每次升级都会在审计里留下一条误导人的 403「拒绝」记录（2026-12-01 审查 L3）。
+            var loopIp = NetworkUtils.NormalizeIp(ctx.Connection.RemoteIpAddress?.ToString() ?? "");
+            if (NetworkUtils.IsLoopback(loopIp) && string.IsNullOrEmpty(GetLocalAdminToken(ctx)))
+                return Results.Json(new { status = "online", service = "landoc", version = AppConstants.Version, pid = Environment.ProcessId });
             var (ok, dec, ip, q) = await CheckReadAccessAsync(ctx);
             if (!ok)
             {
@@ -805,15 +810,19 @@ public static class LibraryServerBuilder
         if (!Path.IsPathRooted(full)) return (false, "必须是绝对路径");
 
         bool under = false;
+        string? owningRoot = null;
         foreach (var (profile, index, _) in host.Coordinator.GetAllLibraryStates())
         {
             foreach (var root in EnumerateLibraryRoots(profile, index))
             {
-                if (IsUnderDirectory(full, root)) { under = true; break; }
+                if (IsUnderDirectory(full, root)) { under = true; owningRoot = root; break; }
             }
             if (under) break;
         }
         if (!under) return (false, "只能打开已登记知识库目录（源文件夹 / 数据目录 / Markdown 目录）内的文件");
+        // 字符串上在库目录下还不够：中途任何一级是符号链接 / 目录联接，实际打开的就是别处（2026-12-01 审查 H8/H9）
+        if (LibraryIndex.PathPassesThroughLink(owningRoot!, full))
+            return (false, "路径经过符号链接或目录联接，不支持打开");
 
         if (Directory.Exists(full))
             return reveal ? (true, "") : (false, "不支持直接打开目录，请使用「在资源管理器中显示」");
@@ -1388,6 +1397,12 @@ public static class LibraryServerBuilder
             var libId = doc.RootElement.TryGetProperty("libId", out var p) ? p.GetString() : null;
             var target = host.Coordinator.GetPrimaryOrById(libId);
             if (target is null) return Results.Json(new { ok = false, removed = 0 });
+            if (target.HasUnreachableSourceFolder(out string unreachable))
+                return Results.Json(new
+                {
+                    ok = false, removed = 0,
+                    error = $"有源目录现在访问不到（{unreachable}），可能是共享盘掉线或移动硬盘没插。表里的「缺失」可能只是这次没扫到，为避免把整批索引清掉，等它恢复后再清理。"
+                }, statusCode: 409);
             int removed = target.PruneGoneDocuments();
             host.Coordinator.RefreshSnapshotForLibrary(target);
             return Results.Json(new { ok = true, removed });
@@ -1434,7 +1449,6 @@ public static class LibraryServerBuilder
             var relPath = root.TryGetProperty("relPath", out var rp) ? rp.GetString() ?? "" : "";
             var libId = root.TryGetProperty("libId", out var id) ? id.GetString() ?? "" : "";
             var reveal = !root.TryGetProperty("reveal", out var rv) || rv.GetBoolean();
-            bool callerSuppliedFullPath = !string.IsNullOrWhiteSpace(fullPath);
 
             if (string.IsNullOrWhiteSpace(fullPath) && !string.IsNullOrWhiteSpace(relPath))
             {
@@ -1455,8 +1469,10 @@ public static class LibraryServerBuilder
                 }
             }
 
-            // 复审第十轮 T4（B-4）：调用方直接给出的 fullPath 只能是已登记库目录内的文档；relPath 分支来自索引库 source_path，本就受限
-            if (callerSuppliedFullPath)
+            // 两个分支走同一道校验（复审第十轮 T4 / B-4；2026-12-01 审查 H8）：
+            //   · 调用方直接给出的 fullPath，只能是已登记库目录内的文档；
+            //   · 按 relPath 解析出来的路径同样要校验——自建库的 source_path 是自己的，但挂载库是别人共享进来的，
+            //     里面登记什么路径我们管不了，不校验就等于对别人给的路径执行「打开」。
             {
                 var (allowed, err) = ValidateOpenLocalPath(host, fullPath, reveal);
                 if (!allowed) return Results.Json(new { ok = false, error = err }, statusCode: 400);

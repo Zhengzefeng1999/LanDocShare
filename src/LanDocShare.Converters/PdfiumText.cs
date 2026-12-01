@@ -16,6 +16,16 @@ namespace LanDocShare.Converters;
 ///   · 文档句柄存活期间 PDFium 一直引用传入的内存，所以整份文件读进内存后用 GCHandle 钉住，关句柄后再放开。
 ///   · 只做取字，不落任何临时文件。
 /// </summary>
+/// <summary>
+/// pdfium.dll 不是线程安全的（官方声明），而它有两个使用方：这里的取字（防抖线程给明文 PDF 快速入库时调用）
+/// 和 PDFtoImage 的渲染（主循环线程做扫描件 OCR 时调用）。PDFtoImage 只有自己内部的锁，管不到这里。
+/// 两边都过这一把锁（2026-12-01 审查 S4）。
+/// </summary>
+internal static class PdfiumGate
+{
+    public static readonly object Sync = new();
+}
+
 internal static class PdfiumText
 {
     [DllImport("pdfium", ExactSpelling = true)]
@@ -84,7 +94,14 @@ internal static class PdfiumText
         {
             return new Outcome("", 0, "unreadable");
         }
+        return Extract(bytes, maxPages, ct);
+    }
 
+    /// <summary>取内存里这份 PDF 的文字。整个调用都在 PdfiumGate 里（pdfium 不是线程安全的）。</summary>
+    public static Outcome Extract(byte[] bytes, int maxPages, CancellationToken ct)
+    {
+        lock (PdfiumGate.Sync)
+        {
         var text = new StringBuilder();
         int pageCount;
         EnsureInitialized();
@@ -143,6 +160,7 @@ internal static class PdfiumText
             pin.Free();
         }
         return new Outcome(text.ToString(), pageCount, null);
+        }
     }
 
     /// <summary>去掉汉字之间的空白、多余空行；ASCII 单词之间保留一个空格。</summary>

@@ -20,7 +20,8 @@ public sealed record LibraryRuntimeProgress(
     int WithdrawnDocs,
     string LastScanAt,
     string CurrentFile,
-    string Message);
+    string Message,
+    long ScanDoneTick = 0);   // 这个库最近一次「一轮处理结束」的时刻（Unix 毫秒）。界面据此判断「我点的更新做完了没有」，不再靠猜
 
 /// <summary>
 /// 多知识库索引与实时监听总协调器：
@@ -79,6 +80,11 @@ public sealed class LibraryIndexingCoordinator : IDisposable
     private volatile bool _mountSyncedOnce;
     /// <summary>监听到源文件 / 索引有变动：直到真的同步过一次才清。队列本身 1.2 秒就清空了，不能直接拿它判断。</summary>
     private volatile bool _mountDirty;
+    // 自建库有需要后台转换的变动。与 _mountDirty 分开：机器忙、按「仅空闲时转换」被跳过时这个标记必须留着，
+    // 否则忙碌期间新增的文档要等下一次文件变动或手动扫描才会入库（2026-12-01 第三方审查 A4）。
+    private volatile bool _sourceDirty;
+    // 每个库最近一次「一轮处理结束」的时刻。卡片上的「立即更新」点下去之后，界面等的就是它变新。
+    private readonly ConcurrentDictionary<string, long> _scanDone = new(StringComparer.Ordinal);
     /// <summary>被单独点「重试」的库：下一轮只对它们跑一遍（非强制），不牵连别的库。</summary>
     private readonly ConcurrentDictionary<string, byte> _pendingRetryLibs = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>本轮扫描因为 Office 卡住而提前结束的原因（worker 循环用它改写「已完成」的提示，避免误报「已是最新」）。</summary>
@@ -283,6 +289,10 @@ public sealed class LibraryIndexingCoordinator : IDisposable
     /// <summary>
     /// 只扫这一个库（用户在某张卡片上点「立即更新」）：不碰其它库。挂载库也只做一次增量同步。
     /// </summary>
+    /// <summary>测试用：替换「用户是否空闲」的判断。null = 用真实的 SystemIdleDetector。</summary>
+    public Func<bool>? IsUserIdleOverrideForTests { get => _isUserIdleOverride; set => _isUserIdleOverride = value; }
+    private Func<bool>? _isUserIdleOverride;
+
     public void ScanLibrary(string libId)
     {
         if (string.IsNullOrWhiteSpace(libId) || !_indices.ContainsKey(libId)) return;
@@ -492,7 +502,6 @@ public sealed class LibraryIndexingCoordinator : IDisposable
 
     private void EnqueueFsEvent(string libId, string fullPath, bool deleted, string directory, bool mounted, string? databaseName)
     {
-        _mountDirty = true;   // 有源文件 / 索引变动：挂载库下一轮要同步一次
         try
         {
             if (string.IsNullOrEmpty(fullPath)) return;
@@ -509,6 +518,9 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                 // D-8/D-15/D-7：监听器与全量扫描共用同一份规则（DataDir 自吞、node_modules 等、junction）
                 if (_indices.TryGetValue(libId, out var index) && ShouldIgnoreWatchedPath(index, fullPath)) return;
             }
+            // 过滤之后才置脏：临时文件（~$…、点开头）、不支持的扩展名、数据目录里的自产文件都不算「有变动」
+            _mountDirty = true;     // 有源文件 / 索引变动：挂载库下一轮要同步一次
+            if (!mounted) _sourceDirty = true;   // 自建库有变动：需要时跑一轮增量转换
             var key = mounted ? libId : $"{libId}|{fullPath}";
             if (mounted && _indices.TryGetValue(libId, out var idx)) idx.InvalidateMountedSnapshot();
             _debouncedChanges[key] = (libId, fullPath, DateTime.UtcNow.AddSeconds(1.8), deleted);
@@ -697,7 +709,10 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                     //    被整库重读一遍，连带把「重试一篇失败的文档」也拖成整库重扫（2026-11-30 用户实测）。
                     bool directed = HasNamedLibraries;   // 有人点名了某几个库：这一轮只碰它们
                     bool mountDirty = _mountDirty;
-                    bool runMountPass = forced || !_mountSyncedOnce || mountDirty;
+                    // 被点名的挂载库（卡片上的「立即更新」）也要进这个循环——循环体里本来就只处理被点名的那些。
+                    // 此前漏了这一条：首次同步之后点「立即更新」，挂载库根本不会被同步，点名还一直挂着，
+                    // 顺带让下一次全量扫描漏掉其它挂载库（2026-12-01 第三方审查 A3）。
+                    bool runMountPass = forced || !_mountSyncedOnce || mountDirty || directed;
                     _abortCts?.Dispose();
                     _abortCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     var mountToken = _abortCts.Token;
@@ -729,7 +744,10 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                                 $"正在无损同步已有知识库索引（{done}/{total}，原 index.db 0 改动）…");
                             StateChanged?.Invoke();
                         // 只有右上角「立即扫描更新」才整库重读；监听到变动、或卡片上的「立即更新」都只做增量
-                        }, force: forced && idx.IsMountSyncDue(TimeSpan.Zero), ct: mountToken);
+                           // 用户明确点的更新（卡片「立即更新」/ 右上角「立即扫描更新」）不受「2 分钟内同步过就跳过」的限制，
+                           // 但卡片那个仍然是增量、不重读正文。
+                           }, force: forced && idx.IsMountSyncDue(TimeSpan.Zero), ct: mountToken, userInitiated: forced || directed);
+                        _scanDone[idx.Profile.Id] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                         if (directed) _pendingRetryLibs.TryRemove(idx.Profile.Id, out _);
                         }
                         catch (OperationCanceledException)
@@ -737,6 +755,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                             // 用户点了「停止扫描」：保留上一次完整索引，本轮结果整体丢弃；
                             // 进度必须刷新回真实的停止状态，不能停留在「正在转换」（复审第九轮 #1 第三点）
                             LastScanError = "已停止本次挂载同步";
+                            _scanDone[idx.Profile.Id] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();   // 等它结束的界面不该一直等着
                             try { RefreshSnapshotForLibrary(idx); } catch { }
                             StateChanged?.Invoke();
                             break;
@@ -746,12 +765,17 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                     }
 
                     // 2) 自建库（SourceFolders）按空闲或强制策略执行重型转换
-                    bool canRunHeavy = forced || !cfg.IdleOnlyHeavyConversion || SystemIdleDetector.IsUserIdleOrLocked(cfg.IdleMinutes);
+                    bool canRunHeavy = forced || !cfg.IdleOnlyHeavyConversion
+                        || (_isUserIdleOverride?.Invoke() ?? SystemIdleDetector.IsUserIdleOrLocked(cfg.IdleMinutes));
                     // 轮询本身不跑自建库的一轮：只在「显式扫描」「有文件变动」「有人点了重试」时才跑。
                     // 否则每次 30 秒轮询都会把所有自建库全量 diff 一遍（目录大的库同样很慢）。
-                    bool anySourceWork = forced || mountDirty || directed;
+                    bool sourceDirty = _sourceDirty;
+                    bool anySourceWork = forced || mountDirty || directed || sourceDirty;
                     if (canRunHeavy && anySourceWork)
                     {
+                        // 「认领」到目前为止的变动：这一轮处理的就是它们；处理期间新来的变动会再置位。
+                        // 机器忙、这一轮被跳过时不会走到这里，标记留着等空闲（见上面 _sourceDirty 的说明）。
+                        if (sourceDirty) _sourceDirty = false;
                         int totalConverted = 0;
                         CancellationToken passToken;
                         try { passToken = _abortCts?.Token ?? ct; }
@@ -810,7 +834,8 @@ public sealed class LibraryIndexingCoordinator : IDisposable
     private int RunSourceLibraryPass(LibraryIndex idx, WorkspaceConfig cfg, bool forced, CancellationToken ct)
     {
         var profile = idx.Profile;
-        var candidates = ScanCandidateFiles(profile.SourceFolders, ExcludedRootsFor(idx));
+        var scan = ScanCandidateFilesEx(profile.SourceFolders, ExcludedRootsFor(idx));
+        var candidates = scan.Files;
         var known = idx.ReadKnownStates();
         var failures = idx.ReadFailuresMap();
         var currentRelSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -847,7 +872,12 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             pending.Add((fullPath, relMd, Path.GetExtension(fullPath).ToLowerInvariant(), fileSize, mtime));
         }
 
-        idx.UpdateMissingAndWithdrawnFlags(currentRelSet, profile);
+        idx.UpdateMissingAndWithdrawnFlags(currentRelSet, profile, scan.UnreachableDirs);
+        if (scan.UnreachableDirs.Count > 0)
+        {
+            // 让人看得见：这些目录这次没扫到，里面的文档暂不判缺失（也不会被「清理缺失源」清掉）
+            LastScanError = $"{profile.Name}：有 {scan.UnreachableDirs.Count} 个源目录这次没访问到（{scan.UnreachableDirs[0]}），可能是共享盘掉线或移动硬盘没插；其中的文档暂不判定缺失";
+        }
         if (pending.Count == 0)
         {
             idx.SetMeta("last_scan", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
@@ -867,7 +897,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             {
                 if (_abortCurrentRun || ct.IsCancellationRequested || _getConfig().Paused || !ReferenceEquals(profile, idx.Profile))
                     break;
-                if (!forced && cfg.IdleOnlyHeavyConversion && !SystemIdleDetector.IsUserIdleOrLocked(cfg.IdleMinutes))
+                if (!forced && cfg.IdleOnlyHeavyConversion && !(_isUserIdleOverride?.Invoke() ?? SystemIdleDetector.IsUserIdleOrLocked(cfg.IdleMinutes)))
                     break;
 
                 var item = pending[i];
@@ -915,9 +945,13 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                     idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, "office_crashed: Office 服务进程中途崩溃，本篇跳过，会话已重建");
                     ResetDeadComSessions(ref writerCom, ref pptCom, ref pdfCom);
                 }
-                catch (ConverterUnavailableException)
+                catch (ConverterUnavailableException ex)
                 {
-                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, "no_office");
+                    // 两种：找不到组件（no_office）；组件设不上「强制禁用宏」（macro_guard_unavailable，见 EnsureApp）。原因原样进失败清单
+                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime,
+                        ex.Message.StartsWith(StaComSession.MacroGuardUnavailablePrefix, StringComparison.Ordinal)
+                            ? ex.Message
+                            : "no_office");
                     ResetDeadComSessions(ref writerCom, ref pptCom, ref pdfCom);
                 }
                 catch (DocumentRejectedException ex)
@@ -942,6 +976,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             writerCom?.Dispose();
             pptCom?.Dispose();
             pdfCom?.Dispose();
+            _scanDone[idx.Profile.Id] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();   // 这一来所有路径（含提前返回）都算「处理结束」
             idx.SetMeta("last_scan", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
             // 停止/完成都回到真实快照（不在「正在转换」里停留）
             RefreshSnapshotForLibrary(idx);
@@ -1106,15 +1141,31 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         }
     }
 
+    /// <summary>一次目录枚举：找到的文件，以及这次没能枚举到的目录（根目录不存在 / 枚举时访问被拒、设备未就绪）。</summary>
+    public sealed record ScanResult(List<(string FullPath, string RelWithoutMd)> Files, List<string> UnreachableDirs);
+
     public static List<(string FullPath, string RelWithoutMd)> ScanCandidateFiles(IEnumerable<string> folders, IEnumerable<string>? excludedRoots = null)
+        => ScanCandidateFilesEx(folders, excludedRoots).Files;
+
+    public static ScanResult ScanCandidateFilesEx(IEnumerable<string> folders, IEnumerable<string>? excludedRoots = null)
     {
         var results = new List<(string, string)>();
+        var unreachable = new List<string>();
         var seenTops = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var excluded = excludedRoots?.ToList() ?? [];
 
         foreach (var rawFolder in folders)
         {
-            if (string.IsNullOrWhiteSpace(rawFolder) || !Directory.Exists(rawFolder)) continue;
+            if (string.IsNullOrWhiteSpace(rawFolder)) continue;
+            if (!Directory.Exists(rawFolder))
+            {
+                // 共享盘掉线、移动硬盘没插、路径写错：记下来。这个目录下的已知文档不能因为「这次没看到」就被判缺失
+                //（随后点「清理缺失源」就把整批索引删了，2026-12-01 审查 A2）。
+                string missing;
+                try { missing = Path.GetFullPath(rawFolder); } catch { missing = rawFolder; }
+                if (!unreachable.Contains(missing, StringComparer.OrdinalIgnoreCase)) unreachable.Add(missing);
+                continue;
+            }
             var root = Path.GetFullPath(rawFolder);
             var top = GetFolderTopName(root);
             if (!seenTops.Add(top)) continue;
@@ -1148,11 +1199,15 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                         results.Add((file, rel));
                     }
                 }
-                catch { }
+                catch
+                {
+                    // 子目录访问被拒 / 设备未就绪：同样记下来，里面的文档不判缺失
+                    if (!unreachable.Contains(dir, StringComparer.OrdinalIgnoreCase)) unreachable.Add(dir);
+                }
             }
         }
         results.Sort((a, b) => string.Compare(a.Item2, b.Item2, StringComparison.OrdinalIgnoreCase));
-        return results;
+        return new ScanResult(results, unreachable);
     }
 
     public LibraryRuntimeProgress RefreshSnapshotForLibrary(LibraryIndex idx)
@@ -1176,7 +1231,8 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             counts.Withdrawn,
             lastScan,
             "",
-            idx.MountStatusNote);
+            idx.MountStatusNote,
+            ScanDoneTick: _scanDone.GetValueOrDefault(idx.Profile.Id));
         _progress[idx.Profile.Id] = snap;
         return snap;
     }

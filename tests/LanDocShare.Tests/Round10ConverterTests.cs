@@ -517,4 +517,86 @@ public sealed class Round10ConverterTests : IDisposable
         }
         File.WriteAllBytes(path, ms.ToArray());
     }
+
+    // ------------------------------------------------------------------
+    // 宏禁用必须 fail-closed（2026-12-01 实测：WPS 演示 KWPP 设 AutomationSecurity=3 不报错，读回来还是启用）
+    // ------------------------------------------------------------------
+
+    /// <summary>WPS 演示那样：设置不报错，但读回来还是启用。</summary>
+    public sealed class FakeSilentPptApp
+    {
+        public int AutomationSecurity { get => 1; set { } }
+        public int DisplayAlerts { get; set; } = 2;
+        public bool Visible { get; set; } = true;
+        public void Hide() { }
+    }
+
+    [Fact]
+    public void Macro_Disable_Is_Confirmed_By_Reading_Back_Not_By_Absence_Of_Exception()
+    {
+        var applied = OfficeComHardening.Apply(new FakeSilentPptApp(), presentation: true);
+        Assert.False(OfficeComHardening.MacroDisableConfirmed(applied));
+        Assert.DoesNotContain(OfficeComHardening.MacroDisableKey, applied);
+
+        Assert.True(OfficeComHardening.MacroDisableConfirmed(OfficeComHardening.Apply(new FakePptApp(), presentation: true)));
+        Assert.True(OfficeComHardening.MacroDisableConfirmed(OfficeComHardening.Apply(new FakeWordApp())));
+    }
+
+    // 是否要求宏禁用是按 ProgID 判的（含 Word / KWPS，或演示类），所以夹具也要用这样的名字
+    [Fact]
+    public void Com_Session_Skips_Component_That_Cannot_Confirm_Macro_Disable()
+    {
+        var created = new List<string>();
+        using var session = new StaComSession(["KWPP.Fake", "PowerPoint.Fake"], ["landoc_nonexistent_proc"], progId =>
+        {
+            created.Add(progId);
+            return progId == "KWPP.Fake" ? new FakeSilentPptApp() : new FakePptApp();
+        });
+        var r = session.Invoke<string>(_ => "ok", TimeSpan.FromSeconds(5));
+        Assert.Equal("ok", r);
+        Assert.Equal("PowerPoint.Fake", session.ActiveProgId);
+        Assert.True(session.MacroDisableConfirmed);
+        Assert.Equal(["KWPP.Fake", "PowerPoint.Fake"], created);          // 第一个被看穿后换成了第二个
+    }
+
+    [Fact]
+    public void Com_Session_Refuses_Documents_When_No_Component_Can_Confirm_Macro_Disable()
+    {
+        var reached = 0;
+        using var session = new StaComSession(["KWPP.Fake", "PowerPoint.Fake2"], ["landoc_nonexistent_proc"], _ => new FakeSilentPptApp());
+        var ex = Assert.Throws<ConverterUnavailableException>(() =>
+            session.Invoke<string>(_ => { reached++; return "should not get here"; }, TimeSpan.FromSeconds(5)));
+        Assert.StartsWith(StaComSession.MacroGuardUnavailablePrefix, ex.Message);
+        Assert.Contains("宏", ex.Message);
+        Assert.Equal(0, reached);                                       // 文档根本没有被送进去
+        Assert.True(session.IsDead);                                    // 协调器据此重建会话
+    }
+
+    [Fact]
+    public void Pdf_Reader_Session_Does_Not_Require_Macro_Disable()
+    {
+        // Acrobat 没有「宏」这个概念：没有 AutomationSecurity 属性也照常可用
+        using var session = new StaComSession(["AcroExch.Fake"], ["landoc_nonexistent_proc"], _ => new object());
+        Assert.Equal(42, session.Invoke<int>(_ => 42, TimeSpan.FromSeconds(5)));
+        Assert.False(session.MacroDisableConfirmed);
+    }
+
+    [Fact]
+    public void Real_Com_Session_Picks_The_Component_That_Confirms_Macro_Disable()
+    {
+        // 同时装了 WPS 演示（设不上）和 PowerPoint（设得上）的机器才会走到「换组件」；没装的直接跳过
+        if (Type.GetTypeFromProgID("KWPP.Application", throwOnError: false) is null) return;
+        if (Type.GetTypeFromProgID("PowerPoint.Application", throwOnError: false) is null) return;
+        using var session = new StaComSession(["KWPP.Application", "PowerPoint.Application"], ["wpp", "POWERPNT"]);
+        try
+        {
+            session.Invoke<string?>(_ => null, TimeSpan.FromSeconds(60));
+            Assert.Equal("PowerPoint.Application", session.ActiveProgId);
+            Assert.True(session.MacroDisableConfirmed);
+        }
+        finally
+        {
+            session.Dispose();
+        }
+    }
 }

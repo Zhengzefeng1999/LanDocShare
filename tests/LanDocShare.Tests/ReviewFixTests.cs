@@ -223,17 +223,17 @@ public sealed class ReviewFixTests : IDisposable
         var dir = Path.Combine(_root, "id");
         var id = NodeIdentityStore.LoadOrCreate(dir);
         var cfg = new WorkspaceConfig { EnableLanDiscovery = false, RegistryUrl = "http://127.0.0.1:9" };
-        cfg.Fence.PinnedReleasePublicKeyPem = id.PublicKeyPem;
         const string sha = "abc123";
 
         // 测试进程依赖框架运行（不是便携版）；清单却说是便携版包
-        var svc = new UpdateService(() => cfg);
+        // P1-5：发版公钥只认二进制内置那把，临时密钥通过 internal 钩子注入
+        var svc = new UpdateService(() => cfg) { ReleasePublicKeyOverride = id.PublicKeyPem };
         svc.ObserveFromHeartbeat("9.9.9", sha, 1234, ["n"], null, id.SignReleaseManifest("9.9.9", sha, 1234, "self-contained"), "self-contained");
         Assert.False(svc.CurrentStatus.HasUpdate);
         Assert.Contains("不匹配", svc.CurrentStatus.Error);
 
         // 形态相符的清单照常提示更新
-        var ok = new UpdateService(() => cfg);
+        var ok = new UpdateService(() => cfg) { ReleasePublicKeyOverride = id.PublicKeyPem };
         ok.ObserveFromHeartbeat("9.9.9", sha, 1234, ["n"], null, id.SignReleaseManifest("9.9.9", sha, 1234, "fx-dependent"), "fx-dependent");
         Assert.True(ok.CurrentStatus.HasUpdate);
         Assert.Equal("", ok.CurrentStatus.Error);

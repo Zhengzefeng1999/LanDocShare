@@ -661,8 +661,9 @@ public sealed class Round10ApiTests
         var dir = Path.Combine(Path.GetTempPath(), $"landoc_r10id_{Guid.NewGuid():N}");
         var id = NodeIdentityStore.LoadOrCreate(dir);
         var cfg = new WorkspaceConfig { EnableLanDiscovery = false, RegistryUrl = "http://127.0.0.1:9" };
-        cfg.Fence.PinnedReleasePublicKeyPem = id.PublicKeyPem;   // 严格模式：只认发版签名
-        var svc = new UpdateService(() => cfg);
+        // P1-5：磁盘上的 PinnedReleasePublicKeyPem 已不进发版信任集（只认二进制内置公钥），
+        // 单测用自己的临时密钥只能走 internal 测试钩子注入。
+        var svc = new UpdateService(() => cfg) { ReleasePublicKeyOverride = id.PublicKeyPem };
         const string sha = "abc123";
         // 用 fx-dependent：测试进程不是自带运行时的便携版，self-contained 的清单会被形态校验拦下（复审 R8：心跳也要过形态校验）
         var signedWithFlavor = id.SignReleaseManifest("9.9.9", sha, 1234, "fx-dependent");
@@ -671,11 +672,11 @@ public sealed class Round10ApiTests
         svc.ObserveFromHeartbeat("9.9.9", sha, 1234, ["n"], null, signedWithFlavor, "fx-dependent");
         Assert.True(svc.CurrentStatus.HasUpdate);
         // 带 flavor 的签名 + 不透传（老行为）→ 验签失败 → 不接受（证明 flavor 确实进了验签）
-        var svc2 = new UpdateService(() => cfg);
+        var svc2 = new UpdateService(() => cfg) { ReleasePublicKeyOverride = id.PublicKeyPem };
         svc2.ObserveFromHeartbeat("9.9.9", sha, 1234, ["n"], null, signedWithFlavor, null);
         Assert.False(svc2.CurrentStatus.HasUpdate);
         // 兼容：不带 flavor 的旧签名照旧接受
-        var svc3 = new UpdateService(() => cfg);
+        var svc3 = new UpdateService(() => cfg) { ReleasePublicKeyOverride = id.PublicKeyPem };
         svc3.ObserveFromHeartbeat("9.9.9", sha, 1234, ["n"], null, id.SignReleaseManifest("9.9.9", sha, 1234), null);
         Assert.True(svc3.CurrentStatus.HasUpdate);
         try { Directory.Delete(dir, true); } catch { }

@@ -193,23 +193,41 @@ public sealed class DiscoveryAndFederationService : IDisposable
         while (_recentRemoteErrors.Count > 100 && _recentRemoteErrors.TryDequeue(out _)) { }
     }
 
-    /// <summary>第一个支持 v2 请求签名（绑定目标主机）的版本。对端版本 ≥ 此值时出站请求用 v2 签名。</summary>
+    /// <summary>
+    /// 第一个支持 v2 请求签名的版本（历史常量，保留给诊断/文档引用）。
+    /// 注意：P0-1 之后出站是否发 v2 **不再**由对端自报版本决定，见 <see cref="PeerSupportsV2Signature"/>。
+    /// </summary>
     public static readonly Version V2SignatureMinVersion = new(1, 2, 26);
 
-    /// <summary>对端是否认识 v2 签名（按它自己上报的版本判断；版本未知按老客户端处理，用旧格式签名）。</summary>
+    /// <summary>
+    /// 是否给对端发 v2 签名（带 X-LanDoc-Nonce / X-LanDoc-Target）。
+    ///
+    /// P0-1：不再根据对端**自己上报的 version** 决定是否降级发旧格式——那个字段是对方写的，
+    /// 一条伪造/陈旧的版本号就能让本机把不带 nonce 的旧签名发出去（旧签名可跨目标主机重放）。
+    /// 现在只对「明确是 Python v0.2.x 老中继」跳过 v2（它们根本不看 X-LanDoc-* 头），
+    /// 其余一律发 v2；不认 v2 的现代服务端只会忽略多余的头，不会因此失败。
+    /// </summary>
     public static bool PeerSupportsV2Signature(string? version)
     {
-        if (string.IsNullOrWhiteSpace(version)) return false;
+        if (string.IsNullOrWhiteSpace(version)) return true;
         var digits = new string(version.Trim().SkipWhile(c => !char.IsDigit(c)).TakeWhile(c => char.IsDigit(c) || c == '.').ToArray()).TrimEnd('.');
-        return Version.TryParse(digits, out var v) && v >= V2SignatureMinVersion;
+        // 老 Python v0.2.x（含 0.x）：只认旧格式，发 v2 反而可能让它崩；这类对端照旧发旧格式。
+        if (Version.TryParse(digits, out var v) && v.Major == 0) return false;
+        return true;
     }
 
     public string LastRegistryStatus { get; private set; } = "未配置";
     public string LatestPublishedVersion { get; private set; } = "";
     /// <summary>最近一次心跳应答里中心自报的软件版本（老中心不报 → 空串）。</summary>
     public string HubVersion { get; private set; } = "";
-    /// <summary>中心是否支持 v2 请求签名（绑定目标主机与请求体哈希）。版本未知（还没心跳过 / 老中心）→ false，用旧格式签名。</summary>
-    public bool HubSupportsV2Signature => SemVerHelper.Compare(HubVersion, "1.2.26") >= 0;
+    /// <summary>
+    /// 中心是否支持 v2 请求签名（绑定目标主机与请求体哈希）。
+    /// P1-4：版本未知（还没心跳过）时也按「支持 v2」发——先信现代中心是默认值，
+    /// 只有确认对端是 0.x 老中继（PeerSupportsV2Signature 判否）或老 1.2.x 中心时才降级。
+    /// 冷启动第一次心跳/登录不再退化成不绑定请求体哈希的旧格式。
+    /// </summary>
+    public bool HubSupportsV2Signature
+        => string.IsNullOrWhiteSpace(HubVersion) || SemVerHelper.Compare(HubVersion, "1.2.26") >= 0;
     public event Action<long>? HubRosterVersionObserved;
     /// <summary>(版本, sha256, 大小, 说明, 中心签名, 发版签名, 发布形态 flavor)</summary>
     public event Action<string, string, long, IReadOnlyList<string>, string, string, string>? HubUpdateObserved;
@@ -251,8 +269,10 @@ public sealed class DiscoveryAndFederationService : IDisposable
         {
             if (string.Equals(_httpPinnedFor, pinned, StringComparison.Ordinal)) return _http;
             var old = _http;
+            // 这是 Hub 专用客户端（登记/心跳/更新清单），指纹固定必须对「任何主机」生效：
+            // SslStream.TargetHostName 不含端口，按 authority（带端口）匹配永远对不上（P1-2）。
             var fresh = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(5), maxConnectionsPerServer: 32,
-                allowAutoRedirect: false, pinnedCertSha256: pinned);
+                allowAutoRedirect: false, pinnedCertSha256: pinned, pinScopePolicy: _ => true);
             // 只能在新建、尚未发请求时设置（发过请求后再改会抛 InvalidOperationException）
             fresh.MaxResponseContentBufferSize = 2_000_000;
             _http = fresh;
@@ -884,11 +904,15 @@ public sealed class DiscoveryAndFederationService : IDisposable
             .ToList();
 
     /// <summary>
-    /// 是否可作为联合检索 / 拉表的目标：有中心花名册时，未验签的 UDP 条目不参与（复审 E-2：伪造 beacon 不能收到库主的查询词）；
+    /// 是否可作为联合检索 / 拉表的目标：
+    /// - UDP 组播条目：有中心花名册时未验签的不参与（复审 E-2：伪造 beacon 不能收到库主的查询词）；
+    /// - 中心（registry）条目：中心自己标了 verified=false（登记时没证明身份）的不参与（P0-1）。
     /// 没有任何中心条目（纯局域网模式）保持旧行为。
     /// </summary>
     public bool IsSearchTarget(DiscoveredLibraryDto library)
     {
+        if (library.Source == "registry")
+            return library.Verified;
         if (library.Source != "lan-udp" || library.Verified) return true;
         return (_getDeptPeers()?.Count ?? 0) == 0;
     }
@@ -1027,6 +1051,14 @@ public sealed class DiscoveryAndFederationService : IDisposable
                          published.Host == ip && published.Port == port)
                     scheme = published.Scheme;
                 var url = new UriBuilder(scheme, ip, port).Uri.AbsoluteUri;
+                // P0-1：中心标的 verified 决定这条能不能当检索目标。
+                // 老中心不下来这个字段（或字段类型不对）→ 默认 true（兼容）；明确 false 才算未验证。
+                bool verified = true;
+                if (item.TryGetProperty("verified", out var verP))
+                {
+                    if (verP.ValueKind == JsonValueKind.False) verified = false;
+                    else if (TryReadBool(verP, out var verB)) verified = verB;
+                }
 
                 // 同一个库可能被主中心与备用/协同中心重复返回。
                 // 必须保留「更新鲜」的那条，否则备用中心的陈旧快照会把主中心的新鲜数据整条盖掉，
@@ -1042,7 +1074,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 }
 
                 target[key] = new DiscoveredLibraryDto(key, name, libName, ip, port, docs, ver, lastSeen, age, online, url, sourceTag, false,
-                    Department: dept, Scope: scopeStr, LibNames: libNames);
+                    Department: dept, Scope: scopeStr, Verified: verified, LibNames: libNames);
                 merged++;
             }
             return new RegistryMergeResult(merged, skipped, total, false);
@@ -1057,7 +1089,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
             cts.CancelAfter(TimeSpan.FromMilliseconds(1200));
             if (!TryGetRemoteOrigin(baseUrl, out var origin)) return false;
             using var request = CreateRemoteReadRequest(origin, "/api/health", _getConfig().OwnerName);
-            using var resp = await GetHttp().SendAsync(request, cts.Token);
+            // 健康探测打的是同事库/备用中心，不是本机登记中心：用不带中心证书指纹的客户端（P1-2）
+            using var resp = await GetPeerHttp().SendAsync(request, cts.Token);
             return resp.IsSuccessStatusCode;
         }
         catch

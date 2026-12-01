@@ -2022,11 +2022,23 @@ public static class LibraryServerBuilder
         if (host.Config.EnableHubServer && host.ActiveHubPort is { } hp)
             AddHub($"{(host.HubUsesHttps ? "https" : "http")}://127.0.0.1:{hp}");
 
+        // P1-2：TLS 回调里只有 SslStream.TargetHostName（**不含端口**），TryGetTlsTargetUri 造出来的是
+        // https://host/，GetLeftPart(UriPartial.Authority) 在非 443 端口下永远对不上中心地址
+        // → pinScopePolicy 恒 false → 中心自签名证书被系统信任链判死（或反过来：企业 MITM 根证书能过）。
+        // 改为按 Host 匹配：中心地址里有哪个 host，就对这些 host 排他地只认指纹。
         return NetworkUtils.CreateIntranetHttpClient(timeout, allowAutoRedirect: allowRedirect,
             pinnedCertSha256: host.Config.Fence.PinnedHubCertSha256,
-            pinScopePolicy: uri => hubUrls.Any(h =>
-                uri.GetLeftPart(UriPartial.Authority).Equals(h, StringComparison.OrdinalIgnoreCase)));
+            pinScopePolicy: uri => IsHubHostInPinScope(uri, hubUrls));
     }
+
+    /// <summary>
+    /// 该证书校验目标是否属于「必须精确命中中心指纹」的范围（P1-2）。
+    /// 只能按 Host 比：TLS 回调里只有 SslStream.TargetHostName（**不含端口**），
+    /// 按 authority（带端口）比对在非 443 端口下永远不匹配，中心自签名证书会被判死、企业 MITM 根证书反而能过。
+    /// </summary>
+    internal static bool IsHubHostInPinScope(Uri uri, IEnumerable<string> hubUrls)
+        => hubUrls.Any(h => Uri.TryCreate(h, UriKind.Absolute, out var hu) &&
+                            uri.Host.Equals(hu.Host, StringComparison.OrdinalIgnoreCase));
 
     private static bool HasAnyDepartmentLibrary(LanDocRuntimeHost host)
     {

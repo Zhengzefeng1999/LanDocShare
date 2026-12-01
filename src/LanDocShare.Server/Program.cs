@@ -14,7 +14,7 @@ if (args.Contains("--registry", StringComparer.OrdinalIgnoreCase))
 
     var cfg = WorkspaceConfig.LoadOrCreate();
     var id = NodeIdentityStore.LoadOrCreate();
-    var store = new RegistryHubStore(Path.Combine(WorkspaceConfig.DefaultAppDataDir(), "hub"), id);
+    var store = new RegistryHubStore(Path.Combine(WorkspaceConfig.DefaultAppDataDir(), "hub"), id, () => cfg);
     // 与内嵌中心共用同一套证书加载规则（复审第五轮 #6）
     var hubCert = WorkspaceConfig.TryLoadHubCertificate(cfg);
     var hubApp = RegistryHubServerHost.BuildHubApp(store, () => cfg, port, hubCert);

@@ -190,8 +190,10 @@ public sealed class Round10HubTests : IDisposable
         Assert.True(store.AuthenticateUser("10.91.43.200", "丙", laptop.DeviceId, laptop.PublicKeyPem, "丙的笔记本", code!.Code,
             null, "POST", "/api/v2/auth/login", "https://hub.example").Ok);
 
+        // P0-1：花名册已启用时 /register 必须先证明身份 —— 丙用它自己登记的固定 IP、超管甲用中心机自己的固定 IP。
+        // （本条测的是「受限库不认自报姓名」，登记身份由别的用例覆盖。）
         store.Register("10.91.1.60", JsonDocument.Parse("""{"name":"丙","lib_name":"丙的资料库","port":8766,"doc_count":12,"allow_cidrs":["10.91.0.0/16"],"allow_people":{"丙":"10.91.1.60"}}""").RootElement);
-        store.Register("10.91.1.61", JsonDocument.Parse("""{"name":"超管甲","lib_name":"部门共享库","port":8766,"doc_count":7,"allow_cidrs":["10.91.0.0/16"],"scope":"Department"}""").RootElement);
+        store.Register("10.91.1.9", JsonDocument.Parse("""{"name":"超管甲","lib_name":"部门共享库","port":8766,"doc_count":7,"allow_cidrs":["10.91.0.0/16"],"scope":"Department"}""").RootElement);
         string[] cidrs = ["10.91.0.0/16"];
 
         // 对照：陌生 IP 不报名字 → 两个都看不到
@@ -199,7 +201,7 @@ public sealed class Round10HubTests : IDisposable
 
         // Department 库：自报姓名仍可见（AI Skill 的 Wi-Fi 笔记本靠这个），但会记一条「未验证来源按姓名查询」审计
         var byName = store.GetVisibleLibraries("10.91.99.99", "丙", null, "GET", "/libraries", cidrs);
-        Assert.Contains(byName, x => (string)x["key"] == "10.91.1.61:8766");
+        Assert.Contains(byName, x => (string)x["key"] == "10.91.1.9:8766");
         Assert.DoesNotContain(byName, x => (string)x["key"] == "10.91.1.60:8766");     // 受限库不认自报姓名
         Assert.Contains(store.ReadAuditLines(), l => l.Contains("libraries.name-unverified"));
 

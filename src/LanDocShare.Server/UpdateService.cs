@@ -43,7 +43,7 @@ public sealed class UpdateService
         {
             if (string.Equals(_httpPinnedFor, pinned, StringComparison.Ordinal)) return _http;
             _http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(15),
-                allowAutoRedirect: false, pinnedCertSha256: pinned);
+                allowAutoRedirect: false, pinnedCertSha256: pinned, pinScopePolicy: _ => true);
             _httpPinnedFor = pinned;
             return _http;
         }
@@ -546,12 +546,40 @@ public sealed class UpdateService
         return false;
     }
 
-    /// <summary>只含发版公钥的信任集（不含中心身份公钥），用于「发版签名优先」判定。</summary>
+    /// <summary>
+    /// 只含发版公钥的信任集（不含中心身份公钥），用于「发版签名优先」判定。
+    /// P1-5：二进制内置发版公钥存在时**只**信任它。磁盘上的 cfg.Fence.PinnedReleasePublicKeyPem（workspace.json）
+    /// 与 TryReadShippedReleasePublicKeyPem()（exe 旁的 site_defaults.json）都是普通用户可写文件，
+    /// 把它们并入信任集等于把发版签名降级成「改个 json 就能推恶意更新」。
+    /// </summary>
+    private List<string> ResolveReleaseOnlyKeys(WorkspaceConfig cfg)
+    {
+        var keys = new List<string>();
+        void Add(string? pem)
+        {
+            var v = (pem ?? "").Trim();
+            if (v.Length == 0) return;
+            if (!keys.Contains(v, StringComparer.Ordinal)) keys.Add(v);
+        }
+
+        // 测试钩子（internal，仅内存）：注入临时发版公钥，避开「内置公钥是生产钥匙」的限制。
+        // 生产路径恒为 null → 只认二进制内置的那把。
+        var embedded = !string.IsNullOrWhiteSpace(ReleasePublicKeyOverride)
+            ? ReleasePublicKeyOverride!.Trim()
+            : (EmbeddedReleasePublicKeyPem.Value ?? "").Trim();
+        Add(embedded);
+
+        // 内置公钥读不出来（构建异常）时返回空集：调用方（VerifyAnySignature）会直接拒，
+        // 绝不用磁盘上的 workspace.json / site_defaults.json 兜底——那两个文件普通用户可写。
+        return keys;
+    }
+
     /// <summary>
     /// 编进二进制的发版公钥（packaging/release_public_key.pem）。复审第十轮 C-2：以前「严格还是兼容」取决于
     /// 机器上有没有发版公钥数据（workspace.json / exe 旁的 site_defaults.json），干净 clone 打出的包、
     /// 或该文件被清理的安装会静默退回「中心公钥验签」。1.2.26 起每个二进制都自带这把钥匙，永远是严格模式；
     /// 丢文件的结果是「验不过」，不是「降级」。轮换钥匙 = 新版本同时内置新旧两把。
+    /// （P1-5：字段名保持不变，单测通过反射重写它来注入临时发版密钥对；生产路径只读这里，不读磁盘配置。）
     /// </summary>
     private static readonly Lazy<string?> EmbeddedReleasePublicKeyPem = new(() =>
     {
@@ -568,20 +596,8 @@ public sealed class UpdateService
         }
     });
 
-    private List<string> ResolveReleaseOnlyKeys(WorkspaceConfig cfg)
-    {
-        var keys = new List<string>();
-        void Add(string? pem)
-        {
-            var v = (pem ?? "").Trim();
-            if (v.Length == 0) return;
-            if (!keys.Contains(v, StringComparer.Ordinal)) keys.Add(v);
-        }
-        Add(EmbeddedReleasePublicKeyPem.Value);
-        Add(cfg.Fence.PinnedReleasePublicKeyPem);
-        Add(WorkspaceConfig.TryReadShippedReleasePublicKeyPem());
-        return keys;
-    }
+    /// <summary>测试钩子：注入临时发版公钥（仅内存）。生产路径保持 null，永远只认二进制内置公钥。</summary>
+    internal string? ReleasePublicKeyOverride { get; set; }
 
     private static List<string> GetHubUrls(WorkspaceConfig cfg)
     {

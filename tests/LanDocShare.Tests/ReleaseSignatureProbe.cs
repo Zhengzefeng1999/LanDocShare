@@ -70,6 +70,14 @@ public class ReleaseSignatureProbe
         var svc = Activator.CreateInstance(t!, (Func<WorkspaceConfig>)(() => cfg),
             (Func<NodeIdentityStore?>)(() => null), (Action)(() => { }));
         Assert.NotNull(svc);
+        // P1-5 之后磁盘上的 PinnedReleasePublicKeyPem 不再进信任集（生产只认二进制内置公钥）；
+        // 单测要注入自己的临时发版密钥对，只能走这条 internal 测试钩子。
+        if (!string.IsNullOrWhiteSpace(releasePub))
+        {
+            var hook = t!.GetProperty("ReleasePublicKeyOverride", BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.NotNull(hook);
+            hook!.SetValue(svc, releasePub);
+        }
         return (svc!, cfg);
     }
 

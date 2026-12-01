@@ -24,6 +24,10 @@ public sealed class V11FeatureTests : IDisposable
         var hubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "hub_id"));
         var store = new RegistryHubStore(Path.Combine(_root, "hub_state"), hubId);
         store.EnsureBootstrapAdmin("郑泽锋", "规划院", "10.91.1.206", hubId);
+        // P1-3：/api/v2/hub/department-roster 的本机路径现在要求「严格回环 + 本机管理员令牌」，
+        // 不再把本机网卡 IP 当本机。本用例的客户端在中心同一台机器的回环上跑（没有中心的管理令牌），
+        // 按「远端成员」路径鉴权 —— 把它当作中心机上登记的成员 IP 才符合生产语义。
+        Assert.True(store.UpsertUser("郑泽锋", "规划院", UserRole.SuperAdmin, ["10.91.1.206", "127.0.0.1"], actorRole: UserRole.SuperAdmin).Ok);
         Assert.True(store.UpsertUser("陈工", "防洪减灾所", UserRole.Member, ["10.91.1.120"], actorRole: UserRole.SuperAdmin).Ok);
         Assert.True(store.UpsertUser("外所同事", "战略所", UserRole.Member, ["10.91.1.150"], actorRole: UserRole.SuperAdmin).Ok);
 
@@ -318,7 +322,8 @@ public sealed class V11FeatureTests : IDisposable
             RegistryUrl = $"http://127.0.0.1:{hubPort}",
             Fence = new IntranetFenceConfig { PinnedHubPublicKeyPem = hubId.PublicKeyPem, PinnedReleasePublicKeyPem = releaseKey.PublicKeyPem }
         };
-        var updater = new UpdateService(() => clientCfg);
+        // P1-5：发版公钥只认二进制内置那把；单测的临时发版密钥走 internal 测试钩子注入
+        var updater = new UpdateService(() => clientCfg) { ReleasePublicKeyOverride = releaseKey.PublicKeyPem };
         var status = await updater.CheckNowAsync();
         Assert.True(status.HasUpdate, status.Error);
         Assert.Equal(newerVersion, status.LatestVersion);

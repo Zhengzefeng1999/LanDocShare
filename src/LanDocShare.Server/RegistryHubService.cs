@@ -55,6 +55,8 @@ public sealed class RegistryHubStore
     private readonly string _rosterMetaFile;
     private readonly string _auditFile;
     private readonly NodeIdentityStore _identity;
+    /// <summary>本机配置（可选）：v2 签名目标核对需要知道本机对外域名（RegistryUrl）。</summary>
+    private readonly Func<WorkspaceConfig>? _getConfig;
     private readonly ConcurrentDictionary<string, RegisteredLibraryEntry> _entries = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, HubUserAccount> _users = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, PendingActivationCode> _activationCodes = new();
@@ -77,8 +79,9 @@ public sealed class RegistryHubStore
         PropertyNameCaseInsensitive = true
     };
 
-    public RegistryHubStore(string stateDir, NodeIdentityStore identity)
+    public RegistryHubStore(string stateDir, NodeIdentityStore identity, Func<WorkspaceConfig>? getConfig = null)
     {
+        _getConfig = getConfig;
         _stateDir = stateDir;
         Directory.CreateDirectory(_stateDir);
         _registryFile = Path.Combine(_stateDir, "registry.json");
@@ -255,6 +258,10 @@ public sealed class RegistryHubStore
         }
     }
 
+    /// <summary>花名册里是否存在至少一名启用成员（= 中心已完成建库，需要严格认身份）。</summary>
+    private bool HasActiveRosterUnsafe()
+        => _users.Values.Any(u => u.DeletedAtUnix == 0 && u.Enabled);
+
     public RegisteredLibraryEntry Register(string peerIp, JsonElement payload,
         IReadOnlyDictionary<string, string>? headers = null, string method = "POST", string pathAndQuery = "/register",
         string? bodySha256 = null)
@@ -262,7 +269,6 @@ public sealed class RegistryHubStore
         int port = payload.TryGetProperty("port", out var pProp) && pProp.TryGetInt32(out var pv) ? pv : 0;
         if (port <= 0 || port >= 65536)
             throw new ArgumentException("port 不合法");
-
         string name = (payload.TryGetProperty("name", out var nm) ? nm.GetString() ?? "" : "").Trim();
         if (name.Length > 40) name = name[..40];
         string libName = (payload.TryGetProperty("lib_name", out var lb) ? lb.GetString() ?? "" : "").Trim();
@@ -307,13 +313,58 @@ public sealed class RegistryHubStore
         // 或带了该账号已绑定设备的有效签名。固定 IP 登录不再绑定设备钥匙（复审 A-1），所以不能只认签名。
         // 不在花名册里的名字维持原样（verified=true，兼容老客户端与未入册人员）。
         bool verified = true;
+        bool rosterHasMember = false;
+        // P0-1：与「报的名字」无关的身份证明——花名册里任何启用账号的固定 IP，或任何已绑定设备的有效签名。
+        bool ipProven = false;
+        bool sigProven = false;
         {
             HubUserAccount? namedUser;
-            lock (_usersLock) namedUser = FindUserByNameUnsafe(name);
+            List<HubUserAccount> active;
+            lock (_usersLock)
+            {
+                rosterHasMember = HasActiveRosterUnsafe();
+                namedUser = FindUserByNameUnsafe(name);
+                active = rosterHasMember
+                    ? _users.Values.Where(u => u.DeletedAtUnix == 0 && u.Enabled).ToList()
+                    : [];
+            }
+            // 验签只做一次：TryConsumeSeenRequest 会消耗掉 nonce/签名，重复调用必然第二次返回 false
+            HubUserAccount? signer = null;
+            if (rosterHasMember && headers is not null)
+            {
+                // 设备签名是权威身份（设备标识由公钥推导，无法伪造），与报的名字无关
+                signer = active.FirstOrDefault(u => VerifyUserDeviceHeadersUnsafe(u, method, pathAndQuery, headers, out _, bodySha256));
+                sigProven = signer is not null;
+            }
             if (namedUser is not null)
             {
-                verified = namedUser.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normIp) ||
-                           (headers is not null && VerifyUserDeviceHeadersUnsafe(namedUser, method, pathAndQuery, headers, out _, bodySha256));
+                bool ipMatched = namedUser.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normIp);
+                bool sigMatched = signer is not null &&
+                                  signer.Username.Equals(namedUser.Username, StringComparison.OrdinalIgnoreCase);
+                verified = ipMatched || sigMatched;
+            }
+            if (rosterHasMember && !sigProven)
+                ipProven = active.Any(u => u.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normIp));
+        }
+
+        // P0-1（安全止血）：花名册已启用时，/register **必须**先证明调用方身份，否则任何内网机器
+        // 都能往全院图书馆列表里塞一条自己掌控的库（并收到所有人的查询词）。
+        // 正当身份只有这几种：
+        //   a) 本机工作台：严格回环 + 本机管理员令牌；
+        //   b) 花名册里某个启用账号登记的固定 IP；
+        //   c) 花名册里某个启用账号已绑定设备的有效签名。
+        // b/c 与请求里自报的 name 无关 —— name 是发送方随便写的字段，不能拿它当身份。
+        // 花名册为空（新装中心 / 未建库）时保持兼容（按老行为登记，但 Verified 仍按名字是否入册算）。
+        if (rosterHasMember)
+        {
+            bool loopbackProven = NetworkUtils.IsLoopback(normIp) && IsLocalAdminToken(headers);
+            // 本机工作台（回环 + 本机管理员令牌）本身就是最强身份，登记条目按「已验证」记
+            if (loopbackProven) verified = true;
+            if (!loopbackProven && !ipProven && !sigProven)
+            {
+                Audit("register.rejected", normIp, name, ExtractDevice(headers), "forbidden",
+                    $"未认证的登记请求 key={key}（既不是本机工作台，也不是该账号的固定 IP / 已绑定设备签名）");
+                throw new UnauthorizedAccessException("未认证的登记请求：请使用已入册账号的固定 IP 或已绑定设备登录后重新登记");
             }
         }
         var entry = new RegisteredLibraryEntry
@@ -1215,20 +1266,16 @@ public sealed class RegistryHubStore
             user.LastLoginAt = nowText;
             SaveUsersToDisk();
 
-            // 会话角色：固定 IP 登录是只读身份（复审 A-1）——只有该 deviceId 已经是可信绑定设备
-            // （激活码 / 管理员绑定，BoundSource ≠ StaticIp）且公钥与之一致，才沿用账号角色；否则一律 Member。
+            // 会话角色：固定 IP 登录是只读身份（复审 A-1 / P1-1）——**无条件** Member。
+            // 以前还看请求里自带的 deviceId + publicKeyPem 是否与 BoundDevices 匹配，但这两个值都是请求方能自由填的：
+            // 拿到管理员公开过的 DeviceId/公钥（花名册下发就包含）就能从管理员固定 IP 把自己"认"成可信设备。
+            // 真正持有绑定设备私钥的客户端会命中上面的 DeviceKey 验签分支，根本不会走到这里。
             var sessionRole = user.Role;
             var message = $"欢迎，{user.Username}";
             if (authMode == "StaticIp")
             {
-                var dev = string.IsNullOrWhiteSpace(deviceId) ? null : user.BoundDevices.FirstOrDefault(d => d.DeviceId.Equals(deviceId.Trim(), StringComparison.OrdinalIgnoreCase));
-                bool trustedDevice = dev is not null && !dev.BoundSource.Equals("StaticIp", StringComparison.OrdinalIgnoreCase) &&
-                                     !string.IsNullOrWhiteSpace(publicKeyPem) && string.Equals(dev.PublicKeyPem?.Trim(), publicKeyPem.Trim(), StringComparison.Ordinal);
-                if (!trustedDevice)
-                {
-                    sessionRole = UserRole.Member;
-                    message += "（固定 IP 登录为只读身份，需要管理功能请用激活码绑定设备）";
-                }
+                sessionRole = UserRole.Member;
+                message += "（固定 IP 登录为只读身份，需要管理功能请用激活码绑定设备）";
             }
 
             var issuedAtOffset = DateTimeOffset.UtcNow;
@@ -1301,14 +1348,10 @@ public sealed class RegistryHubStore
                 return (false, true, "当前设备授权已撤销或 IP 已不在登记范围，请重新登录", null);
             }
 
-            // 与登录一致：固定 IP 只读身份，只有可信绑定设备（BoundSource ≠ StaticIp）才沿用账号角色；refresh 绝不新增绑定
+            // 与登录一致：固定 IP 只读身份（P1-1）——一律 Member，refresh 绝不新增绑定、也不看请求里自报的设备钥匙
             var sessionRole = user.Role;
             if (authMode == "StaticIp")
-            {
-                var dev = keyDevice ?? (string.IsNullOrWhiteSpace(deviceId) ? null : user.BoundDevices.FirstOrDefault(d => d.DeviceId.Equals(deviceId.Trim(), StringComparison.OrdinalIgnoreCase)));
-                bool trustedDevice = dev is not null && !dev.BoundSource.Equals("StaticIp", StringComparison.OrdinalIgnoreCase);
-                if (!trustedDevice) sessionRole = UserRole.Member;
-            }
+                sessionRole = UserRole.Member;
 
             var issuedAtOffset = DateTimeOffset.UtcNow;
             var issuedAt = issuedAtOffset.ToString("O");
@@ -1353,6 +1396,10 @@ public sealed class RegistryHubStore
         return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
     }
 
+    /// <summary>是否携带本机工作台专用令牌（端点层判定「本机请求」用；语义同 IsLocalAdminToken）。</summary>
+    public bool IsLocalAdminRequest(IReadOnlyDictionary<string, string>? headers)
+        => IsLocalAdminToken(headers);
+
     public UserRole? GetRequestActorRole(string clientIp, string method, string pathAndQuery, IReadOnlyDictionary<string, string>? headers,
         string? bodySha256 = null)
     {
@@ -1375,8 +1422,10 @@ public sealed class RegistryHubStore
             }
             if (matchedSigRole is not null)
             {
-                // 同一 (设备, 签名) 在时间窗内只用一次（复审 A-3 / P4 重放）
-                if (!NodeIdentityStore.TryConsumeSeenRequest(devId, sig)) return null;
+                // 同一 (设备, nonce/签名) 在时间窗内只用一次（复审 A-3 / P4 / P0-2 重放）
+                string? replayNonce = null;
+                headers?.TryGetValue("X-LanDoc-Nonce", out replayNonce);
+                if (!NodeIdentityStore.TryConsumeSeenRequest(devId, sig, nonce: replayNonce)) return null;
                 return matchedSigRole;
             }
         }
@@ -1521,13 +1570,16 @@ public sealed class RegistryHubStore
                     .Where(u => u.DeletedAtUnix == 0 && u.Enabled)
                     .FirstOrDefault(u => VerifyUserDeviceHeadersUnsafe(u, method, pathAndQuery, headers, out _));
             }
-            if (caller is null && !NetworkUtils.IsLoopbackOrLocal(normIp))
+            // P1-3：本机路径必须“严格回环 + 本机管理员令牌”，不再把本机网卡 IP（IsLoopbackOrLocal）当成本机。
+            // 否则任何能从本机网卡定位到中心的局域网请求都能把全院花名册（含每人设备与固定 IP）拉走。
+            bool localProven = NetworkUtils.IsLoopback(normIp) && IsLocalAdminToken(headers);
+            if (caller is null && !localProven)
             {
                 caller = _users.Values.FirstOrDefault(u =>
                     u.DeletedAtUnix == 0 && u.Enabled &&
                     u.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normIp));
             }
-            if (caller is null && NetworkUtils.IsLoopbackOrLocal(normIp))
+            if (caller is null && localProven)
             {
                 if (!string.IsNullOrWhiteSpace(requestedUser))
                     caller = FindUserByNameUnsafe(requestedUser);
@@ -1821,7 +1873,7 @@ public sealed class RegistryHubStore
         return result;
     }
 
-    private static bool VerifyUserDeviceHeadersUnsafe(
+    private bool VerifyUserDeviceHeadersUnsafe(
         HubUserAccount user,
         string method,
         string pathAndQuery,
@@ -1844,26 +1896,29 @@ public sealed class RegistryHubStore
         if (bound is null) return false;
 
         bool verified;
-        if (headers.TryGetValue("X-LanDoc-Nonce", out var nonce) && !string.IsNullOrWhiteSpace(nonce))
+        headers.TryGetValue("X-LanDoc-Nonce", out var nonce);
+        if (!string.IsNullOrWhiteSpace(nonce))
         {
             // v2 签名（第十轮基础契约）：签名里绑定了 nonce、「打给谁」（主机:端口）与请求体哈希（复审 A-3）。
-            // 目标主机必须就是本请求的 Host，否则签名搬到别的主机也能用；旧格式签名（无 nonce）照常可验。
             headers.TryGetValue("X-LanDoc-Target", out var target);
-            // 目标必须就是「本连接的本地终点」（服务端自己的地址），而不是请求头里发送方可以随意填的 Host——
-            // 否则把抓到的签名连同 Host 头一起发给另一台中心也能过。声明的主机是域名时无从比对，跳过（签名本身仍要验）。
-            if (!string.IsNullOrWhiteSpace(target) && !IsSignatureTargetLocal(target, headers))
-                return false;
-            verified = NodeIdentityStore.VerifyRequestSignature(bound.PublicKeyPem, method, pathAndQuery, devId, ts, sig, 300, nonce, target, null);
-            if (!verified && !string.IsNullOrWhiteSpace(bodySha256))
-                verified = NodeIdentityStore.VerifyRequestSignature(bound.PublicKeyPem, method, pathAndQuery, devId, ts, sig, 300, nonce, target, bodySha256);
+            // P1-4：v2 请求必须声明目标（以前空 Target 直接放行，等于不绑定「打给谁」）
+            if (string.IsNullOrWhiteSpace(target)) return false;
+            // P1-4：目标必须就是本机（本连接本地终点 / 本机网卡 IP / 本机配置对外域名）
+            if (!IsSignatureTargetLocal(target, headers, KnownSelfHubUrls())) return false;
+            // P1-4：带请求体时**只**按 bodySha256 验，不再允许先用 bodySha256=null 验过（那样改包重放验不出来）
+            var bodyForSig = string.IsNullOrWhiteSpace(bodySha256) ? "" : bodySha256;
+            verified = NodeIdentityStore.VerifyRequestSignature(bound.PublicKeyPem, method, pathAndQuery, devId, ts, sig, 300, nonce, target, bodyForSig, requireV2: true);
         }
         else
         {
+            // P1-4：带请求体的请求不再降级到旧格式（旧格式不绑定请求体哈希）
+            if (!string.IsNullOrWhiteSpace(bodySha256)) return false;
             verified = NodeIdentityStore.VerifyRequestSignature(bound.PublicKeyPem, method, pathAndQuery, devId, ts, sig);
         }
         if (!verified) return false;
-        // 同一 (设备, 签名) 在时间窗内只能用一次（复审 A-3 / P4：签名可跨来源 IP 重放）
-        if (consumeReplay && !NodeIdentityStore.TryConsumeSeenRequest(devId, sig)) return false;
+        // 同一 (设备, 签名) 在时间窗内只能用一次（复审 A-3 / P4：签名可跨来源 IP 重放）。
+        // P0-2：v2 请求按一次性 nonce 去重；旧格式按低 S 规范化签名去重。
+        if (consumeReplay && !NodeIdentityStore.TryConsumeSeenRequest(devId, sig, nonce: nonce)) return false;
         matched = bound;
         return true;
     }
@@ -1901,21 +1956,88 @@ public sealed class RegistryHubStore
         return int.TryParse(t[(idx + 1)..], out port);
     }
 
+    /// <summary>v2 签名里声明的目标（host:port）是否就是本机（不带本机域名候选的重载）。</summary>
+    internal static bool IsSignatureTargetLocal(string target, IReadOnlyDictionary<string, string> headers)
+        => IsSignatureTargetLocal(target, headers, null);
+
     /// <summary>
-    /// v2 签名里声明的目标（host:port）是否就是本机：与本连接的本地终点完全一致，或端口一致且主机是本机另一块网卡的地址。
-    /// 拿不到本地终点（非 HTTP 调用，如单元测试）→ 跳过；声明的是域名 → 跳过。
+    /// P1-4：签名声明的目标是否就是本机。
+    /// - 与本连接的本地终点（ip:port）完全一致 → 是；
+    /// - 端口一致且主机是本机某块网卡的 IP / 回环 → 是；
+    /// - 主机是域名时：与本机配置的 RegistryUrl / 备用中心 URL 主机名一致也算本机
+    ///   （中心用域名对外服务时，客户端签的就是域名，以前一律 false 会拒掉诚实请求）；
+    /// - 拿不到本地终点（非 HTTP 调用，单元测试）→ 跳过（返回 true），判定交给签名本身。
     /// </summary>
-    private static bool IsSignatureTargetLocal(string target, IReadOnlyDictionary<string, string> headers)
+    internal static bool IsSignatureTargetLocal(string target, IReadOnlyDictionary<string, string> headers,
+        IReadOnlyList<string>? knownSelfUrls)
     {
         if (!headers.TryGetValue(LocalAuthorityKey, out var local) || string.IsNullOrWhiteSpace(local))
             return true;
+        if (string.IsNullOrWhiteSpace(target)) return false;
         var decl = NormalizeAuthority(target);
         var self = NormalizeAuthority(local);
         if (string.Equals(decl, self, StringComparison.Ordinal)) return true;
+
+        // 先拆出主机名再判 IP/域名（不能拿整个 "host:port" 去做 IPAddress.TryParse，
+        // 那永远失败，所有 IP 形式都会被当成域名走下面那条分支）。
+        var declHostOnly = StripPort(decl);
+        // 域名形态：只认「本机配置里的中心地址主机名」与本机 host 名，其余一律拒。
+        if (!System.Net.IPAddress.TryParse(StripBrackets(declHostOnly), out _))
+        {
+            var selfHostOnly = StripPort(self);
+            if (string.Equals(declHostOnly, selfHostOnly, StringComparison.OrdinalIgnoreCase)) return true;
+            foreach (var url in knownSelfUrls ?? [])
+            {
+                if (string.IsNullOrWhiteSpace(url)) continue;
+                if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var u)) continue;
+                if (string.Equals(u.Host, declHostOnly, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            try
+            {
+                var machine = System.Net.Dns.GetHostName();
+                if (!string.IsNullOrWhiteSpace(machine) &&
+                    string.Equals(machine, declHostOnly, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            catch { }
+            return false;
+        }
+
         if (!TrySplitHostPort(decl, out var declHost, out var declPort) || !TrySplitHostPort(self, out _, out var selfPort))
             return false;
+        // 端口必须一致；主机必须是本机地址（多网卡机器可能从另一张网卡连进来）
         if (declPort != selfPort) return false;
         return NetworkUtils.IsLoopbackOrLocal(declHost);
+    }
+
+    private static string StripBrackets(string host)
+        => host.StartsWith('[') && host.Contains(']') ? host[1..host.IndexOf(']')] : host;
+
+    private static string StripPort(string authority)
+    {
+        if (authority.StartsWith('['))
+        {
+            var end = authority.IndexOf(']');
+            return end < 0 ? authority : authority[1..end];
+        }
+        var idx = authority.LastIndexOf(':');
+        return idx < 0 ? authority : authority[..idx];
+    }
+
+    /// <summary>本机配置里的「自己的中心地址」候选（域名比对用）。</summary>
+    private List<string> KnownSelfHubUrls()
+    {
+        var list = new List<string>();
+        try
+        {
+            var cfg = _getConfig?.Invoke();
+            if (cfg is not null)
+            {
+                if (!string.IsNullOrWhiteSpace(cfg.RegistryUrl)) list.Add(cfg.RegistryUrl!);
+                foreach (var b in cfg.BackupRegistryUrls ?? []) if (!string.IsNullOrWhiteSpace(b)) list.Add(b);
+            }
+        }
+        catch { }
+        return list;
     }
 }
 
@@ -2152,6 +2274,11 @@ public static class RegistryHubServerHost
                     roster_version = store.RosterVersion
                 });
             }
+            catch (UnauthorizedAccessException ex)
+            {
+                // P0-1：未认证的登记请求 —— 不写入 _entries、不广播（直接 403）
+                return Results.Json(new { error = ex.Message }, statusCode: 403);
+            }
             catch (Exception ex)
             {
                 return Results.Json(new { error = ex.Message }, statusCode: 400);
@@ -2162,7 +2289,7 @@ public static class RegistryHubServerHost
         {
             if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
             var cfg = getConfig();
-            if (!cfg.HubRosterPublic && !NetworkUtils.IsLoopbackOrLocal(ip))
+            if (!cfg.HubRosterPublic && !(NetworkUtils.IsLoopback(ip) && store.IsLocalAdminRequest(ExtractHeaders(ctx))))
                 return Results.Json(new { error = "roster not public" }, statusCode: 403);
             if (!File.Exists(store.RosterFilePath))
                 return Results.Json(new { error = "roster not published" }, statusCode: 404);

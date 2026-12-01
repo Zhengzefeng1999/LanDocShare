@@ -105,4 +105,79 @@ public sealed class CertPinningTests
         listener.Stop();
         await Task.WhenAny(serving, Task.Delay(500));
     }
+
+    /// <summary>
+    /// P1-2：中心地址通常带端口（https://10.91.1.9:8769），而 TLS 回调里只有 SslStream.TargetHostName（**不含端口**）。
+    /// 修复前 pinScopePolicy 拿 "https://host/" 去和带端口的 authority 比，永远不相等 → policy 恒 false
+    /// → 中心自签名证书只能靠系统信任链判断（自签必失败），或企业 MITM 根证书签的「中心证书」能过。
+    /// 这里验证：非 443 端口 + 正确指纹必须连通；错误指纹必须拒；按 Host 匹配的 policy 在非 443 端口也命中。
+    /// </summary>
+    [Fact]
+    public async Task Pin_Scope_By_Host_Is_Hit_On_A_Non_443_Port()
+    {
+        using var cert = CreateSelfSigned("landoc-hub-non443");
+        var expected = Convert.ToHexString(cert.GetCertHash(HashAlgorithmName.SHA256)).ToLowerInvariant();
+
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        Assert.NotEqual(443, port);   // 复现条件：非 443 端口
+
+        var serving = Task.Run(async () =>
+        {
+            while (true)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(); } catch { return; }
+                _ = Task.Run(async () =>
+                {
+                    using var c = client;
+                    using var ssl = new System.Net.Security.SslStream(c.GetStream(), false);
+                    try { await ssl.AuthenticateAsServerAsync(cert); } catch { return; }
+                    var buf = new byte[4096];
+                    try { await ssl.ReadAsync(buf); } catch { return; }
+                    var body = System.Text.Encoding.UTF8.GetBytes("{\"status\":\"online\"}");
+                    var sb = new System.Text.StringBuilder();
+                    sb.Append("HTTP/1.1 200 OK").Append(CrLf);
+                    sb.Append("Content-Length: ").Append(body.Length).Append(CrLf);
+                    sb.Append("Connection: close").Append(CrLf).Append(CrLf);
+                    try
+                    {
+                        await ssl.WriteAsync(System.Text.Encoding.ASCII.GetBytes(sb.ToString()));
+                        await ssl.WriteAsync(body);
+                        await ssl.FlushAsync();
+                    }
+                    catch { }
+                });
+            }
+        });
+
+        var hubUrl = $"https://127.0.0.1:{port}";
+
+        // 中心 HttpClient 现在的用法：pinScopePolicy 按 Host 命中 → 非 443 端口同样排他地只认指纹
+        Func<Uri, bool> policy = uri => Server.LibraryServerBuilder.IsHubHostInPinScope(uri, [hubUrl]);
+        Assert.True(policy(new Uri("https://127.0.0.1/")));            // TLS 回调实际给出的是这种形态（无端口）
+        Assert.False(policy(new Uri("https://10.91.1.197/")));         // 同事库不是中心主机 → 不排他
+
+        using (var ok = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(5),
+                   pinnedCertSha256: expected, pinScopePolicy: policy))
+        {
+            var resp = await ok.GetAsync($"{hubUrl}/api/health");
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        }
+
+        using (var bad = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(5),
+                   pinnedCertSha256: new string('f', 64), pinScopePolicy: policy))
+        {
+            await Assert.ThrowsAsync<HttpRequestException>(async () => await bad.GetAsync($"{hubUrl}/api/health"));
+        }
+
+        // 旧实现按 authority（含端口）比对：TLS 侧只有 https://host/，永远不相等 → 从不下发排他判定
+        Func<Uri, bool> oldPolicy = uri =>
+            uri.GetLeftPart(UriPartial.Authority).Equals(hubUrl, StringComparison.OrdinalIgnoreCase);
+        Assert.False(oldPolicy(new Uri("https://127.0.0.1/")));        // 这就是修复前的恒不命中
+
+        listener.Stop();
+        await Task.WhenAny(serving, Task.Delay(500));
+    }
 }

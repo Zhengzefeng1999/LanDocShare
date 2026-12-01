@@ -136,16 +136,18 @@ public sealed class Hotfix127Tests : IDisposable
         const string path = "/register";
         var body = JsonSerializer.Serialize(new { name = h.UserName, port = 8766, lib_name = "吴涛的资料库", doc_count = 3, version = "1.2.27" });
 
+        // P1-4：带请求体的写接口不再接受「不绑定请求体哈希」的旧格式签名（改包重放验不出来）→ 403
         var legacy = Signed(h.Device, false, HttpMethod.Post, h.HubUrl, path, h.UserName, body);
         legacy.Content = new StringContent(body, Encoding.UTF8, "application/json");
         using var legacyResp = await h.Http.SendAsync(legacy);
-        Assert.Equal(HttpStatusCode.OK, legacyResp.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, legacyResp.StatusCode);
 
         var v2 = Signed(h.Device, true, HttpMethod.Post, h.HubUrl, path, h.UserName, body);
         v2.Content = new StringContent(body, Encoding.UTF8, "application/json");
         using var resp = await h.Http.SendAsync(v2);
-        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
-        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        var respBody = await resp.Content.ReadAsStringAsync();
+        Assert.True(resp.StatusCode == HttpStatusCode.OK, $"{(int)resp.StatusCode} {respBody}");
+        using var doc = JsonDocument.Parse(respBody);
         Assert.True(doc.RootElement.GetProperty("verified").GetBoolean());   // 修复前：验不过 → false（界面标「未验证」）
         Assert.Equal(AppConstants.Version, doc.RootElement.GetProperty("hub_version").GetString());
     }

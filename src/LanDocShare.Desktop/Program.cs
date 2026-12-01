@@ -77,7 +77,7 @@ internal static class Program
 
         var cfg = WorkspaceConfig.LoadOrCreate();
         var identity = NodeIdentityStore.LoadOrCreate();
-        var store = new RegistryHubStore(Path.Combine(WorkspaceConfig.DefaultAppDataDir(), "hub"), identity);
+        var store = new RegistryHubStore(Path.Combine(WorkspaceConfig.DefaultAppDataDir(), "hub"), identity, () => cfg);
         // 与内嵌中心共用同一套证书加载规则（复审第五轮 #6）
         var hubCert = WorkspaceConfig.TryLoadHubCertificate(cfg);
         await using var hubApp = RegistryHubServerHost.BuildHubApp(store, () => cfg, port, hubCert);

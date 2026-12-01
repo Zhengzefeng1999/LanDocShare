@@ -97,9 +97,38 @@ public sealed class NodeIdentityStore
     /// 重放防护：同一 (设备, 签名) 在窗口内第二次出现返回 false。进程内有界缓存，中心与库端共用。
     /// 签名本身受时间窗约束，所以缓存条目过期后即使还在也不会误伤合法请求。
     /// </summary>
-    public static bool TryConsumeSeenRequest(string? deviceId, string? signature, TimeSpan? window = null)
+    public static bool TryConsumeSeenRequest(string? deviceId, string? signature, TimeSpan? window = null, string? nonce = null)
     {
-        if (string.IsNullOrWhiteSpace(deviceId) || string.IsNullOrWhiteSpace(signature)) return true;
+        if (string.IsNullOrWhiteSpace(deviceId)) return true;
+        var dev = deviceId.Trim().ToLowerInvariant();
+
+        // P0-2：v2 请求（带 nonce）按 (设备, nonce) 去重。
+        // 不能再按签名串去重——ECDSA 的 (r, s) 与 (r, n-s) 都是合法签名（可延展性），
+        // 同一个 nonce 换一种编码就能绕过；Base64 还允许插入空白字符，
+        // 同一个签名字节换种换行排版又是一把新钥匙。nonce 是一次性随机数，天然唯一。
+        string replayKey;
+        if (!string.IsNullOrWhiteSpace(nonce))
+        {
+            replayKey = Sha256Hex($"v2|{dev}|{nonce.Trim()}");
+        }
+        else
+        {
+            if (string.IsNullOrWhiteSpace(signature)) return true;
+            // 旧格式（v1）没有 nonce，只能按签名去重；先做 low-S 规范化，
+            // 否则 s 与 n-s 被视为两条不同签名，同一条抓到的旧签名可以重放一次。
+            var normalized = signature.Trim();
+            try
+            {
+                var raw = Convert.FromBase64String(normalized);
+                if (raw.Length == 64) normalized = Convert.ToBase64String(NormalizeLowS(raw));
+            }
+            catch
+            {
+                // 不是合法 Base64：保持原样（验签那边本来就会失败）
+            }
+            replayKey = Sha256Hex(dev + "|" + normalized);
+        }
+
         var now = DateTimeOffset.UtcNow.UtcTicks;
         var expireAt = now + (window ?? TimeSpan.FromMinutes(6)).Ticks;
         if (_seenRequests.Count > 20_000)
@@ -108,7 +137,65 @@ public sealed class NodeIdentityStore
                 if (kv.Value < now) _seenRequests.TryRemove(kv.Key, out _);
             if (_seenRequests.Count > 200_000) _seenRequests.Clear();
         }
-        return _seenRequests.TryAdd(Sha256Hex(deviceId + "|" + signature), expireAt);
+        return _seenRequests.TryAdd(replayKey, expireAt);
+    }
+
+    /// <summary>P-256 群的阶 n（secp256r1 / nistP256）。</summary>
+    private static readonly byte[] P256OrderN =
+    [
+        0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84, 0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63, 0x25, 0x51
+    ];
+
+    /// <summary>
+    /// 把 64 字节 (r‖s) 的 ECDSA-P256 签名规范化成 low-S（s &gt; n/2 时取 n - s）。
+    /// ECDSA 的可延展性：同一份数据的 (r, s) 与 (r, n-s) 都能验过，不规范化的话
+    /// 「同一 (设备, 签名) 只用一次」的重放缓存可以用 n-s 变体绕过（P0-2）。
+    /// </summary>
+    public static byte[] NormalizeLowS(byte[] signature)
+    {
+        if (signature is null || signature.Length != 64) return signature!;
+        var r = new byte[32];
+        var s = new byte[32];
+        Buffer.BlockCopy(signature, 0, r, 0, 32);
+        Buffer.BlockCopy(signature, 32, s, 0, 32);
+
+        // 只规范化 s <= n-1 的（合法的），否则原样返回让验签去拒
+        if (CompareBigEndian(s, P256OrderN) >= 0) return signature;
+
+        // halfN = floor(n / 2)：大端右移一位（每个字节右移，最低位接到下一字节的最高位）
+        var halfN = new byte[32];
+        var carry = 0;
+        for (var i = 0; i < 32; i++)
+        {
+            halfN[i] = (byte)((P256OrderN[i] >> 1) | carry);
+            carry = (P256OrderN[i] & 1) << 7;
+        }
+        if (CompareBigEndian(s, halfN) <= 0) return signature;
+
+        // s' = n - s
+        var flipped = new byte[32];
+        var borrow = 0;
+        for (var i = 31; i >= 0; i--)
+        {
+            var v = P256OrderN[i] - s[i] - borrow;
+            borrow = v < 0 ? 1 : 0;
+            flipped[i] = (byte)(v & 0xFF);
+        }
+
+        var result = new byte[64];
+        Buffer.BlockCopy(r, 0, result, 0, 32);
+        Buffer.BlockCopy(flipped, 0, result, 32, 32);
+        return result;
+    }
+
+    private static int CompareBigEndian(byte[] a, byte[] b)
+    {
+        for (var i = 0; i < a.Length && i < b.Length; i++)
+        {
+            if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+        }
+        return a.Length.CompareTo(b.Length);
     }
 
     public string SignAnchorChallenge(string nonce)
@@ -237,7 +324,8 @@ public sealed class NodeIdentityStore
         int maxSkewSeconds = 300,
         string? nonce = null,
         string? targetHost = null,
-        string? bodySha256 = null)
+        string? bodySha256 = null,
+        bool requireV2 = false)
     {
         try
         {
@@ -245,10 +333,21 @@ public sealed class NodeIdentityStore
             var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             if (Math.Abs(now - ts) > maxSkewSeconds) return false;
 
+            // P0-2：Base64 里夹空白字符（换行/Tab/空格）也照样能解码，同一串签名字节可以有无数种写法，
+            // 足以让按签名串去重的重放缓存失效。签名头必须是「干净」的 Base64，含任何空白直接拒。
+            if (string.IsNullOrWhiteSpace(signatureBase64)) return false;
+            if (signatureBase64.Any(char.IsWhiteSpace)) return false;
+
             using var ecdsa = ECDsa.Create();
             ecdsa.ImportFromPem(publicKeyPem);
             var sig = Convert.FromBase64String(signatureBase64);
             // 带 nonce 的是 v2 格式（绑定目标主机与请求体哈希）；否则是旧格式，兼容老客户端。
+            // requireV2（管理类接口）：不认旧格式——旧格式不绑定请求体哈希，改包重放无从发现。
+            if (requireV2)
+            {
+                if (string.IsNullOrWhiteSpace(nonce)) return false;
+                if (string.IsNullOrWhiteSpace(targetHost)) return false;
+            }
             var canonical = string.IsNullOrWhiteSpace(nonce)
                 ? $"{method.ToUpperInvariant()}|{pathAndQuery}|{deviceId}|{tsText}"
                 : $"landoc-req2|{method.ToUpperInvariant()}|{pathAndQuery}|{deviceId}|{tsText}|{nonce.Trim()}|{(targetHost ?? "").Trim().ToLowerInvariant()}|{(string.IsNullOrWhiteSpace(bodySha256) ? "" : bodySha256.Trim().ToLowerInvariant())}";
@@ -402,7 +501,7 @@ public sealed class IntranetFenceService : IDisposable
         {
             if (string.Equals(_httpPinnedFor, pinned, StringComparison.Ordinal)) return _http;
             _http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(2.0), maxConnectionsPerServer: 4,
-                allowAutoRedirect: true, pinnedCertSha256: pinned);
+                allowAutoRedirect: false, pinnedCertSha256: pinned, pinScopePolicy: _ => true);
             _httpPinnedFor = pinned;
             return _http;
         }
@@ -1006,7 +1105,8 @@ public sealed class PeerAuthService
                     if (!string.IsNullOrWhiteSpace(nonce) && !IsSignatureTargetSelf(declaredTarget))
                         return Deny(401, "signature target mismatch");
 
-                    if (!NodeIdentityStore.TryConsumeSeenRequest(devId, sig))
+                    // 重放保护：v2 请求按 (设备, nonce) 去重；旧格式按低 S 规范化签名去重（P0-2）
+                    if (!NodeIdentityStore.TryConsumeSeenRequest(devId, sig, nonce: nonce))
                         return Deny(401, "replay detected");
 
                     bound.LastIp = ip;
@@ -1060,7 +1160,11 @@ public sealed class PeerAuthService
         if (string.Equals(decl, self, StringComparison.Ordinal)) return true;
         if (!TrySplitHostPort(decl, out var declHost, out var declPort) || !TrySplitHostPort(self, out _, out var selfPort))
             return false;
+        // 端口必须一致（库主监听端口写在本机配置里，客户端没有可乘之机）
         if (declPort != selfPort) return false;
+        // 声明的是域名（如 hub.example）时不能丢进只认 IP 的 IsLoopbackOrLocal —— 那样永远对不上，
+        // 反而把诚实客户端全拦了。域名一律放行，靠签名本身与端口绑定保底（P1-4）。
+        if (!System.Net.IPAddress.TryParse(declHost.Trim('[', ']'), out _)) return true;
         return NetworkUtils.IsLoopbackOrLocal(declHost);
     }
 

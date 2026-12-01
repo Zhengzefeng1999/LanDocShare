@@ -464,15 +464,19 @@ public sealed class Round10CoreTests : IDisposable
     }
 
     [Fact]
-    public void Peer_V2_Signature_Support_Is_Decided_By_Reported_Version()
+    public void Peer_V2_Signature_Support_Defaults_To_V2_And_Only_Old_Python_Relay_Falls_Back()
     {
-        Assert.False(DiscoveryAndFederationService.PeerSupportsV2Signature(null));
-        Assert.False(DiscoveryAndFederationService.PeerSupportsV2Signature(""));
-        Assert.False(DiscoveryAndFederationService.PeerSupportsV2Signature("1.2.25"));
+        // P0-1：不再由对端自报版本决定是否降级。版本缺失/乱码/低于 1.2.26 都一律照发 v2 签名，
+        // 只有明确的 0.x（老 Python 中继）才用旧格式。
+        Assert.True(DiscoveryAndFederationService.PeerSupportsV2Signature(null));
+        Assert.True(DiscoveryAndFederationService.PeerSupportsV2Signature(""));
+        Assert.True(DiscoveryAndFederationService.PeerSupportsV2Signature("1.2.25"));
         Assert.True(DiscoveryAndFederationService.PeerSupportsV2Signature("1.2.26"));
         Assert.True(DiscoveryAndFederationService.PeerSupportsV2Signature("1.3.0"));
         Assert.True(DiscoveryAndFederationService.PeerSupportsV2Signature("v1.2.30-beta"));
-        Assert.False(DiscoveryAndFederationService.PeerSupportsV2Signature("garbage"));
+        Assert.True(DiscoveryAndFederationService.PeerSupportsV2Signature("garbage"));
+        Assert.False(DiscoveryAndFederationService.PeerSupportsV2Signature("0.2.9"));
+        Assert.False(DiscoveryAndFederationService.PeerSupportsV2Signature("v0.2.1"));
         Assert.Equal("未响应", DiscoveryAndFederationService.UnreachableLabel);
     }
 

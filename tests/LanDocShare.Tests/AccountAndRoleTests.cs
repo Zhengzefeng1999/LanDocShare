@@ -455,6 +455,10 @@ public sealed class AccountAndRoleTests : IDisposable
         var peerHubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "r2_peer_hub_id"));
         var store = new RegistryHubStore(Path.Combine(_root, "r2_hub"), hubId);
         store.EnsureBootstrapAdmin("郑泽锋", "规划院", "10.91.1.206", hubId);
+        // P1-3：中心花名册接口的本机路径要求「严格回环 + 本机管理员令牌」。
+        // 本用例的运行时宿主在中心同一台机器的回环上（不带中心管理令牌），按远端成员路径鉴权，
+        // 因此把回环登记成库主的固定 IP，等价于生产里「中心机自己也是花名册成员」。
+        Assert.True(store.UpsertUser("郑泽锋", "规划院", UserRole.SuperAdmin, ["10.91.1.206", "127.0.0.1"], actorRole: UserRole.SuperAdmin).Ok);
 
         var cfg = new WorkspaceConfig
         {

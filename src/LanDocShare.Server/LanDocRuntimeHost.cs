@@ -72,8 +72,10 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
         lock (_hubSyncHttpLock)
         {
             if (string.Equals(_hubSyncPinnedFor, pinned, StringComparison.Ordinal)) return _hubSyncHttp;
+            // P1-2：这是中心同步专用客户端。pinScopePolicy 必须对所有主机生效 ——
+            // TLS 回调只拿得到主机名（没有端口），按 authority 带端口比对在非 443 端口下永远对不上。
             _hubSyncHttp = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(4),
-                allowAutoRedirect: false, pinnedCertSha256: pinned);
+                allowAutoRedirect: false, pinnedCertSha256: pinned, pinScopePolicy: _ => true);
             _hubSyncPinnedFor = pinned;
             return _hubSyncHttp;
         }
@@ -258,7 +260,7 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             getSharedDocs: GetSharedDocCount);
 
         var hubStateDir = Path.Combine(_appDataDir, "hub");
-        HubStore = new RegistryHubStore(hubStateDir, Identity);
+        HubStore = new RegistryHubStore(hubStateDir, Identity, () => Config);
         Updater = new UpdateService(() => Config, () => Config.EnableHubServer ? HubStore.Identity : null, () => RequestShutdownForUpdate?.Invoke());
 
         Federation.HubRosterVersionObserved += ver =>

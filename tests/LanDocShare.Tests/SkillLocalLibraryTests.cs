@@ -26,12 +26,18 @@ public sealed class SkillLocalLibraryTests : IDisposable
     private readonly HttpListener _listener = new();
     private int _port;
     private bool _started;
+    private Task? _loop;
 
     public SkillLocalLibraryTests() => Directory.CreateDirectory(_root);
 
     public void Dispose()
     {
-        try { if (_started) _listener.Stop(); } catch { }
+        // 顺序很重要：先停监听（会让 GetContextAsync 抛出），再等接收循环自己收尾——
+        // 否则这个异常会从线程池逸出，被 xUnit 记成别的测试失败（全量并行时偶发）
+        _started = false;
+        try { if (_listener.IsListening) _listener.Stop(); } catch { }
+        try { _loop?.Wait(TimeSpan.FromSeconds(5)); } catch { }
+        try { _loop?.Dispose(); } catch { }
         try { _listener.Close(); } catch { }
         try { Directory.Delete(_root, recursive: true); } catch { }
     }
@@ -76,8 +82,10 @@ public sealed class SkillLocalLibraryTests : IDisposable
             catch (HttpListenerException) { /* 端口占用，换一个 */ }
         }
         Assert.True(_started, "假的本机节点没能监听");
-        _ = Task.Run(async () =>
+        _loop = Task.Run(async () =>
         {
+            try
+            {
             while (_started)
             {
                 HttpListenerContext ctx;
@@ -127,6 +135,8 @@ public sealed class SkillLocalLibraryTests : IDisposable
                     catch { }
                 });
             }
+            }
+            catch { }                                     // 停监听时的 ObjectDisposedException 之类：到此为止，不外逸
         });
     }
 

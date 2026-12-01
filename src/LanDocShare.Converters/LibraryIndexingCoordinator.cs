@@ -85,6 +85,10 @@ public sealed class LibraryIndexingCoordinator : IDisposable
     private volatile bool _sourceDirty;
     // 每个库最近一次「一轮处理结束」的时刻。卡片上的「立即更新」点下去之后，界面等的就是它变新。
     private readonly ConcurrentDictionary<string, long> _scanDone = new(StringComparer.Ordinal);
+    // 运行中新建（或换了来源）的挂载库：还没同步过一次，要等下一轮主循环来同步。
+    // 不记下来的话它哪条同步条件都不占（程序早就启动过了、没人点扫描、新目录上的监听器还没收到事件），
+    // 卡片就一直 0 篇、「等待校验来源」（2026-12-01 笔记本真机实测：普通成员第一次用「挂载已有知识库」）。
+    private readonly ConcurrentDictionary<string, byte> _mountNeedsFirstSync = new(StringComparer.Ordinal);
     /// <summary>被单独点「重试」的库：下一轮只对它们跑一遍（非强制），不牵连别的库。</summary>
     private readonly ConcurrentDictionary<string, byte> _pendingRetryLibs = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>本轮扫描因为 Office 卡住而提前结束的原因（worker 循环用它改写「已完成」的提示，避免误报「已是最新」）。</summary>
@@ -121,6 +125,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             foreach (var staleId in _indices.Keys.Where(k => !activeIds.Contains(k)))
             {
                 if (_indices.TryRemove(staleId, out var oldIdx)) oldIdx.Dispose();
+                _mountNeedsFirstSync.TryRemove(staleId, out _);
                 _progress.TryRemove(staleId, out _);
             }
             foreach (var staleId in _unavailable.Keys.Where(k => !activeIds.Contains(k)).ToList())
@@ -157,6 +162,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                 }
                 _unavailable.TryRemove(lib.Id, out _);
                 _indices[lib.Id] = index!;
+                if (lib.Mode == LibraryMode.MountedIndex) _mountNeedsFirstSync[lib.Id] = 1;   // 新建或换了来源：等下一轮同步
                 RefreshSnapshotForLibrary(index!);
             }
 
@@ -712,7 +718,8 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                     // 被点名的挂载库（卡片上的「立即更新」）也要进这个循环——循环体里本来就只处理被点名的那些。
                     // 此前漏了这一条：首次同步之后点「立即更新」，挂载库根本不会被同步，点名还一直挂着，
                     // 顺带让下一次全量扫描漏掉其它挂载库（2026-12-01 第三方审查 A3）。
-                    bool runMountPass = forced || !_mountSyncedOnce || mountDirty || directed;
+                    bool mountNeedsFirst = !_mountNeedsFirstSync.IsEmpty;
+                    bool runMountPass = forced || !_mountSyncedOnce || mountDirty || directed || mountNeedsFirst;
                     _abortCts?.Dispose();
                     _abortCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     var mountToken = _abortCts.Token;
@@ -721,7 +728,8 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                         if (_abortCurrentRun || ct.IsCancellationRequested) break;
                         if (idx.Profile.Mode != LibraryMode.MountedIndex) continue;
                         // 定向扫描（某张卡片的「立即更新」/ 某条失败的重试）：没点名的挂载库完全不动
-                        if (directed && !_pendingRetryLibs.ContainsKey(idx.Profile.Id)) continue;
+                        if (directed && !_pendingRetryLibs.ContainsKey(idx.Profile.Id) &&
+                            !_mountNeedsFirstSync.ContainsKey(idx.Profile.Id)) continue;      // 新建的那一个不受「点名」限制
                         try
                         {
                         // 默认 5 分钟节流（只看 index.db 的 100 字节头）：显式扫描或监听到变动时才不受节流。
@@ -762,6 +770,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                         {
                             // 不管这一轮怎么结束的（同步完、被停止、抛了别的异常），都告诉界面「处理结束了」
                             _scanDone[idx.Profile.Id] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                            _mountNeedsFirstSync.TryRemove(idx.Profile.Id, out _);
                         }
                         RefreshSnapshotForLibrary(idx);
                         StateChanged?.Invoke();

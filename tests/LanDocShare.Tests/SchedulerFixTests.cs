@@ -339,4 +339,35 @@ public sealed class SchedulerFixTests : IDisposable
         WaitUntil(() => Tick() > tickBefore, 15000, "机器忙时用户点的更新也要马上处理");
         WaitUntil(() => !pending.ContainsKey("s"), 5000, "点名被消费");
     }
+
+    // ------------------------------------------------------------------ 运行中新建的挂载库要能自己完成首次同步
+
+    [Fact]
+    public void Mounted_Library_Created_At_Runtime_Gets_Its_First_Sync_Without_Pressing_Scan()
+    {
+        // 2026-12-01 真机实测（笔记本，普通成员第一次用「挂载已有知识库」）：挂载成功，但卡片一直 0 篇、状态停在「等待校验来源」。
+        // 原因：11-30 把挂载库从「每 30 秒无条件同步」改成只在「显式扫描 / 启动后首次 / 有变动 / 被点名」时同步之后，
+        // 运行中新建的挂载库哪一条都不占——程序早就启动过了，也没人点扫描，新目录上的监听器还没收到过事件。
+        var mdDir = Directory.CreateDirectory(Path.Combine(_root, "mounted-later")).FullName;
+        File.WriteAllText(Path.Combine(mdDir, "a.md"), "# 甲" + Environment.NewLine + Environment.NewLine + "正文甲。");
+        var cfg = BaseConfig;
+        cfg.Libraries = [];                                   // 启动时一个库都没有
+        using var coord = new LibraryIndexingCoordinator(() => cfg);
+        coord.IsUserIdleOverrideForTests = () => true;
+        coord.Start();
+        Thread.Sleep(1500);                                   // 让后台先空转几轮：确保不是「启动后首次」那条路救的
+
+        cfg.Libraries =
+        [
+            new LibraryProfile
+            {
+                Id = "m2", Name = "后来挂载的库", Mode = LibraryMode.MountedIndex, DataDir = Path.Combine(_root, "d2"),
+                MountedIndexDbPath = "", MountedMarkdownDir = mdDir, Scope = ShareScope.LocalOnly
+            }
+        ];
+        coord.ReloadLibraries();                              // 等于「保存配置」之后程序做的事
+        // 不点「立即扫描更新」、不点卡片「立即更新」——只等
+        WaitUntil(() => coord.GetWorkspaceSummary().TotalVisibleDocs >= 1, 20000, "运行中新建的挂载库自己完成首次同步");
+        Assert.Equal(1, coord.GetAllLibraryStates().First(x => x.Profile.Id == "m2").Progress.VisibleDocs);
+    }
 }

@@ -220,7 +220,7 @@ public static class NetworkUtils
         foreach (var part in normalized.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             if (!TryParseCidr(part, out var net, out var len))
-                return ([], $"“{part}” 不是合法的 IP 或网段（示例：10.91.0.0/16 或 10.91.1.23）");
+                return ([], $"“{part}” 不是合法的 IP 或网段（示例：10.0.0.0/16 或 10.0.0.23）");
             list.Add($"{net}/{len}");
         }
         return (list, null);

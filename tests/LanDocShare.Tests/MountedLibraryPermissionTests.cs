@@ -40,7 +40,7 @@ public sealed class MountedLibraryPermissionTests : IDisposable
             OwnerName = "普通成员",
             Department = "测试所",
             // 配了中心地址、又没有有效会话 → 角色是普通成员（IsCurrentUserAdmin = false）
-            RegistryUrl = "https://10.91.1.206:8769",
+            RegistryUrl = "https://10.91.249.206:8769",
             BackupRegistryUrls = [],
             EnableHubServer = false,
             EnableLanDiscovery = false,

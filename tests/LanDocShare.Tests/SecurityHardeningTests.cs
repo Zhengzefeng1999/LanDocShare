@@ -54,7 +54,7 @@ public sealed class SecurityHardeningTests : IDisposable
         Directory.CreateDirectory(_root);
         var hubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "hub_id"));
         var store = new RegistryHubStore(Path.Combine(_root, "hub_state"), hubId);
-        store.EnsureBootstrapAdmin("郑泽锋", "规划院", "10.91.1.206", hubId);
+        store.EnsureBootstrapAdmin("张三", "规划院", "10.91.249.206", hubId);
 
         // 无签名、无令牌的 loopback 请求（模拟中心前面挂了反向代理后的外部访客）
         Assert.Null(store.GetRequestActorRole("127.0.0.1", "GET", "/api/v2/hub/users", new Dictionary<string, string>()));
@@ -74,10 +74,10 @@ public sealed class SecurityHardeningTests : IDisposable
         Directory.CreateDirectory(_root);
         var hubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "hub_id2"));
         var store = new RegistryHubStore(Path.Combine(_root, "hub_state2"), hubId);
-        store.EnsureBootstrapAdmin("郑泽锋", "规划院", "10.91.1.206", hubId);
+        store.EnsureBootstrapAdmin("张三", "规划院", "10.91.249.206", hubId);
 
         // 同网段 ARP 欺骗冒用管理员固定 IP：没有设备签名就一律不给管理权限
-        Assert.Null(store.GetRequestActorRole("10.91.1.206", "POST", "/api/v2/hub/users/upsert", new Dictionary<string, string>()));
+        Assert.Null(store.GetRequestActorRole("10.91.249.206", "POST", "/api/v2/hub/users/upsert", new Dictionary<string, string>()));
     }
 
     [Fact]
@@ -86,12 +86,12 @@ public sealed class SecurityHardeningTests : IDisposable
         Directory.CreateDirectory(_root);
         var hubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "hub_id3"));
         var store = new RegistryHubStore(Path.Combine(_root, "hub_state3"), hubId);
-        store.EnsureBootstrapAdmin("郑泽锋", "规划院", "10.91.1.206", hubId);
+        store.EnsureBootstrapAdmin("张三", "规划院", "10.91.249.206", hubId);
 
         // 把一台「管理员个人设备」绑进去
         var adminDev = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "admin_dev"));
-        Assert.True(store.UpsertUser("郑泽锋", "规划院", UserRole.Admin, ["10.91.1.206"], true, UserRole.SuperAdmin).Ok);
-        var user = store.ListUsers().First(u => u.Username == "郑泽锋");
+        Assert.True(store.UpsertUser("张三", "规划院", UserRole.Admin, ["10.91.249.206"], true, UserRole.SuperAdmin).Ok);
+        var user = store.ListUsers().First(u => u.Username == "张三");
         user.BoundDevices.Add(new BoundDevice
         {
             DeviceId = adminDev.DeviceId,
@@ -120,13 +120,13 @@ public sealed class SecurityHardeningTests : IDisposable
         Directory.CreateDirectory(_root);
         var hubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "hub_id_login"));
         var store = new RegistryHubStore(Path.Combine(_root, "hub_state_login"), hubId);
-        store.EnsureBootstrapAdmin("郑泽锋", "规划院", "10.91.1.206", hubId);
+        store.EnsureBootstrapAdmin("张三", "规划院", "10.91.249.206", hubId);
 
         var dev = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "login_dev"));
         // 反向代理场景：外部访客来源都是 loopback，但没有本机令牌、也没有已绑定设备
         var (ok, _, err, _) = store.AuthenticateUser(
-            "127.0.0.1", "郑泽锋", dev.DeviceId, dev.PublicKeyPem, "外部访客", "",
-            null, "POST", "/api/v2/auth/login", "https://10.91.1.206:8769");
+            "127.0.0.1", "张三", dev.DeviceId, dev.PublicKeyPem, "外部访客", "",
+            null, "POST", "/api/v2/auth/login", "https://10.91.249.206:8769");
 
         Assert.False(ok);
         Assert.False(string.IsNullOrWhiteSpace(err)); // 无令牌的 loopback 登录必须被拒
@@ -138,15 +138,15 @@ public sealed class SecurityHardeningTests : IDisposable
         Directory.CreateDirectory(_root);
         var hubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "hub_id_login2"));
         var store = new RegistryHubStore(Path.Combine(_root, "hub_state_login2"), hubId);
-        store.EnsureBootstrapAdmin("郑泽锋", "规划院", "10.91.1.206", hubId);
+        store.EnsureBootstrapAdmin("张三", "规划院", "10.91.249.206", hubId);
 
         var dev = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "login_dev2"));
-        var headers = dev.SignOutboundHeaders("POST", "/api/v2/auth/login", "郑泽锋");
+        var headers = dev.SignOutboundHeaders("POST", "/api/v2/auth/login", "张三");
         headers["X-LanDoc-Admin"] = hubId.LocalAdminToken;
 
         var (ok, _, _, session) = store.AuthenticateUser(
-            "127.0.0.1", "郑泽锋", dev.DeviceId, dev.PublicKeyPem, "本机工作台", "",
-            headers, "POST", "/api/v2/auth/login", "https://10.91.1.206:8769");
+            "127.0.0.1", "张三", dev.DeviceId, dev.PublicKeyPem, "本机工作台", "",
+            headers, "POST", "/api/v2/auth/login", "https://10.91.249.206:8769");
 
         Assert.True(ok);
         Assert.Equal("LocalHubBootstrap", session!.AuthMode);
@@ -157,7 +157,7 @@ public sealed class SecurityHardeningTests : IDisposable
     {
         Directory.CreateDirectory(_root);
         var path = Path.Combine(_root, "ws.json");
-        var old = new WorkspaceConfig { OwnerName = "老用户", RegistryUrl = "http://10.91.1.206:8769" };
+        var old = new WorkspaceConfig { OwnerName = "老用户", RegistryUrl = "http://10.91.249.206:8769" };
         old.Fence.PinnedHubPublicKeyPem = "legacy-key";
         old.Save(path);
 

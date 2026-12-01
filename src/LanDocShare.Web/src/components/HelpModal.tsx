@@ -317,7 +317,7 @@ export const HelpModal: React.FC<Props> = ({ open, isAdmin, isSuperAdmin, onClos
                   <div className="rounded-xl border border-slate-200/90 p-4 dark:border-zinc-800">
                     <div className="font-semibold text-slate-900 dark:text-zinc-100">多中心协同与旧版兼容</div>
                     <p className="mt-1">
-                      在「内网围栏与设置」中开启本机登记中心后，如需与另一个管理员中心互联，可在「协同 / 备用登记中心地址」填入对方中心地址（如 <code>http://10.91.1.206:8769</code>），系统会自动双向同步全院账号并桥接对方的在线库。
+                      在「内网围栏与设置」中开启本机登记中心后，如需与另一个管理员中心互联，可在「协同 / 备用登记中心地址」填入对方中心地址（如 <code>https://10.0.0.10:8769</code>），系统会自动双向同步全院账号并桥接对方的在线库。
                     </p>
                   </div>
                 </div>

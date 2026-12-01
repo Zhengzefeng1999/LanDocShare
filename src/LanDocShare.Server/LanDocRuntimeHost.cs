@@ -99,7 +99,13 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
         }
     }
 
-    public bool IsCurrentUserAdmin => CurrentUserRole is UserRole.Admin or UserRole.SuperAdmin;
+    /// <summary>
+    /// 测试注入：强制当前用户是否算管理员（null = 按真实会话/配置判定）。
+    /// 只用于回归「非管理员的库主」这条脱敏/分层分支——真实环境里那个状态由中心签发的会话角色决定。
+    /// </summary>
+    public bool? CurrentUserAdminOverrideForTest { get; set; }
+
+    public bool IsCurrentUserAdmin => CurrentUserAdminOverrideForTest ?? (CurrentUserRole is UserRole.Admin or UserRole.SuperAdmin);
     public bool IsCurrentUserSuperAdmin => IsCurrentUserAdmin;
 
     public bool ClampMemberShareScopes()
@@ -172,6 +178,7 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             Config.AccountSession = session;
             if (!string.IsNullOrWhiteSpace(session.Username))
                 Config.OwnerName = session.Username.Trim();
+            HubStore.SelfOwnerName = Config.OwnerName ?? "";
             if (!string.IsNullOrWhiteSpace(session.Department))
                 Config.Department = session.Department.Trim();
             ClampMemberShareScopes();
@@ -260,7 +267,7 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             getSharedDocs: GetSharedDocCount);
 
         var hubStateDir = Path.Combine(_appDataDir, "hub");
-        HubStore = new RegistryHubStore(hubStateDir, Identity, () => Config);
+        HubStore = new RegistryHubStore(hubStateDir, Identity, () => Config) { SelfOwnerName = Config.OwnerName ?? "" };
         Updater = new UpdateService(() => Config, () => Config.EnableHubServer ? HubStore.Identity : null, () => RequestShutdownForUpdate?.Invoke());
 
         Federation.HubRosterVersionObserved += ver =>
@@ -305,6 +312,16 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
         lock (_deptRosterLock) return _deptRoster;
     }
 
+    /// <summary>
+    /// 直接替换内存里的部门花名册（测试/离线导入用）。
+    /// 生产路径仍然只走中心签名同步（SyncDepartmentRosterAsync + 验签）。
+    /// </summary>
+    public void ApplyDepartmentRosterForTest(DepartmentRosterSnapshot snapshot)
+    {
+        lock (_deptRosterLock) _deptRoster = snapshot;
+        RuntimeStatusChanged?.Invoke();
+    }
+
     public IReadOnlyList<AuthorizedPeer> GetDepartmentAuthorizedPeers()
     {
         var snap = GetDepartmentRosterSnapshot();
@@ -327,6 +344,9 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             {
                 Name = m.Username,
                 Department = m.Department,
+                // 第二批 P1-9：角色跟着花名册一起下发到库端，库端才能区分「普通成员」与「管理员」；
+                // 老中心不下发 Role → 反序列化默认 Member（最小权限）
+                Role = m.Role,
                 StaticIps = m.StaticIps.ToList(),
                 BoundDevices = devices
             };
@@ -524,6 +544,8 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
         {
             var url = GetShareUrl();
             if (string.IsNullOrWhiteSpace(url)) return;
+            // 第二批 P1-9：优先写用户数据目录（纯 Skill 通道会去 %LOCALAPPDATA%\LanDocShare 读真实回环端口）；
+            // 安装目录那份保留，给更新脚本继续用（旧路径不变，避免破坏既有部署）。
             var path = Path.Combine(AppContext.BaseDirectory, ".landoc-ready");
             var json = System.Text.Json.JsonSerializer.Serialize(new
             {
@@ -531,10 +553,21 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                 // 更新脚本据此确认「就绪提示确实来自本次启动的进程」（复审第七轮 #1）
                 pid = Environment.ProcessId,
                 url,
+                // 第二批 P1-9：纯 Skill 通道要「本机真实回环 HTTP 端口」才能走本机联邦检索。
+                // HTTPS 共享模式会顺延出独立的回环 HTTP 端口，所以这里两个都写清楚。
+                localPort = LocalListeningPort > 0 ? LocalListeningPort : ListeningPort,
+                localUrl = $"http://127.0.0.1:{(LocalListeningPort > 0 ? LocalListeningPort : ListeningPort)}",
+                ownerName = Config.OwnerName ?? "",
                 hubUrl = ActiveHubPort is { } hp ? $"{(HubUsesHttps ? "https" : "http")}://127.0.0.1:{hp}" : "",
                 at = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
             });
             File.WriteAllText(path, json, new System.Text.UTF8Encoding(false));
+            try
+            {
+                Directory.CreateDirectory(_appDataDir);
+                File.WriteAllText(Path.Combine(_appDataDir, ".landoc-ready"), json, new System.Text.UTF8Encoding(false));
+            }
+            catch { }
         }
         catch { }
     }

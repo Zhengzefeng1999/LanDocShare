@@ -25,7 +25,7 @@ public class Round10BaseTests
         Assert.True(NetworkUtils.IsLoopback("127.0.0.2"));
         Assert.True(NetworkUtils.IsLoopback("::1"));
         Assert.False(NetworkUtils.IsLoopback("0.0.0.0"));
-        Assert.False(NetworkUtils.IsLoopback("10.91.1.206"));
+        Assert.False(NetworkUtils.IsLoopback("10.91.249.206"));
         Assert.False(NetworkUtils.IsLoopback("::"));
         Assert.False(NetworkUtils.IsLoopback(""));
         Assert.False(NetworkUtils.IsLoopback(null));
@@ -36,18 +36,18 @@ public class Round10BaseTests
     {
         var id = NewIdentity();
         var bodySha = NodeIdentityStore.Sha256Hex("{\"role\":\"Admin\"}");
-        var h = id.SignOutboundHeaders("POST", "/api/v2/hub/users/upsert", "甲", "10.91.1.1:8769", bodySha);
+        var h = id.SignOutboundHeaders("POST", "/api/v2/hub/users/upsert", "甲", "10.91.249.1:8769", bodySha);
         Assert.True(h.ContainsKey("X-LanDoc-Nonce"));
-        Assert.Equal("10.91.1.1:8769", h["X-LanDoc-Target"]);
+        Assert.Equal("10.91.249.1:8769", h["X-LanDoc-Target"]);
         Assert.True(NodeIdentityStore.VerifyRequestSignature(id.PublicKeyPem, "POST", "/api/v2/hub/users/upsert",
-            id.DeviceId, h["X-LanDoc-Ts"], h["X-LanDoc-Sig"], 300, h["X-LanDoc-Nonce"], "10.91.1.1:8769", bodySha));
+            id.DeviceId, h["X-LanDoc-Ts"], h["X-LanDoc-Sig"], 300, h["X-LanDoc-Nonce"], "10.91.249.1:8769", bodySha));
 
         // 换目标主机（搬到别的库重放）→ 拒
         Assert.False(NodeIdentityStore.VerifyRequestSignature(id.PublicKeyPem, "POST", "/api/v2/hub/users/upsert",
-            id.DeviceId, h["X-LanDoc-Ts"], h["X-LanDoc-Sig"], 300, h["X-LanDoc-Nonce"], "10.91.1.2:8769", bodySha));
+            id.DeviceId, h["X-LanDoc-Ts"], h["X-LanDoc-Sig"], 300, h["X-LanDoc-Nonce"], "10.91.249.2:8769", bodySha));
         // 改请求体 → 拒
         Assert.False(NodeIdentityStore.VerifyRequestSignature(id.PublicKeyPem, "POST", "/api/v2/hub/users/upsert",
-            id.DeviceId, h["X-LanDoc-Ts"], h["X-LanDoc-Sig"], 300, h["X-LanDoc-Nonce"], "10.91.1.1:8769",
+            id.DeviceId, h["X-LanDoc-Ts"], h["X-LanDoc-Sig"], 300, h["X-LanDoc-Nonce"], "10.91.249.1:8769",
             NodeIdentityStore.Sha256Hex("{\"role\":\"Member\"}")));
         // 两种格式不能互相冒充
         Assert.False(NodeIdentityStore.VerifyRequestSignature(id.PublicKeyPem, "POST", "/api/v2/hub/users/upsert",

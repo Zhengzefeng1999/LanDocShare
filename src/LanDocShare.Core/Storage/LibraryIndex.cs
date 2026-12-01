@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using LanDocShare.Core.Models;
+using LanDocShare.Core.Security;
 using Microsoft.Data.Sqlite;
 
 namespace LanDocShare.Core.Storage;
@@ -2711,6 +2712,98 @@ public sealed class LibraryIndex : IDisposable
     {
         var parts = (raw ?? "").Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
         return string.Join("/", parts.Where(p => p != "." && p != ".."));
+    }
+
+    // =====================================================================
+    // 不透明文档句柄 doc_ref（第二批 P1-9 / 目录分层）
+    // 背景：普通成员查同事库时不许看到目录结构，但「同名文件在不同目录」靠纯文件名区分不了，
+    // 取表也必须有稳定的定位。所以对外只给 doc_ref = SHA256("docref|" + rel_path 小写)[..16]，
+    // 反查在本机完成：绝不把目录名、绝对路径回传给调用方。
+    // =====================================================================
+
+    public const string DocRefPrefix = "docref|";
+    public const int DocRefLength = 16;
+
+    /// <summary>由库内相对路径推导不透明句柄（稳定、不可逆、不含目录信息）。</summary>
+    public static string MakeDocRef(string relPath)
+    {
+        var key = DocRefPrefix + (relPath ?? "").Replace('\\', '/').Trim().ToLowerInvariant();
+        return NodeIdentityStore.Sha256Hex(key)[..DocRefLength];
+    }
+
+    private readonly object _docRefCacheLock = new();
+    private Dictionary<string, string>? _docRefCache;
+    private long _docRefCacheVersion = -1;
+
+    /// <summary>
+    /// 反查 doc_ref → rel_path。命中返回库内相对路径（含 .md 后缀），未命中返回 null。
+    /// 映射按检索版本缓存：只在库变更后重建一次，不会成为每条请求的 O(n) 扫描。
+    /// </summary>
+    public string? ResolveDocRef(string docRef)
+    {
+        var wanted = (docRef ?? "").Trim().ToLowerInvariant();
+        if (wanted.Length != DocRefLength || !wanted.All(Uri.IsHexDigit)) return null;
+        if (!CanReadDocuments) return null;
+
+        var version = Interlocked.Read(ref _searchVersion);
+        Dictionary<string, string>? cache;
+        lock (_docRefCacheLock)
+        {
+            if (_docRefCache is null || _docRefCacheVersion != version)
+            {
+                _docRefCache = BuildDocRefMap(out var duplicate);
+                _docRefCacheVersion = version;
+            }
+            cache = _docRefCache;
+        }
+        return cache is not null && cache.TryGetValue(wanted, out var rel) ? rel : null;
+    }
+
+    private Dictionary<string, string> BuildDocRefMap(out bool duplicate)
+    {
+        duplicate = false;
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (!CanReadDocuments) return map;
+        try
+        {
+            using var conn = OpenPrimaryConnection(readOnly: true);
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT rel_path FROM documents";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var rel = r.GetString(0);
+                var key = MakeDocRef(rel);
+                if (!map.TryAdd(key, rel)) duplicate = true;   // 哈希前缀碰?概率极低；碰了也只后果是取不到（fail-closed）
+            }
+        }
+        catch
+        {
+            // 映射建不起来时宁可拿不到表，也不回退成「按纯文件名猜」
+        }
+        return map;
+    }
+
+    /// <summary>当前库内是否存在该 rel_path（取表前做一次存在性确认，避免拿 doc_ref 探测不存在的路径）。</summary>
+    public bool HasDocument(string relPath, bool includeWithdrawn = false)
+    {
+        if (!CanReadDocuments) return false;
+        var clean = NormalizeRelPath(relPath);
+        if (clean.Length == 0) return false;
+        try
+        {
+            using var conn = OpenPrimaryConnection(readOnly: true);
+            var cols = GetColumns(conn, "documents");
+            var cond = (!includeWithdrawn && cols.Contains("withdrawn")) ? "rel_path = $r AND withdrawn = 0" : "rel_path = $r";
+            var hit = ExecuteScalar(conn, $"SELECT rel_path FROM documents WHERE {cond}", ("$r", clean)) as string;
+            if (hit is not null) return true;
+            return !clean.EndsWith(".md", StringComparison.OrdinalIgnoreCase) &&
+                   ExecuteScalar(conn, $"SELECT rel_path FROM documents WHERE {cond}", ("$r", clean + ".md")) is string;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public static string StripFrontmatter(string text)

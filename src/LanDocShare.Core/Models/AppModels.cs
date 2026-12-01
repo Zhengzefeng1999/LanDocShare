@@ -64,6 +64,13 @@ public sealed class DepartmentMemberAuth
 {
     public string Username { get; set; } = "";
     public string Department { get; set; } = "";
+
+    /// <summary>
+    /// 该成员在登记中心花名册里的角色（第二批 P1-9 / 目录分层）。
+    /// 老中心不下发这个字段 → 反序列化后是 Member（最小权限），不会被误升成管理员。
+    /// </summary>
+    public UserRole Role { get; set; } = UserRole.Member;
+
     public List<string> StaticIps { get; set; } = [];
     public List<BoundDevice> BoundDevices { get; set; } = [];
 }
@@ -247,15 +254,28 @@ public sealed class BoundDevice
     /// <summary>
     /// 这把设备钥匙是怎么绑上的：Activation = 6 位激活码；Admin = 管理员/本机工作台；
     /// StaticIp = 固定 IP 登录时顺手绑定（只给只读检索，不授予管理角色）；
+    /// SkillActivationCode = 纯 Skill 用户用 6 位激活码换来的只读检索凭据（第二批 P1-9）；
     /// Legacy = 旧数据（没有这个字段），来源不明但按可信处理，以兼容存量安装。
     /// </summary>
     public string BoundSource { get; set; } = "Legacy";
+
+    /// <summary>
+    /// 纯 Skill 只读凭据的 SHA-256 哈希（第二批 P1-9 单跳 HTTPS 代理）。
+    /// 服务端只保存哈希，明文令牌只在 /api/v2/hub/skill/bind 那一次响应里返回给客户端；
+    /// 以一条 BoundDevice 记在用户名下 → 现有「管理后台 → 撤销设备」即可一键吊销。
+    /// 空字符串表示这把设备不是 Skill 凭据（普通设备钥匙 / 浏览器令牌）。
+    /// </summary>
+    public string SkillTokenHash { get; set; } = "";
 }
 
 public sealed class AuthorizedPeer
 {
     public string Name { get; set; } = "";
     public string Department { get; set; } = "";
+
+    /// <summary>花名册里该成员的角色（第二批 P1-9）：仅当设备钥匙验签通过时才用于放宽目录分层。</summary>
+    public UserRole Role { get; set; } = UserRole.Member;
+
     public List<string> StaticIps { get; set; } = [];
     public List<BoundDevice> BoundDevices { get; set; } = [];
     public string LastActiveIp { get; set; } = "";

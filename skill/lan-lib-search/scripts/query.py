@@ -1,27 +1,36 @@
 #!/usr/bin/env python
-"""lan-lib-search：向院内所有在线资料库并发发一句话查询，合并后打印。
+"""lan-lib-search：查院里的共享资料库（只回片段与表格，绝不给原文）。
 
 只依赖标准库（设计 §8 / D6）：同事机器上不一定有第三方包，pip 也不一定通。
-用法：
-    python query.py libs                       # 列出在线库
-    python query.py search 马斯京根             # 对你开放的库一起查
-    python query.py search 马斯京根 --lib 陈鋆   # 只查某人的库
-    python query.py tables --lib 陈鋆 --path "2026年项目/xxx.docx.md"
-    python query.py whoami --set 陈鋆          # 登记自己的名字（可选）
-    python query.py search 乐平 --json          # 给程序读
 
-网络约定（设计 §7 / §8）：
-- 名单 = 本机自己的库 + 登记中心 GET /libraries 拿到的别人共享的库（缓存 24 h 备用）；带上
-  identity.txt 的姓名后，中心只返回"这个姓名/IP 有权限访问"的库。中心不通时用缓存 + 并发 /api/health 探活。
-- 本机自己的库（含"仅本机自用"）从不向中心登记，所以单独从本机取：读 %LOCALAPPDATA%\\LanDocShare 下的
-  workspace.json（库端口、库主姓名）与 node_identity.json（本机管理令牌），回环 + 令牌 = 库主视角。
-  没装 LanDocShare 的机器自动跳过，行为与以前一致。
-- 每库 GET /api/search?q=…&limit=8&name=…，单库超时按"这个库历来多快"单独定
-  （默认 1.2 s，连上不回的库压到 0.6 s，慢库放宽到 2 s），并发 32 路；
-  某个库超时不报错，只在脚注里说"在线 X/Y 个库返回结果"。
-- 合并：score 归一到各库最大值 × 库级权重（默认 1，可在 config.json 里按人调），
-  同一个库内保持原顺序；**同一份文档（标题+文件名+类型相同）只留排名最高的一条**，
-  其余位置折成"共 N 处"，取前 20。
+用法：
+    python query.py search 马斯京根                  # 先自己的库，再同事的库
+    python query.py search 马斯京根 --scope self     # 只查本机自己的库
+    python query.py search 马斯京根 --scope others   # 只查同事共享的库
+    python query.py search 马斯京根 --dir 2026年项目 # 只在本机自己的库里按子目录过滤
+    python query.py search 马斯京根 --lib 张三       # 只查某位同事的库
+    python query.py tables --doc <doc_ref>           # 按不透明句柄取表（推荐）
+    python query.py tables --lib 张三 --doc <doc_ref>
+    python query.py tables --path "某文档.docx.md"    # 兼容旧写法（仅本人/管理员可用）
+    python query.py bind --name 张三 --code 123456   # 办公 Wi-Fi：用 6 位激活码换只读凭据
+    python query.py libs                             # 看有哪些库在线（排障用）
+    python query.py whoami                           # 看脚本认到的是谁、怎么认的
+
+两条通道（自动选择，不用配置）：
+1) **本机装了 LanDocShare 且正在运行** → 走本机回环通道（127.0.0.1 上的窗口服务）。
+   自动继承本机登录身份、本机私有库（含「仅本机自用」）、ECDSA 签名与全部脱敏规则；
+   查到的自己库强制标记为「我的」。本机私有库可以带目录路径看。
+2) **本机没有 LanDocShare（纯 Skill 用户）** → 走登记中心的单跳只读代理
+   （/api/v2/hub/skill/whoami|libs|search|tables）。中心代你去问各同事库，
+   回给你的只有「库主人 + 纯文件名 + doc_ref」，**绝不下发任何同事的内网 IP/端口/目录**。
+   身份：单位办公有线固定 IP 自动认人（零输入）；办公 Wi-Fi 用 `bind` 换一把只读令牌。
+   老中心（不认识 /api/v2/hub/skill/*）会自动回退到旧的直连模式。
+
+隐私与安全约定：
+- 泛搜（不带 --lib）只告诉服务端查询词，库主看不到查询人；点名查询库主能看到姓名与查询词。
+- 所有请求都**绕过系统代理**（ProxyHandler({})）：Clash 之类的代理会劫持内网/回环请求并可能拿走令牌。
+- 本机管理令牌只会发往由本机 .landoc-ready / workspace.json 确认的 127.0.0.1:<port>，
+  绝不因为「中心名单里某条写了 local:true」就带令牌——那是外部可控数据。
 """
 
 from __future__ import annotations
@@ -33,6 +42,7 @@ import ipaddress
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import ssl
@@ -42,18 +52,22 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-# 默认登记中心（院内主中心）。其它机器可通过环境变量 LANLIB_REGISTRY
-# 或 %LOCALAPPDATA%\lan-lib-search\config.json 覆盖；LanDocShare 分发 skill 时会自动写入 config.json。
-DEFAULT_REGISTRY = "https://10.91.1.206:8769"
+# 默认登记中心：**不写死任何真实院内地址**。按以下优先级取：
+#   LANLIB_REGISTRY 环境变量 > %LOCALAPPDATA%\lan-lib-search\config.json 的 registry >
+#   scripts/config.json（中心 /skill.zip 下发时写入）
+DEFAULT_REGISTRY = ""
 PER_LIB_LIMIT = 8
 TAKE = 20
 TIMEOUT = 1.2  # 单库默认超时：睡着的库最多拖 1.2 s（原来是 2 s）
-TIMEOUT_MIN = 0.6  # 连续超时过的库（多半在睡/离线）用最短预算，不陪它等
+TIMEOUT_MIN = 0.6  # 连续超时过的库（多半在睡/离线）压到最短预算，不陪它等
 TIMEOUT_MAX = 2.0  # 历史延迟确实高的库才放宽到这里
 PROBE_SECONDS = 600.0  # 连超的库每隔这么久给一次完整预算，探它是否醒了
 # 并发扇出的库数。库多了要抬高（12 并发时 60 个库要跑 5 批，实测 747 ms；
 # 32 并发同样 60 个库 268 ms）。可用环境变量 LANLIB_WORKERS 覆盖，上限 64。
 WORKERS = max(1, min(64, int(os.environ.get("LANLIB_WORKERS") or 32)))
+
+SKILL_TOKEN_HEADER = "X-LanDoc-Skill-Token"
+ADMIN_TOKEN_HEADER = "X-LanDoc-Admin"
 
 # 中心在 /libraries 里告诉我们"最新版本是多少"，用来提示哪些库该升级
 _LATEST: dict[str, str] = {"version": ""}
@@ -75,16 +89,37 @@ def data_dir() -> Path:
 def load_config() -> dict:
     for path in (data_dir() / "config.json", script_dir() / "config.json"):
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
         except (OSError, ValueError):
             continue
     return {}
+
+
+def save_config_patch(patch: dict) -> Path:
+    """把少量键合并进用户级 config.json（不动中心下发的 scripts/config.json）。"""
+    path = data_dir() / "config.json"
+    current: dict = {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            current = loaded
+    except (OSError, ValueError):
+        current = {}
+    current.update(patch)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+    return path
 
 
 def registry_url(cfg: dict | None = None) -> str:
     cfg = cfg if cfg is not None else load_config()
     value = os.environ.get("LANLIB_REGISTRY") or cfg.get("registry") or DEFAULT_REGISTRY
     value = str(value).rstrip("/")
+    if not value:
+        return ""
     # 复审第十轮 E-4：中心已是 HTTPS（v1.2.0 起），仍配明文 http:// 时查询词与姓名在网内裸奔——只警告，不替用户改配置
     if value.lower().startswith("http://") and not _PLAIN_HTTP_WARNED:
         _PLAIN_HTTP_WARNED.append(True)
@@ -98,7 +133,7 @@ def registry_url(cfg: dict | None = None) -> str:
 _PLAIN_HTTP_WARNED: list[bool] = []
 
 
-# ---------------------------------------------------------------- HTTP
+# ---------------------------------------------------------------- HTTP（全部绕过系统代理）
 def _ssl_context(url: str = ""):
     """按配置里的证书指纹校验自签名中心（复审第八轮 #5）。
 
@@ -122,18 +157,15 @@ def _ssl_context(url: str = ""):
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
 
-    # Python 的 ssl 没有 OpenSSL 那样的 verify callback，这里手工完成：
-    # 先不校验拿到对端证书，比对指纹，再自行判断。urllib 不做第二次握手，
-    # 所以这个 ctx 的校验结果就是最终结果。
-    der_holder: dict[str, bytes] = {"der": b""}
-
     def _pin(host: str, der: bytes) -> bool:
         return hashlib.sha256(der).hexdigest() == pinned
 
     ctx.verify_mode = ssl.CERT_NONE
     ctx.verify_flags = 0
 
-    # 把指纹校验挂到 socket 上：连接后立刻取证书指纹
+    # Python 的 ssl 没有 OpenSSL 那样的 verify callback，这里手工完成：
+    # 先不校验拿到对端证书，比对指纹，再自行判断。urllib 不做第二次握手，
+    # 所以这个 ctx 的校验结果就是最终结果。
     original_wrap = ctx.wrap_socket
 
     def wrap_socket(sock, *a, **kw):  # noqa: ANN001
@@ -146,6 +178,7 @@ def _ssl_context(url: str = ""):
 
     ctx.wrap_socket = wrap_socket  # type: ignore[assignment]
     return ctx
+
 
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024   # 一个检索响应远用不到 4 MB；对端无限吐数据时不能把内存吃光
 
@@ -162,19 +195,48 @@ class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-_OPENER = urllib.request.build_opener(_SameOriginRedirect)
+# P1-13：**所有** opener 都必须显式挂一个空 ProxyHandler。
+# 否则 Clash / 系统代理会把 127.0.0.1 与内网 10.x 请求也劫持走（实测回环不生效、令牌被第三方看见）。
+_NO_PROXY = urllib.request.ProxyHandler({})
+_OPENER = urllib.request.build_opener(_NO_PROXY, _SameOriginRedirect)
+
+
+def _make_opener(ctx=None) -> urllib.request.OpenerDirector:
+    handlers: list = [_NO_PROXY, _SameOriginRedirect]
+    if ctx is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+    return urllib.request.build_opener(*handlers)
 
 
 def _get_json(url: str, timeout: float = TIMEOUT, headers: dict | None = None) -> dict:
-    # OpenerDirector.open 不接受 context 参数：需要指纹固定时现建一个带 HTTPSHandler(context=…) 的 opener
+    """任意来源的 GET（中心/同事库）。永远不走系统代理。"""
     opener = _OPENER
     if url.lower().startswith("https://"):
         ctx = _ssl_context(url)
         if ctx is not None:
-            opener = urllib.request.build_opener(_SameOriginRedirect, urllib.request.HTTPSHandler(context=ctx))
+            opener = _make_opener(ctx)
     req = urllib.request.Request(url, headers=headers or {})
     with opener.open(req, timeout=timeout) as resp:  # noqa: S310 - 内网地址
         return json.loads(resp.read(MAX_RESPONSE_BYTES + 1).decode("utf-8") or "{}")
+
+
+def _local_get_json(path_and_query: str, timeout: float = 2.0, with_admin: bool = True) -> dict:
+    """**只**用于本机回环服务：地址由本机 .landoc-ready / workspace.json 决定，绝不来自外部数据。
+
+    这样 X-LanDoc-Admin 令牌只可能发给 127.0.0.1:<本机真实端口>，
+    外部条目即便伪造 local:true 也拿不到令牌（P1-6）。
+    """
+    node = local_node(with_secret=with_admin)
+    if not node:
+        raise OSError("本机没有可用的 LanDocShare 回环服务")
+    url = f"http://127.0.0.1:{node['port']}{path_and_query}"
+    headers = {}
+    if with_admin and node.get("token"):
+        headers[ADMIN_TOKEN_HEADER] = node["token"]
+    opened = _get_json(url, timeout=timeout, headers=headers)
+    if not isinstance(opened, dict):
+        raise ValueError("本机服务返回的不是 JSON 对象")
+    return opened
 
 
 def _cache_path(name: str) -> Path:
@@ -189,13 +251,16 @@ def _cache_path(name: str) -> Path:
 
 
 def fetch_libraries(name: str = "") -> tuple[list[dict], str]:
-    """取在线库清单。返回 (libraries, 来源)，来源是 registry / cache+health / none。
+    """取在线库清单（旧直连模式）。返回 (libraries, 来源)，来源是 registry / cache+health / none。
 
     带上 name 后，中心只返回"这个姓名/IP 有权限访问"的库；匿名则只按来源 IP。
     """
     cache_path = _cache_path(name)
     params = {"name": name} if name else {}
-    url = registry_url() + "/libraries" + ("?" + urllib.parse.urlencode(params) if params else "")
+    base = registry_url()
+    if not base:
+        return [], "none"
+    url = base + "/libraries" + ("?" + urllib.parse.urlencode(params) if params else "")
     try:
         payload = _get_json(url, timeout=3.0)
         libraries = payload.get("libraries", [])
@@ -252,6 +317,9 @@ def upgrade_note(libraries: list[dict]) -> str:
 def _health_ok(url: str, timeout: float = 1.5) -> bool:
     if not url:
         return False
+    # 地址来自中心/缓存，不由本机控制：先过安全白名单（file:// / 任意主机名一律拒）
+    if _library_url_problem(url):
+        return False
     try:
         _get_json(urllib.parse.urljoin(url, "api/health"), timeout=timeout)
         return True
@@ -259,7 +327,7 @@ def _health_ok(url: str, timeout: float = 1.5) -> bool:
         return False
 
 
-# ---------------------------------------------------------------- 查询与合并
+# ---------------------------------------------------------------- 本机节点
 def _lan_share_home() -> Path:
     # LANDOC_HOME 可覆盖：测试/多实例排查时指向别处，免得读到真实安装的那一份
     override = os.environ.get("LANDOC_HOME")
@@ -268,28 +336,72 @@ def _lan_share_home() -> Path:
     return Path(os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")) / "LanDocShare"
 
 
-def local_node() -> dict:
-    """本机 LanDocShare 的库服务：端口、本机管理令牌、库主姓名。
+def _read_json_file(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
-    读不到（没装程序 / 从没启动过 / 不是本用户）就返回空 dict——这台机器就只查中心名单，与以前一致。
+
+def _port_from_url(value) -> int:
+    try:
+        parsed = urllib.parse.urlsplit(str(value or ""))
+        if parsed.port:
+            return int(parsed.port)
+    except (ValueError, TypeError):
+        pass
+    return 0
+
+
+def local_node(with_secret: bool = True) -> dict:
+    """本机 LanDocShare 的回环服务信息：端口、本机管理令牌、库主姓名。
+
+    端口优先取 `.landoc-ready`（程序启动后写的就绪标记，含真实回环端口——
+    HTTPS 共享模式会顺延到 8765，光读 workspace.json 会连错端口）；
+    回退 workspace.json 的 port。
+    读不到（没装程序 / 从没启动过 / 不是本用户）就返回空 dict。
     令牌只在内存里用于向 127.0.0.1 发请求，不落盘、不打印。
     """
     home = _lan_share_home()
-    try:
-        ident = json.loads((home / "node_identity.json").read_text(encoding="utf-8-sig"))
+    ready = _read_json_file(home / ".landoc-ready")
+    ws = _read_json_file(home / "workspace.json")
+
+    port = 0
+    for key in ("localPort", "local_port", "port"):
+        try:
+            port = int(ready.get(key) or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if port > 0:
+            break
+    if port <= 0:
+        port = _port_from_url(ready.get("localUrl") or ready.get("url"))
+    if port <= 0:
+        try:
+            port = int(ws.get("port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+    if port <= 0:
+        port = 8766
+
+    owner = str(ws.get("ownerName") or "").strip() or str(ready.get("ownerName") or "").strip()
+    node: dict = {"port": port, "owner": owner, "token": ""}
+    if with_secret:
+        ident = _read_json_file(home / "node_identity.json")
         token = str(ident.get("LocalAdminToken") or "").strip()
-    except (OSError, ValueError):
-        return {}
-    if not token:
-        return {}
-    port, owner = 8766, ""
-    try:
-        ws = json.loads((home / "workspace.json").read_text(encoding="utf-8-sig"))
-        port = int(ws.get("port") or port)
-        owner = str(ws.get("ownerName") or "").strip()
-    except (OSError, ValueError, TypeError):
-        pass
-    return {"port": port, "token": token, "owner": owner}
+        if not token:
+            return {}
+        node["token"] = token
+    elif not with_secret:
+        # 不读令牌时也必须确认「本机确实装了程序」：没有身份文件就当没有本机节点
+        if not (home / "node_identity.json").exists():
+            return {}
+    return node
+
+
+def local_available() -> bool:
+    return bool(local_node(with_secret=True))
 
 
 def local_libraries() -> list:
@@ -302,7 +414,7 @@ def local_libraries() -> list:
         return []
     base = f"http://127.0.0.1:{node['port']}/"
     try:
-        payload = _get_json(base + "api/v2/admin/dashboard", timeout=1.5, headers={"X-LanDoc-Admin": node["token"]})
+        payload = _local_get_json("/api/v2/admin/dashboard", timeout=1.5)
     except (OSError, ValueError, urllib.error.URLError):
         return []
     owner = node["owner"] or "本机"
@@ -348,11 +460,246 @@ def personal_name() -> str:
         return ""
 
 
+# ---------------------------------------------------------------- Skill 只读凭据（纯 Skill 通道）
+_SKILL_TOKEN_FILE = "skill_token.json"
+
+
+def _dpapi_protect(text: str) -> str | None:
+    """Windows 上用 DPAPI 加密（绑当前用户）。失败返回 None，由调用方退回明文文件。"""
+    if os.name != "nt":
+        return None
+    script = (
+        "Add-Type -AssemblyName System.Security;"
+        "$t=[Console]::In.ReadToEnd();"
+        "$b=[Text.Encoding]::UTF8.GetBytes($t);"
+        "$p=[Security.Cryptography.ProtectedData]::Protect($b,$null,'CurrentUser');"
+        "[Console]::Out.Write([Convert]::ToBase64String($p))"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            input=text, capture_output=True, text=True, timeout=15,
+        )
+        out = (proc.stdout or "").strip()
+        return out or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _dpapi_unprotect(b64: str) -> str | None:
+    if os.name != "nt":
+        return None
+    script = (
+        "Add-Type -AssemblyName System.Security;"
+        "$t=[Console]::In.ReadToEnd().Trim();"
+        "$b=[Convert]::FromBase64String($t);"
+        "$p=[Security.Cryptography.ProtectedData]::Unprotect($b,$null,'CurrentUser');"
+        "[Console]::Out.Write([Text.Encoding]::UTF8.GetString($p))"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            input=b64, capture_output=True, text=True, timeout=15,
+        )
+        out = (proc.stdout or "").strip()
+        return out or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def save_skill_token(token: str, username: str = "", department: str = "") -> Path:
+    """保存只读凭据。Windows 下优先 DPAPI 加密；拿不到 DPAPI 就退化成用户目录明文文件（0600）。"""
+    path = data_dir() / _SKILL_TOKEN_FILE
+    payload = {"token": token.strip(), "username": username, "department": department,
+               "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    protected = _dpapi_protect(json.dumps(payload, ensure_ascii=False))
+    if protected:
+        record = {"dpapi": protected}
+    else:
+        record = payload
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return path
+
+
+def load_skill_token() -> dict:
+    """读回只读凭据（令牌、姓名、部门）。没有/解不开就返回空 dict。"""
+    path = data_dir() / _SKILL_TOKEN_FILE
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(record, dict):
+        return {}
+    if record.get("dpapi"):
+        plain = _dpapi_unprotect(str(record["dpapi"]))
+        if not plain:
+            return {}
+        try:
+            inner = json.loads(plain)
+        except ValueError:
+            return {}
+        return inner if isinstance(inner, dict) else {}
+    if record.get("token"):
+        return record
+    return {}
+
+
+# ---------------------------------------------------------------- 中心单跳代理（纯 Skill 通道）
+def hub_skill_url(path: str, params: dict | None = None) -> str:
+    base = registry_url()
+    if not base:
+        return ""
+    url = base + path
+    if params:
+        url += "?" + urllib.parse.urlencode({k: v for k, v in params.items() if v not in (None, "")})
+    return url
+
+
+def _skill_headers() -> dict:
+    token = str(load_skill_token().get("token") or "").strip()
+    return {SKILL_TOKEN_HEADER: token} if token else {}
+
+
+def hub_skill_available() -> bool:
+    """中心是否支持新的纯 Skill 只读代理（老中心返回 404/405）。"""
+    url = hub_skill_url("/api/v2/hub/skill/whoami")
+    if not url:
+        return False
+    try:
+        _get_json(url, timeout=3.0, headers=_skill_headers())
+        return True
+    except urllib.error.HTTPError as exc:
+        # 401 = 端点存在但本次身份没认出来（正常情况：还没 bind，或不在固定 IP 上）
+        return exc.code in (200, 400, 401, 409, 429)
+    except (OSError, ValueError, urllib.error.URLError):
+        return False
+
+
+def skill_whoami() -> dict | None:
+    url = hub_skill_url("/api/v2/hub/skill/whoami")
+    if not url:
+        return None
+    try:
+        payload = _get_json(url, timeout=4.0, headers=_skill_headers())
+        return payload if isinstance(payload, dict) else None
+    except urllib.error.HTTPError as exc:
+        try:
+            body = json.loads(exc.read().decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            body = {}
+        if isinstance(body, dict):
+            body.setdefault("ok", False)
+            body.setdefault("_status", exc.code)
+            return body
+        return {"ok": False, "_status": exc.code}
+    except (OSError, ValueError, urllib.error.URLError):
+        return None
+
+
+def hub_skill_libraries() -> list[dict]:
+    url = hub_skill_url("/api/v2/hub/skill/libs")
+    if not url:
+        return []
+    try:
+        payload = _get_json(url, timeout=5.0, headers=_skill_headers())
+    except (OSError, ValueError, urllib.error.URLError):
+        return []
+    out = []
+    for item in payload.get("libraries") or []:
+        if not isinstance(item, dict):
+            continue
+        # 中心只给脱敏字段：lib_key / name / lib_name / doc_count / online / age_seconds
+        out.append(
+            {
+                "name": item.get("name") or "",
+                "lib_name": item.get("lib_name") or "",
+                "lib_key": item.get("lib_key") or "",
+                "doc_count": int(item.get("doc_count") or 0),
+                "online": bool(item.get("online", True)),
+                "age_seconds": item.get("age_seconds"),
+                "url": "",          # 中心不下发；这里永远留空
+                "hub_proxy": True,  # 取表/检索都回中心代取
+            }
+        )
+    return out
+
+
+def hub_skill_search(query: str, lib: str = "", ext: str = "", limit: int = PER_LIB_LIMIT) -> list[dict]:
+    url = hub_skill_url("/api/v2/hub/skill/search", {"q": query, "lib": lib, "ext": ext, "limit": limit})
+    if not url:
+        return []
+    try:
+        payload = _get_json(url, timeout=10.0, headers=_skill_headers())
+    except (OSError, ValueError, urllib.error.URLError):
+        return []
+    rows = []
+    for item in payload.get("results") or []:
+        if not isinstance(item, dict):
+            continue
+        rows.append(
+            {
+                "name": item.get("lib_owner") or item.get("name") or "",
+                "lib_name": item.get("lib_name") or "",
+                "lib_key": item.get("lib_key") or "",
+                "title": item.get("title") or "",
+                "path": item.get("file") or item.get("path") or "",
+                "doc_ref": item.get("doc_ref") or "",
+                "ext": item.get("ext") or "",
+                "snippet": item.get("snippet") or "",
+                "table_count": int(item.get("table_count") or 0),
+                "score": -1.0,
+                "hub_proxy": True,
+            }
+        )
+    return rows
+
+
+def hub_skill_tables(lib: str, doc_ref: str = "", path: str = "") -> dict:
+    url = hub_skill_url("/api/v2/hub/skill/tables", {"lib": lib, "doc_ref": doc_ref, "path": path})
+    if not url:
+        return {}
+    try:
+        payload = _get_json(url, timeout=12.0, headers=_skill_headers())
+        return payload if isinstance(payload, dict) else {}
+    except (OSError, ValueError, urllib.error.URLError):
+        return {}
+
+
+# ---------------------------------------------------------------- 地址白名单
+def _library_url_problem(url: str) -> str:
+    """复审第十轮 E-4 / P1-6：库地址来自中心/缓存，不由本机控制。只接受 http/https 且主机是内网 IP 或 localhost；
+    file:// 经 urllib 能读本机文件，任意主机名会把查询词与姓名发到别处。返回空串表示没问题。"""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "库地址无法解析"
+    if parts.scheme not in ("http", "https"):
+        return "库地址协议不允许（%s）" % (parts.scheme or "空")
+    host = (parts.hostname or "").strip().lower().strip("[]")
+    if not host:
+        return "库地址缺少主机"
+    if host == "localhost":
+        return ""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return "库地址不是 IP 字面量"
+    if not (ip.is_private or ip.is_loopback):
+        return "库地址不是内网地址"
+    return ""
+
+
 class LatencyBook:
     """记住每个库历来多快，据此给每个库单独定超时。
 
-    库多了以后最拖时间的不是"查得慢"，而是"某个同事电脑睡着了"：连上不回，
-    只能等超时。第一次白等一次默认超时，之后把它记成连连超时，预算压到
+    库多了以后最拖时间的不是"查得慢"，而是"某个同事电脑睡着了"：
+    连上不回，只能等超时。第一次白等一次默认超时，之后把它记成连连超时，预算压到
     TIMEOUT_MIN，后面的查询就不再陪它等 2 秒。
     """
 
@@ -392,8 +739,6 @@ class LatencyBook:
         entry = self.entries.get(url) or {}
         strikes = int(entry.get("strikes", 0) or 0)
         if strikes > 0:
-            # 连着超时的库：预算减半，最低 TIMEOUT_MIN。但每 PROBE_SECONDS 给一次
-            # 完整预算探它是否回来了——否则它永远没机会证明自己已经醒了。
             last_fail = float(entry.get("last_fail", 0) or 0)
             if time.time() - last_fail >= PROBE_SECONDS:
                 return TIMEOUT
@@ -418,29 +763,52 @@ class LatencyBook:
         self.dirty = True
 
 
-def _library_url_problem(url: str) -> str:
-    """复审第十轮 E-4：库地址来自中心/缓存，不由本机控制。只接受 http/https 且主机是内网 IP 或 localhost；
-    file:// 经 urllib 能读本机文件，任意主机名会把查询词与姓名发到别处。返回空串表示没问题。"""
+# ---------------------------------------------------------------- 检索：本机回环通道
+def _local_federated_search(query: str, ext: str = "", strict: bool = False, limit: int = TAKE) -> dict:
+    """通过本机回环的 /api/v2/federated/search 检索（自动带本机身份与私有库）。"""
+    params = {
+        "q": query,
+        "ext": ext,
+        "strict": "1" if strict else "0",
+    }
     try:
-        parts = urllib.parse.urlsplit(url)
-    except ValueError:
-        return "库地址无法解析"
-    if parts.scheme not in ("http", "https"):
-        return "库地址协议不允许（%s）" % (parts.scheme or "空")
-    host = (parts.hostname or "").strip().lower().strip("[]")
-    if not host:
-        return "库地址缺少主机"
-    if host == "localhost":
-        return ""
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return "库地址不是 IP 字面量"
-    if not (ip.is_private or ip.is_loopback):
-        return "库地址不是内网地址"
-    return ""
+        payload = _local_get_json("/api/v2/federated/search?" + urllib.parse.urlencode(params), timeout=12.0)
+    except (OSError, ValueError, urllib.error.URLError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
+def _local_dir_search(query: str, sub_dir: str, ext: str = "", strict: bool = False, limit: int = TAKE) -> list[dict]:
+    """本机私有库的目录过滤检索（--dir 只对「我自己的库」生效，同事库不开放目录）。"""
+    params = {"q": query, "dir": sub_dir, "ext": ext, "limit": str(limit), "strict": "1" if strict else "0"}
+    try:
+        payload = _local_get_json("/api/search?" + urllib.parse.urlencode(params), timeout=12.0)
+    except (OSError, ValueError, urllib.error.URLError):
+        return []
+    rows = []
+    for item in payload.get("results") or []:
+        if not isinstance(item, dict):
+            continue
+        rows.append(
+            {
+                "lib_name": item.get("lib_name") or "",
+                "lib_id": item.get("lib_id") or "",
+                "title": item.get("title") or "",
+                "path": item.get("path") or "",
+                "raw_path": item.get("raw_path") or item.get("path") or "",
+                "doc_ref": item.get("doc_ref") or "",
+                "ext": item.get("ext") or "",
+                "snippet": item.get("snippet") or "",
+                "table_count": int(item.get("table_count") or 0),
+                "score": float(item.get("score") or 0),
+                "is_self": True,
+                "local_dir": sub_dir,
+            }
+        )
+    return rows
+
+
+# ---------------------------------------------------------------- 检索：旧直连通道（老中心 / 兜底）
 def search_one(
     lib: dict,
     query: str,
@@ -467,15 +835,10 @@ def search_one(
     if reason:
         return {"lib": lib, "ok": False, "error": reason, "results": [], "elapsed_ms": 0.0}
     url = urllib.parse.urljoin(base, "api/search") + "?" + urllib.parse.urlencode(params)
-    # 本机自己的库：回环 + 本机管理令牌 = 库主视角，才查得到"仅本机自用"的那些。
-    # 令牌现取、只在内存里用：不放进条目（libs --json 会把条目原样打印），也不落盘。
-    req_headers = None
-    if lib.get("local"):
-        token = local_node().get("token")
-        if token:
-            req_headers = {"X-LanDoc-Admin": token}
+    # **绝不**因为条目里写了 local:true 就带本机管理令牌：那是中心/缓存里的外部数据（P1-6）。
+    # 本机自己的库走的是 _local_get_json 的独立通道，地址由 .landoc-ready 决定。
     try:
-        payload = _get_json(url, timeout=timeout, headers=req_headers)
+        payload = _get_json(url, timeout=timeout, headers=None)
         elapsed = (time.perf_counter() - started) * 1000
         return {
             "lib": lib,
@@ -589,28 +952,36 @@ def merge(
 
     merged: list[dict] = []
     for item in found:
-        if not item["ok"] or not item["results"]:
+        if not item.get("ok", True) or not item["results"]:
             continue
         lib = item["lib"]
         lib_name = lib.get("name") or lib.get("lib_name", "")
         weight = _num(weights.get(lib_name), 1.0)
-        is_self = bool(self_key) and lib_name.strip().lower() == self_key
+        # 本通道整批来自本机（lib.local=True）时，仍要按行上的 is_self 区分「我的库」与「同事库」
+        batch_is_self = bool(lib.get("local")) and not any("is_self" in row for row in item["results"])
+        is_self_batch = batch_is_self or (bool(self_key) and lib_name.strip().lower() == self_key)
         best = min(_num(row.get("score")) for row in item["results"])
         for order, row in enumerate(item["results"]):
             score = _num(row.get("score"))
             ratio = (score / best) if best else 0.0
-            boosted = ratio * (priority if is_self else 1.0) * weight
+            row_is_self = bool(row.get("is_self")) if "is_self" in row else is_self_batch
+            boosted = ratio * (priority if row_is_self else 1.0) * weight
             merged.append(
                 {
-                    "lib_name": lib_name,
+                    # 联合检索里每条命中可能来自不同的库：行上有就用行的
+                    "lib_name": (row.get("lib_name") or lib_name),
+                    "lib_key": lib.get("lib_key") or "",
                     "lib_url": lib.get("url", ""),
                     "doc_count": lib.get("doc_count", 0),
                     "title": row.get("title", ""),
                     "path": row.get("path", ""),
+                    "raw_path": row.get("raw_path") or row.get("path", ""),
+                    "doc_ref": row.get("doc_ref", ""),
                     "ext": row.get("ext", ""),
                     "snippet": row.get("snippet", ""),
                     "score": score,
-                    "is_self": is_self,
+                    "is_self": row_is_self,
+                    "hub_proxy": bool(row.get("hub_proxy")),
                     "coverage": _term_coverage(row),
                     "rank": round(boosted, 4),
                     "order": order,
@@ -620,7 +991,7 @@ def merge(
     #   默认（group_self_first=false）：按 rank（已含自己库系数）→ coverage → 库名 → 库内次序，
     #     这样别人库的精准命中仍能压过自己库的弱命中。
     #   开启 group_self_first：自己的库整体排前面，组内再按 rank，
-    #     适合「先看自己有没有，没有再看同事」的使用习惯。
+    #     适合「先看自己有没有，没有再看同事」的使用习惯（默认行为）。
     if group_self_first:
         merged.sort(key=lambda row: (0 if row.get("is_self") else 1,
                                      -row["rank"], -row.get("coverage", 0),
@@ -661,11 +1032,13 @@ def _dedupe(rows: list[dict]) -> list[dict]:
             continue
         first = seen.get(key)
         if first is None:
-            row["copies"] = [{"lib_name": row["lib_name"], "path": row["path"]}]
+            row["copies"] = [{"lib_name": row["lib_name"], "path": row["path"],
+                              "doc_ref": row.get("doc_ref", "")}]
             seen[key] = row
             kept.append(row)
         else:
-            first["copies"].append({"lib_name": row["lib_name"], "path": row["path"]})
+            first["copies"].append({"lib_name": row["lib_name"], "path": row["path"],
+                                    "doc_ref": row.get("doc_ref", "")})
     return kept
 
 
@@ -708,6 +1081,7 @@ def annotate_cross_library_overlap(rows: list[dict], min_shared: int = 2) -> Non
                         "lib_name": b.get("lib_name") or "?",
                         "title": b.get("title") or "",
                         "path": b.get("path") or "",
+                        "doc_ref": b.get("doc_ref") or "",
                         "shared_numbers": sorted(shared)[:6],
                         "shared_count": len(shared),
                     }
@@ -737,12 +1111,17 @@ def _clip(text: str, limit: int = 220) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _clean(value, limit: int = 200) -> str:
+    """所有不可信字段（title/path/filename/lib_name/copies/tables）出终端前统一清洗。"""
+    return _clip(value, limit)
+
+
 def print_libraries(libraries: list[dict], source: str) -> None:
     online = [lib for lib in libraries if lib.get("online", True)]
     if not libraries:
         if source == "none":
             print("没有拿到任何库的名单：登记中心连不上，本地也没有缓存。")
-            print('可以把中心地址写进 config.json（{"registry": "http://10.91.1.206:8769"}），或设环境变量 LANLIB_REGISTRY。')
+            print('可以把中心地址写进 config.json（{"registry": "https://<中心主机>:<端口>"}），或设环境变量 LANLIB_REGISTRY。')
         else:
             print("中心没有返回任何对你开放的库。")
             print("可能原因：库主人还没升级到会报告授权范围的版本、你不在对方的授权名单里、或对方暂停了共享。")
@@ -755,57 +1134,87 @@ def print_libraries(libraries: list[dict], source: str) -> None:
             age_text = f"，{int(age)} 秒前心跳" if isinstance(age, (int, float)) else ""
         else:
             age_text = "，已离线"
-        print(f"  {mark} {lib.get('name') or '未命名'} · {lib.get('lib_name', '')} · {lib.get('doc_count', 0)} 篇{age_text}")
-        print(f"     {lib.get('url', '')}")
+        print(f"  {mark} {_clean(lib.get('name') or '未命名', 40)} · {_clean(lib.get('lib_name', ''), 60)} · {lib.get('doc_count', 0)} 篇{age_text}")
+        # 本机自己的库可以显示回环地址；同事库的地址中心不下发（纯 Skill 通道连 url 都没有）
+        if lib.get("local") and lib.get("url"):
+            print(f"     {lib.get('url', '')}")
     note = upgrade_note(libraries)
     if note:
         print(note)
 
 
-def print_results(query: str, merged: list[dict], found: list[dict], libraries: list[dict]) -> None:
+def print_results(query: str, merged: list[dict], found: list[dict], libraries: list[dict],
+                  group_self_first: bool = True) -> None:
     online = [lib for lib in libraries if lib.get("online", True)]
-    responded = [item for item in found if item["ok"]]
+    responded = [item for item in found if item.get("ok")]
     if not merged:
         print(f"没有找到包含「{query}」的内容。")
         if any(item.get("fallback") for item in responded):
             print("（有库是短查询兜底命中的，可以再试更短的词。）")
         print(f"在线 {len(responded)}/{len(online)} 个库返回结果。")
         return
-    print(f"「{query}」在 {len({m['lib_name'] for m in merged})} 个库里命中 {len(merged)} 条：\n")
-    current = None
-    index = 1
-    for row in merged:
-        if row["lib_name"] != current:
-            current = row["lib_name"]
-            tag = "（我自己的库）" if row.get("is_self") else ""
-            print(f"【{current}】{row['doc_count']} 篇{tag} · {row['lib_url']}")
-        print(f"  {index}. {row['title']}  ({row['ext']})")
-        print(f"     {row['path']}")
+
+    mine = [row for row in merged if row.get("is_self")]
+    others = [row for row in merged if not row.get("is_self")]
+    print(f"「{query}」命中 {len(merged)} 条：我的库 {len(mine)} 条，同事库 {len(others)} 条。\n")
+
+    def _print_row(index: int, row: dict, show_path: bool) -> None:
+        print(f"  {index}. {_clean(row['title'])}  ({_clean(row['ext'], 12)})")
+        if show_path:
+            # 自己的库：显示完整相对路径（自己的目录结构，不涉及别人隐私）
+            print(f"     路径：{_clean(row.get('raw_path') or row['path'], 240)}")
+        else:
+            # 同事库：只给纯文件名 + doc_ref，绝不打印目录/内网地址
+            print(f"     文件：{_clean(Path(str(row.get('path') or '')).name, 200)}")
+            if row.get("doc_ref"):
+                print(f"     doc_ref：{row['doc_ref']}")
         copies = row.get("copies") or []
         if len(copies) > 1:
             cross_lib = len({c["lib_name"] for c in copies}) > 1
             label = "同一份文档也被以下库收录" if cross_lib else "同一库内重复收录"
             print(f"     · {label}（共 {len(copies)} 处）：")
             for c in copies:
-                cname = c["lib_name"] or "?"
-                cpath = c.get("path") or ""
-                mark = "  ← 本条" if cname == row["lib_name"] and cpath == row["path"] else ""
-                print(f"         - {cname} · {cpath}{mark}")
+                cname = _clean(c["lib_name"] or "?", 40)
+                ref = c.get("doc_ref") or ""
+                print(f"         - {cname} · {_clean(Path(str(c.get('path') or '')).name, 160)}" +
+                      (f"（doc_ref {ref}）" if ref else ""))
         for hint in row.get("cross_library_overlap") or []:
-            nums = "、".join(hint["shared_numbers"])
+            nums = "、".join(_clean(n, 12) for n in hint["shared_numbers"])
             print(
-                f"     ↳ 【{hint['lib_name']}】的「{_clip(hint['title'], 30)}」"
+                f"     ↳ 【{_clean(hint['lib_name'], 40)}】的「{_clean(hint['title'], 30)}」"
                 f"数值高度重合（{hint['shared_count']} 个：{nums}）"
             )
-            print(f"       {hint['path']}")
         print(f"     {_clip(row['snippet'])}")
-        index += 1
-    print()
+
+    index = 1
+    if mine:
+        print("=== 我的知识库 ===")
+        for row in mine:
+            _print_row(index, row, show_path=True)
+            index += 1
+        print()
+    if others:
+        print("=== 同事共享知识库 ===")
+        current = None
+        for row in others:
+            lib_name = _clean(row.get("lib_name") or row.get("lib_name") or "?", 60)
+            if lib_name != current:
+                current = lib_name
+                print(f"【{_clean(row['lib_name'], 60)}】{row.get('doc_count', 0)} 篇")
+            _print_row(index, row, show_path=False)
+            index += 1
+        print()
+
+    if not group_self_first and merged:
+        print("（注意：group_self_first=false，结果按相关度混排，上面的分组只是标识）")
+
     for item in found:
-        if not item["ok"]:
-            print(f"  （{item['lib'].get('name', '?')} 未响应：{item['error']}）")
-    print(f"在线 {len(responded)}/{len(online)} 个库返回结果；同一库内按相关度，跨库做了归一化。")
-    print("只给片段和路径，不含原文；要某篇里的表格用：tables --lib <库主人> --path <路径>")
+        if not item.get("ok"):
+            print(f"  （{_clean(item['lib'].get('name', '?'), 40)} 未响应：{_clean(item.get('error') or '', 80)}）")
+    print(f"在线 {len(responded)}/{len(online)} 个库返回结果。")
+    print("只给片段和定位，不含原文。要某篇里的表格：")
+    print("  python query.py tables --lib <库主人> --doc <doc_ref>")
+    print("（自己本机的库也可以：python query.py tables --path \"<相对路径>\"）")
 
 
 def _shared_lib_names(lib: dict) -> list[str]:
@@ -845,20 +1254,166 @@ def _lib_param(lib: dict) -> str:
     return (lib.get("lib_name") or lib.get("name") or "").strip()
 
 
+# ---------------------------------------------------------------- 通道选择
+def choose_channel(prefer: str = "auto") -> str:
+    """返回 "local"（本机回环）或 "hub"（中心单跳代理）或 "legacy"（老直连）。
+
+    判定顺序：
+      1) 本机有 LanDocShare 在跑 → local（能查本机私有库，最全）。
+      2) 中心认得出我（固定 IP / 有效凭据）→ hub（单跳代理，最省心、最不暴露同事地址）。
+      3) 中心认不出我，但旧的 /libraries 还能列出库 → legacy（老中心 / 兼容老客户端；
+         这次检索仍由各库按自己的规则（固定 IP / 设备签名）验身份）。
+      4) 中心认不出我，且旧名单也空 → 仍走 hub，把「去 bind」的引导明确打出来。
+    """
+    if prefer == "local":
+        return "local" if local_available() else "legacy"
+    if prefer == "hub":
+        return "hub"
+    if local_available():
+        return "local"
+    info = skill_whoami()
+    if info and info.get("ok"):
+        return "hub"
+    if info is None:
+        return "legacy"                     # 中心不可达 / 没有中心地址：老直连（含缓存+探活）
+    # 端点存在但没认出我：先看旧名单能不能列出库，能就退回兼容模式（老客户端体验不变）
+    try:
+        legacy_libs, _ = fetch_libraries(personal_name())
+    except Exception:  # noqa: BLE001
+        legacy_libs = []
+    if legacy_libs:
+        return "legacy"
+    return "hub"
+
+
+def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, per_lib: int,
+                   lib_filter: str, channel: str) -> tuple[list[dict], list[dict], str, list[dict]]:
+    """统一检索入口。返回 (merged, found, source, libraries)。"""
+    name = personal_name()
+    book = LatencyBook()
+    found: list[dict] = []
+    libraries: list[dict] = []
+    source = channel
+
+    if channel == "local":
+        # 先取本机库清单（含仅本机自用），再决定要不要问同事库
+        local = local_libraries()
+        libraries = list(local)
+        want_self = scope in ("all", "self")
+        want_others = scope in ("all", "others")
+
+        if want_self and sub_dir:
+            rows = _local_dir_search(query, sub_dir, ext=ext, strict=strict, limit=per_lib * 2)
+            found.append({"lib": {"name": local[0]["name"] if local else "本机", "local": True},
+                          "ok": True, "error": "", "results": rows, "elapsed_ms": 0.0})
+        elif want_self or want_others:
+            payload = _local_federated_search(query, ext=ext, strict=strict)
+            all_rows = []
+            for item in (payload.get("results") or []):
+                if not isinstance(item, dict):
+                    continue
+                is_self = bool(item.get("isSelf"))
+                if is_self and not want_self:
+                    continue
+                if not is_self and not want_others:
+                    continue
+                owner = str(item.get("libOwner") or "").strip()
+                lib_name = str(item.get("libName") or "").strip()
+                if lib_filter and lib_filter not in (owner, lib_name):
+                    continue
+                all_rows.append(
+                    {
+                        "lib_name": owner if is_self else lib_name,
+                        "lib_key": item.get("libKey") or "",
+                        "title": item.get("title") or "",
+                        "path": item.get("path") or "",
+                        "raw_path": item.get("rawPath") or item.get("path") or "",
+                        "doc_ref": item.get("docRef") or "",
+                        "ext": item.get("ext") or "",
+                        "snippet": item.get("snippet") or "",
+                        "table_count": int(item.get("tableCount") or 0),
+                        "score": -abs(_num(item.get("rawScore"), -1.0)) or -1.0,
+                        "is_self": is_self,
+                        "hub_proxy": not is_self,
+                    }
+                )
+            if all_rows:
+                found.append({"lib": {"name": local[0]["name"] if local else "本机", "local": True},
+                              "ok": True, "error": "", "results": all_rows, "elapsed_ms": 0.0})
+            # 同事库也列进 libraries，让脚注里的在线数有意义
+            for lib in payload.get("libraries") or []:
+                if isinstance(lib, dict):
+                    libraries.append({"name": lib.get("ownerName") or lib.get("name") or "",
+                                      "lib_name": lib.get("libName") or lib.get("lib_name") or "",
+                                      "doc_count": lib.get("docCount") or 0,
+                                      "online": bool(lib.get("online", True)), "url": ""})
+        if not want_self:
+            libraries = [lib for lib in libraries if not lib.get("local")]
+        return merge(found, weights=load_config().get("weights") or {}, take=TAKE, self_name=name,
+                     self_priority=load_config().get("self_priority"), group_self_first=True), found, source, libraries
+
+    if channel == "hub":
+        if scope == "others":
+            return [], [], source, []
+        meta = skill_whoami() or {}
+        libs = hub_skill_libraries()
+        libraries = libs
+        targets = libs
+        if lib_filter:
+            targets = [lib for lib in libs if lib_filter in (lib.get("name"), lib.get("lib_name"), lib.get("lib_key"))]
+        rows: list[dict] = []
+        if targets:
+            # 中心支持按 lib 过滤；点名时逐库问，泛搜一次问全部
+            if lib_filter and len(targets) == 1:
+                rows = hub_skill_search(query, lib=targets[0].get("lib_key") or targets[0].get("name") or "",
+                                        ext=ext, limit=per_lib)
+            else:
+                rows = hub_skill_search(query, ext=ext, limit=per_lib)
+        if rows:
+            found.append({"lib": {"name": meta.get("username") or "中心代理", "local": False, "hub_proxy": True},
+                          "ok": True, "error": "", "results": rows, "elapsed_ms": 0.0})
+        merged = merge(found, weights=load_config().get("weights") or {}, take=TAKE, self_name="",
+                       self_priority=1.0, group_self_first=True)
+        return merged, found, source, libraries
+
+    # legacy：老中心 / 没有本机也没有新中心
+    if scope == "self":
+        return [], [], "none", []
+    libs, source = fetch_libraries(name)
+    libraries = libs
+    if lib_filter:
+        libraries = [lib for lib in libs
+                     if lib_filter in (lib.get("name") or "", lib.get("lib_name") or "")]
+        libraries = _expand_named_libraries(libraries)
+    found = search_all(libraries, query, name=name, per_lib=per_lib, book=book,
+                       explicit_lib=bool(lib_filter))
+    return merge(found, weights=load_config().get("weights") or {}, take=TAKE, self_name=name,
+                 self_priority=load_config().get("self_priority"), group_self_first=True), found, source, libraries
+
+
 # ---------------------------------------------------------------- 命令
 def cmd_libs(args) -> int:
     name = personal_name()
-    libraries, source = fetch_libraries(name)
-    local = local_libraries()
-    if local:
-        libraries = merge_local_first(local, libraries)
-        source = source + "+local" if source != "none" else "local"
+    channel = choose_channel()
+    if channel == "hub":
+        libraries = hub_skill_libraries()
+        source = "hub-skill"
+        if not libraries:
+            payload = skill_whoami() or {}
+            print(str(payload.get("error") or "中心没有返回任何库。"), file=sys.stderr)
+    else:
+        libraries, source = fetch_libraries(name)
+        local = local_libraries()
+        if local:
+            libraries = merge_local_first(local, libraries)
+            source = source + "+local" if source != "none" else "local"
     if args.json:
         print(
             json.dumps(
                 {
                     "source": source,
                     "viewer": name,
+                    "channel": channel,
                     "latest_version": _LATEST.get("version", ""),
                     "libraries": libraries,
                 },
@@ -877,97 +1432,225 @@ def cmd_search(args) -> int:
         print("请给一个查询词。", file=sys.stderr)
         return 2
     cfg = load_config()
-    name = personal_name()
-    libraries, source = fetch_libraries(name)
-    # 本机自己的库排在前面（含"仅本机自用"）——这些库从不向中心登记，只在本人机器上可查
-    local = local_libraries()
-    if local:
-        libraries = merge_local_first(local, libraries)
-        source = source + "+local" if source != "none" else "local"
-    if args.lib:
-        libraries = [
-            lib
-            for lib in libraries
-            if args.lib in (lib.get("name") or "") or args.lib in (lib.get("lib_name") or "")
-        ]
-        if not libraries:
-            print(f"没找到叫「{args.lib}」的库（在线名单里没有）。", file=sys.stderr)
-            return 3
-    if args.lib:
-        # 第九轮 #8c：点名的是「库主」，把他共享的每一个库都各查一次（每个库一次请求、各带各的 lib）
-        libraries = _expand_named_libraries(libraries)
-    explicit = bool(args.lib)
-    if explicit and not args.json and not getattr(args, "quiet_notice", False):
+    scope = getattr(args, "scope", "all") or "all"
+    sub_dir = (getattr(args, "dir", "") or "").strip()
+    channel = choose_channel()
+    if sub_dir and scope == "others":
+        print("--dir 只能用于自己的库（同事库不开放目录结构）。", file=sys.stderr)
+        return 2
+    if sub_dir and channel != "local":
+        print("--dir 需要本机 LanDocShare 在运行（本机私有库才看得到目录）。", file=sys.stderr)
+        return 2
+    if args.lib and not args.json and not getattr(args, "quiet_notice", False):
         print(
             "（点名查询：库主会看到是你的姓名和这次查询词；不带 --lib 的泛搜库主看不到查询人）",
             file=sys.stderr,
         )
-    found = search_all(libraries, query, name=name, per_lib=args.per_lib, explicit_lib=explicit)
-    merged = merge(
-        found,
-        weights=cfg.get("weights") or {},
-        take=args.take,
-        self_name=name,
-        self_priority=cfg.get("self_priority"),
-        group_self_first=bool(cfg.get("group_self_first", False)),
-    )
+
+    merged, found, source, libraries = _collect_rows(
+        query, scope, sub_dir, args.ext or "", bool(getattr(args, "strict", False)),
+        args.per_lib, args.lib or "", channel)
+
+    group_self_first = bool(cfg.get("group_self_first", True))
     if args.json:
         payload = {
             "query": query,
             "source": source,
+            "channel": channel,
+            "scope": scope,
+            "dir": sub_dir,
             "libraries": len(libraries),
-            "answered": sum(1 for item in found if item["ok"]),
+            "answered": sum(1 for item in found if item.get("ok")),
             "results": merged,
-            "failures": [{"lib": item["lib"].get("name"), "error": item["error"]} for item in found if not item["ok"]],
+            "failures": [{"lib": item["lib"].get("name"), "error": item.get("error")} for item in found if not item.get("ok")],
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if merged else 4
-    print_results(query, merged, found, libraries)
+    print_results(query, merged, found, libraries, group_self_first=group_self_first)
     return 0 if merged else 4
 
 
-def cmd_tables(args) -> int:
-    libraries, _source = fetch_libraries(personal_name())
-    match = [
-        lib for lib in libraries if args.lib in (lib.get("name") or "") or args.lib in (lib.get("lib_name") or "")
-    ]
-    if not match:
-        print(f"没找到叫「{args.lib}」的库。", file=sys.stderr)
-        return 3
-    path = args.path
-
-    def _fetch(path_arg: str) -> dict:
-        params = {"path": path_arg}
-        personal = personal_name()
-        if personal:
-            params["name"] = personal
-        url = urllib.parse.urljoin(match[0]["url"], "api/tables") + "?" + urllib.parse.urlencode(params)
-        return _get_json(url, timeout=5.0)
-
+def _local_federated_libraries() -> list[dict]:
+    """本机回环的联合库清单（含 libKey），用来把「库主人姓名」映射成取表要的 libKey。"""
     try:
-        try:
-            payload = _fetch(path)
-        except urllib.error.HTTPError as exc:
-            # 最常见的手误：--path 漏了 .md 后缀（索引里的路径都带它）。补一次就够，别再让用户重跑。
-            if exc.code != 404 or path.endswith(".md"):
-                raise
-            path += ".md"
-            payload = _fetch(path)
+        payload = _local_get_json("/api/v2/federated/libraries", timeout=4.0)
+    except (OSError, ValueError, urllib.error.URLError):
+        return []
+    out = []
+    for item in payload.get("libraries") or []:
+        if isinstance(item, dict):
+            out.append(item)
+    return out
+
+
+def _tables_via_local(lib_name: str, doc_ref: str, doc_path: str, lib_key: str = "") -> dict:
+    """本机回环取表：doc_ref 优先，其次 path（自己/管理员看得到目录时才用 path）。
+
+    lib_key 用于「在自己机器上取同事库的表」：本机是库主，可以代取，但目标库要按 libKey 指定。
+    """
+    params = {}
+    if doc_ref:
+        params["doc_ref"] = doc_ref
+    if doc_path:
+        params["path"] = doc_path
+    if lib_key:
+        params["libKey"] = lib_key
+    elif lib_name:
+        params["lib"] = lib_name
+    endpoint = "/api/v2/federated/tables"
+    try:
+        return _local_get_json(endpoint + "?" + urllib.parse.urlencode(params), timeout=12.0)
     except urllib.error.HTTPError as exc:
-        print(f"取表格失败：HTTP {exc.code}（路径不在这个库的索引里？）", file=sys.stderr)
-        return 4
-    except (OSError, ValueError, urllib.error.URLError) as exc:
-        print(f"取表格失败：{exc.__class__.__name__}", file=sys.stderr)
+        if exc.code == 404 and doc_path and not doc_path.endswith(".md"):
+            params["path"] = doc_path + ".md"
+            try:
+                return _local_get_json(endpoint + "?" + urllib.parse.urlencode(params), timeout=12.0)
+            except Exception:  # noqa: BLE001
+                return {}
+        return {}
+    except (OSError, ValueError, urllib.error.URLError):
+        return {}
+
+
+def _tables_via_legacy(lib: dict, doc_path: str) -> dict:
+    base = str(lib.get("url") or "").strip()
+    reason = _library_url_problem(base)
+    if reason:
+        return {}
+    params = {"path": doc_path}
+    personal = personal_name()
+    if personal:
+        params["name"] = personal
+    url = urllib.parse.urljoin(base, "api/tables") + "?" + urllib.parse.urlencode(params)
+    try:
+        return _get_json(url, timeout=8.0)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404 or doc_path.endswith(".md"):
+            return {}
+        params["path"] = doc_path + ".md"
+        try:
+            return _get_json(urllib.parse.urljoin(base, "api/tables") + "?" + urllib.parse.urlencode(params), timeout=8.0)
+        except Exception:  # noqa: BLE001
+            return {}
+    except (OSError, ValueError, urllib.error.URLError):
+        return {}
+
+
+def cmd_tables(args) -> int:
+    doc_ref = (getattr(args, "doc", "") or "").strip()
+    doc_path = (getattr(args, "path", "") or "").strip()
+    if not doc_ref and not doc_path:
+        print("请给 --doc <doc_ref> 或 --path <相对路径>。", file=sys.stderr)
+        return 2
+    channel = choose_channel()
+    lib_name = (args.lib or "").strip()
+    payload: dict = {}
+    label = ""
+
+    if channel in ("local", "hub"):
+        own = local_libraries()
+        is_own_lib = (not lib_name) or any(
+            lib_name in (lib.get("lib_name") or "", lib.get("name") or "") for lib in own)
+        if channel == "local":
+            # 本机是库主：自己的库直接按库名取；同事库先解析出 libKey 再由本机代取
+            lib_key = ""
+            if not is_own_lib:
+                for lib in _local_federated_libraries():
+                    owner = str(lib.get("ownerName") or lib.get("owner_name") or lib.get("name") or "")
+                    key = str(lib.get("key") or "")
+                    if lib_name in (owner, str(lib.get("libName") or lib.get("lib_name") or "")) or                             lib_name == key or lib_name == "lib-" + key:
+                        lib_key = key
+                        label = f"{owner}"
+                        break
+                if not lib_key:
+                    print(f"本机的联合清单里没有「{lib_name}」这个库（可能离线）。", file=sys.stderr)
+                    return 3
+            else:
+                label = f"本机 · {lib_name or '我的库'}"
+            payload = _tables_via_local("" if not lib_name or not is_own_lib else lib_name,
+                                        doc_ref, doc_path, lib_key=lib_key)
+        if not payload.get("tables") and channel == "hub":
+            payload = hub_skill_tables(lib_name, doc_ref=doc_ref, path=doc_path)
+            label = f"{lib_name or '中心代理'}"
+    else:
+        libs, _ = fetch_libraries(personal_name())
+        flat = _expand_named_libraries(libs)
+        match = [lib for lib in flat if lib_name in (lib.get("name") or "", lib.get("lib_name") or "")]
+        if not match:
+            print(f"没找到叫「{lib_name}」的库。", file=sys.stderr)
+            return 3
+        payload = _tables_via_legacy(match[0], doc_path)
+        label = f"{match[0].get('name')} 的库"
+
+    if not payload or not payload.get("tables"):
+        if doc_ref and not doc_path:
+            print("取表格失败：没拿到内容（doc_ref 是否属于该库？可先用 search 复现一条结果）。", file=sys.stderr)
+        else:
+            print("取表格失败：路径不在这个库的索引里，或对方拒绝了访问。", file=sys.stderr)
         return 4
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     tables = payload.get("tables", [])
-    print(f"{match[0].get('name')} 的库 · {path} · {len(tables)} 张表")
+    shown = _clean(payload.get("path") or payload.get("file") or doc_path or doc_ref, 200)
+    print(f"{_clean(label, 60)} · {shown} · {len(tables)} 张表")
     for n, table in enumerate(tables, 1):
-        context = table.get("context") or ""
+        context = _clean(table.get("context") or "", 120)
         print(f"\n表 {n}：{context}" if context else f"\n表 {n}")
         print(table.get("markdown") or table.get("text") or "")
+    return 0
+
+
+def cmd_bind(args) -> int:
+    name = (args.name or "").strip() or personal_name()
+    if not name:
+        print("请用 --name 给出姓名（与花名册一致）。", file=sys.stderr)
+        return 2
+    code = (args.code or "").strip()
+    if len(code) != 6 or not code.isdigit():
+        print("--code 必须是 6 位数字（向管理员索取设备激活码）。", file=sys.stderr)
+        return 2
+    url = hub_skill_url("/api/v2/hub/skill/bind")
+    if not url:
+        print("没有配置登记中心地址（config.json 的 registry 或环境变量 LANLIB_REGISTRY）。", file=sys.stderr)
+        return 3
+    body = json.dumps({"username": name, "activationCode": code, "deviceName": args.device or ""},
+                      ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=body, method="POST",
+                                 headers={"Content-Type": "application/json; charset=utf-8"})
+    opener = _OPENER
+    if url.lower().startswith("https://"):
+        ctx = _ssl_context(url)
+        if ctx is not None:
+            opener = _make_opener(ctx)
+    try:
+        with opener.open(req, timeout=8.0) as resp:
+            payload = json.loads(resp.read(MAX_RESPONSE_BYTES + 1).decode("utf-8") or "{}")
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = json.loads(exc.read().decode("utf-8")).get("error", "")
+        except Exception:  # noqa: BLE001
+            pass
+        print(f"绑定失败（HTTP {exc.code}）：{detail or '请向管理员确认激活码是否有效'}", file=sys.stderr)
+        return 4
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        print(f"绑定失败：{exc.__class__.__name__}", file=sys.stderr)
+        return 4
+    token = str(payload.get("skillToken") or "").strip()
+    if not payload.get("ok") or not token:
+        print(f"绑定失败：{payload.get('error') or '中心没有返回凭据'}", file=sys.stderr)
+        return 4
+    path = save_skill_token(token, str(payload.get("username") or name), str(payload.get("department") or ""))
+    # 顺带把姓名记下来（审计/分组用；授权只看凭据或 IP）
+    try:
+        (data_dir() / "identity.txt").write_text(str(payload.get("username") or name).strip(), encoding="utf-8")
+    except OSError:
+        pass
+    print(f"已绑定：{payload.get('username') or name}"
+          f"{('（' + str(payload.get('department')) + '）') if payload.get('department') else ''}")
+    print(f"只读凭据已保存到 {path}（本机加密；如需停用请让管理员在「管理后台 → 撤销设备」里删除）")
+    print("现在可以直接用：python query.py search <关键词>")
     return 0
 
 
@@ -980,6 +1663,22 @@ def cmd_whoami(args) -> int:
     current = personal_name()
     print(f"当前身份：{current or '（未登记，查询时匿名）'}")
     print(f"文件：{path}")
+    node = local_node(with_secret=False)
+    if node:
+        print(f"本机 LanDocShare：运行中（回环端口 {node['port']}）→ 检索走本机通道，可查本机私有库")
+    else:
+        print("本机 LanDocShare：未检测到 → 检索走中心单跳代理（或老直连）")
+    token = load_skill_token()
+    if token.get("token"):
+        print(f"Skill 只读凭据：已保存（{token.get('username') or '未知姓名'}，保存于 {token.get('saved_at') or '未知时间'}）")
+    else:
+        print("Skill 只读凭据：无（若是办公 Wi-Fi，请运行 bind --name <姓名> --code <6位激活码>）")
+    info = skill_whoami()
+    if info:
+        if info.get("ok"):
+            print(f"中心认定身份：{info.get('username')}（{info.get('authMode')}）")
+        else:
+            print(f"中心认定身份：未识别 —— {_clean(info.get('error') or '', 160)}")
     return 0
 
 
@@ -991,21 +1690,33 @@ def build_parser() -> argparse.ArgumentParser:
     libs.add_argument("--json", action="store_true")
     libs.set_defaults(func=cmd_libs)
 
-    search = sub.add_parser("search", help="全院一起查")
+    search = sub.add_parser("search", help="先自己的库、再同事的库")
     search.add_argument("query")
     search.add_argument("--lib", help="只查某个人的库（名字的一部分也行）")
+    search.add_argument("--scope", choices=["all", "self", "others"], default="all",
+                        help="all=自己+同事（默认）；self=只查自己的库；others=只查同事的库")
+    search.add_argument("--dir", default="", help="只在本机自己的库里按子目录过滤（同事库不开放目录）")
+    search.add_argument("--ext", default="", help="按扩展名过滤，如 docx")
+    search.add_argument("--strict", action="store_true", help="要求所有关键词同时命中")
     search.add_argument("--per-lib", type=int, default=PER_LIB_LIMIT, dest="per_lib")
     search.add_argument("--take", type=int, default=TAKE)
     search.add_argument("--json", action="store_true")
     search.set_defaults(func=cmd_search)
 
     tables = sub.add_parser("tables", help="取某篇文档里的表格")
-    tables.add_argument("--lib", required=True)
-    tables.add_argument("--path", required=True, help="搜索结果里那条相对路径")
+    tables.add_argument("--lib", default="", help="库主人姓名或 lib_key（查自己的库可不填）")
+    tables.add_argument("--doc", default="", help="搜索结果里的 doc_ref（推荐）")
+    tables.add_argument("--path", default="", help="搜索结果里的相对路径（本人/管理员可用）")
     tables.add_argument("--json", action="store_true")
     tables.set_defaults(func=cmd_tables)
 
-    whoami = sub.add_parser("whoami", help="登记/查看自己的名字（可选）")
+    bind = sub.add_parser("bind", help="用 6 位激活码换只读凭据（办公 Wi-Fi 首次使用）")
+    bind.add_argument("--name", default="", help="你的姓名（与花名册一致）")
+    bind.add_argument("--code", default="", help="管理员给的 6 位激活码")
+    bind.add_argument("--device", default="", help="设备名，便于管理员在后台识别")
+    bind.set_defaults(func=cmd_bind)
+
+    whoami = sub.add_parser("whoami", help="登记/查看自己的名字与当前通道")
     whoami.add_argument("--set", default=None)
     whoami.set_defaults(func=cmd_whoami)
     return parser
@@ -1013,6 +1724,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    # --take 只有 search 有；其它命令用默认值
+    if not hasattr(args, "take"):
+        args.take = TAKE
     return args.func(args)
 
 

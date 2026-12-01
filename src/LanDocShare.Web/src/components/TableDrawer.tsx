@@ -31,6 +31,8 @@ interface Props {
   rawPath?: string;
   libId?: string;
   libKey?: string;
+  /** 不透明文档句柄（第二批 P1-9）：普通成员看同事库时只有它能精确定位（纯文件名可能重名）。 */
+  docRef?: string;
   onClose: () => void;
 }
 
@@ -103,7 +105,7 @@ function renderRows(rows: TableCell[][]) {
   ));
 }
 
-export const TableDrawer: React.FC<Props> = ({ open, title, docPath, rawPath, libId, libKey, onClose }) => {
+export const TableDrawer: React.FC<Props> = ({ open, title, docPath, rawPath, libId, libKey, docRef, onClose }) => {
   const dialog = useRef<HTMLDialogElement>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -118,7 +120,7 @@ export const TableDrawer: React.FC<Props> = ({ open, title, docPath, rawPath, li
   }, [open]);
 
   useEffect(() => {
-    if (!open || !docPath) return;
+    if (!open || (!docPath && !docRef)) return;
     const request = new AbortController();
     setLoading(true);
     setError('');
@@ -127,7 +129,10 @@ export const TableDrawer: React.FC<Props> = ({ open, title, docPath, rawPath, li
     setCopiedIdx(undefined);
     setManualCopy(undefined);
 
-    const params = new URLSearchParams({ path: rawPath || docPath });
+    // 第二批 P1-9：有 doc_ref 就优先用它（同事库只回纯文件名 + 句柄，靠路径会撞同名文件）
+    const params = new URLSearchParams();
+    if (docRef) params.set('doc_ref', docRef);
+    if (rawPath || docPath) params.set('path', rawPath || docPath);
     if (libId) params.set('lib', libId);
     if (libKey) params.set('libKey', libKey);
     const endpoint = libKey ? '/api/v2/federated/tables' : '/api/tables';
@@ -140,7 +145,7 @@ export const TableDrawer: React.FC<Props> = ({ open, title, docPath, rawPath, li
         if (!request.signal.aborted) setLoading(false);
       });
     return () => request.abort();
-  }, [open, docPath, rawPath, libId, libKey]);
+  }, [open, docPath, rawPath, libId, libKey, docRef]);
 
   const parsedTables = useMemo(() => tables.map((item, index) => {
     const content = parseTable(item);

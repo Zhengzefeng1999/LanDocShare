@@ -28,7 +28,7 @@ public sealed class FederationMergeTests : IDisposable
         Directory.CreateDirectory(Path.GetTempPath());
         var cfg = new WorkspaceConfig
         {
-            OwnerName = "郑泽锋",
+            OwnerName = "张三",
             EnableLanDiscovery = false,
             RegistryUrl = "http://127.0.0.1:9",
             Fence = new IntranetFenceConfig
@@ -42,6 +42,8 @@ public sealed class FederationMergeTests : IDisposable
             Path.Combine(Path.GetTempPath(), $"landoc_merge_id_{Guid.NewGuid():N}"));
         using var svc = new DiscoveryAndFederationService(
             () => cfg, fence, identity, () => (8766, 0, "测试库"));
+        // 第二批 P1-9：本机地址集合改为显式注入，不再依赖跑测试这台机器恰好有哪些网卡
+        svc.SetLocalAddressesForTest(["10.91.249.250"]);
 
         var merge = typeof(DiscoveryAndFederationService)
             .GetMethod("MergeRegistryPayload", BindingFlags.Instance | BindingFlags.NonPublic)!
@@ -50,22 +52,22 @@ public sealed class FederationMergeTests : IDisposable
         var merged = new Dictionary<string, DiscoveredLibraryDto>(StringComparer.OrdinalIgnoreCase);
         foreach (var payload in payloads)
             merge.Invoke(svc, ["{ \"libraries\": " + payload + " }",
-                         "registry", "10.91.1.206", 8766, merged]);
+                         "registry", "10.91.249.206", 8766, merged]);
         return merged;
     }
 
     private const string FreshFromPrimaryHub = """
         [
-          {"key":"10.91.43.154:8766","name":"郑泽锋","ip":"10.91.43.154","port":8766,
-           "lib_name":"郑泽锋笔记本资料库","doc_count":8,"version":"1.1.2","department":"综合所",
+          {"key":"10.91.249.154:8766","name":"张三","ip":"10.91.249.154","port":8766,
+           "lib_name":"张三笔记本资料库","doc_count":8,"version":"1.1.2","department":"综合所",
            "scope":"Department","last_seen":"2026-11-28 21:24:22","age_seconds":11,"online":true}
         ]
         """;
 
     private const string StaleFromBackupHub = """
         [
-          {"key":"10.91.43.154:8766","name":"郑泽锋","ip":"10.91.43.154","port":8766,
-           "lib_name":"郑泽锋笔记本资料库","doc_count":8,"version":"1.1.1","department":"综合所",
+          {"key":"10.91.249.154:8766","name":"张三","ip":"10.91.249.154","port":8766,
+           "lib_name":"张三笔记本资料库","doc_count":8,"version":"1.1.1","department":"综合所",
            "scope":"Department","last_seen":"2026-11-28 20:51:17","age_seconds":1416.7,"online":false}
         ]
         """;
@@ -109,7 +111,7 @@ public sealed class FederationMergeTests : IDisposable
     {
         var cfg = new WorkspaceConfig
         {
-            OwnerName = "郑泽锋",
+            OwnerName = "张三",
             EnableLanDiscovery = false,
             RegistryUrl = "http://127.0.0.1:9",
             Fence = new IntranetFenceConfig { EnforceIntranetOnly = false, AllowedIntranetCidrs = ["10.91.0.0/16"] }

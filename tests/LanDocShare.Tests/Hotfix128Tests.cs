@@ -69,7 +69,7 @@ public sealed class Hotfix128Tests : IDisposable
     {
         var hubId = NodeIdentityStore.LoadOrCreate(Path.Combine(dir, "hub_id"));
         var store = new RegistryHubStore(Path.Combine(dir, "hub"), hubId);
-        store.EnsureBootstrapAdmin("管理员甲", "规划院", "10.91.1.9", hubId);
+        store.EnsureBootstrapAdmin("管理员甲", "规划院", "10.91.249.9", hubId);
         var cfg = new WorkspaceConfig
         {
             EnableLanDiscovery = false,

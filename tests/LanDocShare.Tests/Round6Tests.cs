@@ -67,7 +67,7 @@ public sealed class Round6Tests : IDisposable
     {
         // 折叠键里带库标识后，两个库各自的 reports/draft.md 必须是两条
         static string Key(string libKey, string path) => libKey + "|md|" + path.ToLowerInvariant();
-        Assert.NotEqual(Key("10.91.1.206:8766", "reports/draft.md"),
-                        Key("10.91.43.154:8766", "reports/draft.md"));
+        Assert.NotEqual(Key("10.91.249.206:8766", "reports/draft.md"),
+                        Key("10.91.249.154:8766", "reports/draft.md"));
     }
 }

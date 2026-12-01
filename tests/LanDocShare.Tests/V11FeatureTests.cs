@@ -23,17 +23,17 @@ public sealed class V11FeatureTests : IDisposable
         Directory.CreateDirectory(_root);
         var hubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "hub_id"));
         var store = new RegistryHubStore(Path.Combine(_root, "hub_state"), hubId);
-        store.EnsureBootstrapAdmin("郑泽锋", "规划院", "10.91.1.206", hubId);
+        store.EnsureBootstrapAdmin("张三", "规划院", "10.91.249.206", hubId);
         // P1-3：/api/v2/hub/department-roster 的本机路径现在要求「严格回环 + 本机管理员令牌」，
         // 不再把本机网卡 IP 当本机。本用例的客户端在中心同一台机器的回环上跑（没有中心的管理令牌），
         // 按「远端成员」路径鉴权 —— 把它当作中心机上登记的成员 IP 才符合生产语义。
-        Assert.True(store.UpsertUser("郑泽锋", "规划院", UserRole.SuperAdmin, ["10.91.1.206", "127.0.0.1"], actorRole: UserRole.SuperAdmin).Ok);
-        Assert.True(store.UpsertUser("陈工", "防洪减灾所", UserRole.Member, ["10.91.1.120"], actorRole: UserRole.SuperAdmin).Ok);
-        Assert.True(store.UpsertUser("外所同事", "战略所", UserRole.Member, ["10.91.1.150"], actorRole: UserRole.SuperAdmin).Ok);
+        Assert.True(store.UpsertUser("张三", "规划院", UserRole.SuperAdmin, ["10.91.249.206", "127.0.0.1"], actorRole: UserRole.SuperAdmin).Ok);
+        Assert.True(store.UpsertUser("测试库主", "防洪减灾所", UserRole.Member, ["10.91.249.120"], actorRole: UserRole.SuperAdmin).Ok);
+        Assert.True(store.UpsertUser("外所同事", "战略所", UserRole.Member, ["10.91.249.150"], actorRole: UserRole.SuperAdmin).Ok);
 
         var hubCfg = new WorkspaceConfig
         {
-            OwnerName = "郑泽锋",
+            OwnerName = "张三",
             Department = "规划院",
             EnableLanDiscovery = false,
             Fence = new IntranetFenceConfig { EnforceIntranetOnly = false, AllowedIntranetCidrs = ["10.91.0.0/16"] }
@@ -45,13 +45,13 @@ public sealed class V11FeatureTests : IDisposable
         var clientDir = Path.Combine(_root, "client_chen");
         var clientId = NodeIdentityStore.LoadOrCreate(clientDir);
         var now = DateTimeOffset.UtcNow;
-        var sig = hubId.SignAccountSession("陈工", UserRole.Member, clientId.DeviceId, now.ToString("O"), now.AddDays(7).ToString("O"));
+        var sig = hubId.SignAccountSession("测试库主", UserRole.Member, clientId.DeviceId, now.ToString("O"), now.AddDays(7).ToString("O"));
         var docsDir = Directory.CreateDirectory(Path.Combine(_root, "docs_chen")).FullName;
         File.WriteAllText(Path.Combine(docsDir, "flood.txt"), "防洪减灾工作指引 2026");
 
         var cfg = new WorkspaceConfig
         {
-            OwnerName = "陈工",
+            OwnerName = "测试库主",
             Department = "防洪减灾所",
             RegistryUrl = $"http://127.0.0.1:{hubPort}",
             DefaultScope = ShareScope.Department,
@@ -64,10 +64,10 @@ public sealed class V11FeatureTests : IDisposable
             },
             AccountSession = new UserAccountSession
             {
-                Username = "陈工",
+                Username = "测试库主",
                 Department = "防洪减灾所",
                 Role = UserRole.Member,
-                VerifiedIp = "10.91.1.120",
+                VerifiedIp = "10.91.249.120",
                 AuthMode = "StaticIp",
                 HubUrl = $"http://127.0.0.1:{hubPort}",
                 HubPublicKeyPem = hubId.PublicKeyPem,
@@ -110,7 +110,7 @@ public sealed class V11FeatureTests : IDisposable
         Assert.Equal("防洪减灾所", dashDoc.RootElement.GetProperty("departmentSync").GetProperty("department").GetString());
 
         // 2) 用模拟单位内网网卡验证普通成员强制围栏 + 中心签名锚点 + 部门共享鉴权 + 新同事即时同步 + 切家用网 0 秒熔断
-        string simIp = "10.91.1.120";
+        string simIp = "10.91.249.120";
         using var simFence = new IntranetFenceService(
             () => host.Config,
             () => false,
@@ -125,22 +125,22 @@ public sealed class V11FeatureTests : IDisposable
             host.GetDepartmentAuthorizedPeers);
 
         // 中心花名册中的其他专业所同事（外所同事）同样属于本部门全员，部门共享模式下应允许访问；未入花名册的 IP 一律拦截
-        Assert.True(deptAuth.Authorize("10.91.1.150", "GET", "/api/search?q=防洪", "外所同事", null, null, null, cfg.Libraries[0]).Allowed);
-        Assert.False(deptAuth.Authorize("10.91.1.199", "GET", "/api/search?q=防洪", "未入名单外部人员", null, null, null, cfg.Libraries[0]).Allowed);
-        Assert.False(deptAuth.Authorize("10.91.1.121", "GET", "/api/search?q=防洪", "新入部同事", null, null, null, cfg.Libraries[0]).Allowed);
+        Assert.True(deptAuth.Authorize("10.91.249.150", "GET", "/api/search?q=防洪", "外所同事", null, null, null, cfg.Libraries[0]).Allowed);
+        Assert.False(deptAuth.Authorize("10.91.249.199", "GET", "/api/search?q=防洪", "未入名单外部人员", null, null, null, cfg.Libraries[0]).Allowed);
+        Assert.False(deptAuth.Authorize("10.91.249.121", "GET", "/api/search?q=防洪", "新入部同事", null, null, null, cfg.Libraries[0]).Allowed);
 
         long vBefore = store.RosterVersion;
-        Assert.True(store.UpsertUser("新入部同事", "防洪减灾所", UserRole.Member, ["10.91.1.121"], actorRole: UserRole.SuperAdmin).Ok);
+        Assert.True(store.UpsertUser("新入部同事", "防洪减灾所", UserRole.Member, ["10.91.249.121"], actorRole: UserRole.SuperAdmin).Ok);
         Assert.True(store.RosterVersion > vBefore);
 
         Assert.True(await host.SyncDepartmentRosterAsync(force: true));
-        Assert.True(deptAuth.Authorize("10.91.1.121", "GET", "/api/search?q=防洪", "新入部同事", null, null, null, cfg.Libraries[0]).Allowed);
-        Assert.True(deptAuth.Authorize("10.91.1.150", "GET", "/api/search?q=防洪", "外所同事", null, null, null, cfg.Libraries[0]).Allowed);
-        Assert.False(deptAuth.Authorize("10.91.1.199", "GET", "/api/search?q=防洪", "未入名单外部人员", null, null, null, cfg.Libraries[0]).Allowed);
+        Assert.True(deptAuth.Authorize("10.91.249.121", "GET", "/api/search?q=防洪", "新入部同事", null, null, null, cfg.Libraries[0]).Allowed);
+        Assert.True(deptAuth.Authorize("10.91.249.150", "GET", "/api/search?q=防洪", "外所同事", null, null, null, cfg.Libraries[0]).Allowed);
+        Assert.False(deptAuth.Authorize("10.91.249.199", "GET", "/api/search?q=防洪", "未入名单外部人员", null, null, null, cfg.Libraries[0]).Allowed);
 
         simIp = "192.168.0.101";
         Assert.False(simFence.RefreshNow().IsAllowedToShare);
-        Assert.False(deptAuth.Authorize("10.91.1.121", "GET", "/api/search?q=防洪", "新入部同事", null, null, null, cfg.Libraries[0]).Allowed);
+        Assert.False(deptAuth.Authorize("10.91.249.121", "GET", "/api/search?q=防洪", "新入部同事", null, null, null, cfg.Libraries[0]).Allowed);
 
         // 3) 校验 Hub 下发的部门全员名单签名防篡改（ALL 覆盖各下属专业所）
         var snap = host.GetDepartmentRosterSnapshot();
@@ -187,7 +187,7 @@ public sealed class V11FeatureTests : IDisposable
                 Username = "普通管理员",
                 Department = "水文所",
                 Role = UserRole.Admin,
-                VerifiedIp = "10.91.1.180",
+                VerifiedIp = "10.91.249.180",
                 AuthMode = "StaticIp",
                 HubUrl = "http://127.0.0.1:9",
                 HubPublicKeyPem = hubId.PublicKeyPem,
@@ -251,11 +251,11 @@ public sealed class V11FeatureTests : IDisposable
                 cmd.ExecuteNonQuery();
             }
 
-            InsertRow(today.AddDays(-35), "10.91.1.10", "过期记录", "/api/search", 200, "旧词", 3);
-            InsertRow(today.AddDays(-5), "10.91.1.20", "张三", "/api/search", 200, "丰城", 2);
-            InsertRow(today.AddDays(-2), "10.91.1.21", "李四", "/api/search", 200, "缺口词", 0);
-            InsertRow(today.AddHours(10), "10.91.1.22", "王五", "/api/search", 200, "水面线", 5);
-            InsertRow(today.AddHours(11), "10.91.1.99", "陌生IP", "/api/search", 401, "", 0);
+            InsertRow(today.AddDays(-35), "10.91.249.10", "过期记录", "/api/search", 200, "旧词", 3);
+            InsertRow(today.AddDays(-5), "10.91.249.20", "张三", "/api/search", 200, "丰城", 2);
+            InsertRow(today.AddDays(-2), "10.91.249.21", "李四", "/api/search", 200, "缺口词", 0);
+            InsertRow(today.AddHours(10), "10.91.249.22", "王五", "/api/search", 200, "水面线", 5);
+            InsertRow(today.AddHours(11), "10.91.249.99", "陌生IP", "/api/search", 401, "", 0);
         }
 
         int pruned = idx.PruneOldAuditRecords(30);
@@ -273,7 +273,7 @@ public sealed class V11FeatureTests : IDisposable
 
         var sevenDayVisitor = idx.QueryAudit(new AuditQueryFilter(Range: "7d", Visitor: "张三", QueryText: "丰城", IncludeDenied: true));
         Assert.Single(sevenDayVisitor.Events);
-        Assert.Equal("10.91.1.20", sevenDayVisitor.Events[0].Ip);
+        Assert.Equal("10.91.249.20", sevenDayVisitor.Events[0].Ip);
         Assert.Single(sevenDayVisitor.DeniedEvents);
     }
 
@@ -352,18 +352,18 @@ public sealed class V11FeatureTests : IDisposable
             {
               "libraries": [
                 {
-                  "key": "10.91.1.197:8768",
-                  "name": "陈鋆的资料库",
-                  "ip": "10.91.1.197",
+                  "key": "10.91.249.197:8768",
+                  "name": "李四的资料库",
+                  "ip": "10.91.249.197",
                   "port": 8768,
-                  "lib_name": "陈鋆的资料库",
+                  "lib_name": "李四的资料库",
                   "doc_count": 1093,
                   "version": "0.2.31"
                 },
                 {
-                  "key": "10.91.1.198:8768",
-                  "name": "陈鋆的资料库",
-                  "ip": "10.91.1.198",
+                  "key": "10.91.249.198:8768",
+                  "name": "李四的资料库",
+                  "ip": "10.91.249.198",
                   "port": 8768,
                   "doc_count": 55,
                   "version": "0.2.31"
@@ -375,19 +375,19 @@ public sealed class V11FeatureTests : IDisposable
         var parsed = LanDocRuntimeHost.ParsePeerHubLibraries(doc.RootElement.GetProperty("libraries"));
         Assert.Equal(2, parsed.Count);
         Assert.Equal(1093, parsed[0].DocCount);
-        Assert.Equal("陈鋆的资料库", parsed[0].LibName);
+        Assert.Equal("李四的资料库", parsed[0].LibName);
 
         store.MergePeerHubLibraries(parsed);
         // 桥接条目 allow_cidrs 为空：对中心允许网段内的来源可见（复审 A-2），网段由调用方传入，与生产 /libraries 路由一致
-        var visible = store.GetVisibleLibraries("10.91.1.206", allowedViewerCidrs: ["10.91.0.0/16"]);
-        var chen1 = visible.First(x => (string)x["key"] == "10.91.1.197:8768");
+        var visible = store.GetVisibleLibraries("10.91.249.206", allowedViewerCidrs: ["10.91.0.0/16"]);
+        var chen1 = visible.First(x => (string)x["key"] == "10.91.249.197:8768");
         Assert.Equal(1093, (int)chen1["doc_count"]);
-        Assert.Equal("陈鋆的资料库", (string)chen1["lib_name"]);
+        Assert.Equal("李四的资料库", (string)chen1["lib_name"]);
 
         // 即使旧节点没传 lib_name 且 name 本身已以“资料库”结尾，也不应拼出“的资料库的资料库”
-        var chen2 = visible.First(x => (string)x["key"] == "10.91.1.198:8768");
+        var chen2 = visible.First(x => (string)x["key"] == "10.91.249.198:8768");
         Assert.Equal(55, (int)chen2["doc_count"]);
-        Assert.Equal("陈鋆的资料库", (string)chen2["lib_name"]);
+        Assert.Equal("李四的资料库", (string)chen2["lib_name"]);
     }
 
     public void Dispose()

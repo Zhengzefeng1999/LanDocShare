@@ -97,6 +97,12 @@ public sealed class RegistryHubStore
 
     public string RosterFilePath => _rosterFile;
     public string UsersFilePath => _usersFile;
+
+    /// <summary>本中心库主的姓名（用于代 Skill 请求同事库时自称的身份）。</summary>
+    public string SelfOwnerName { get; set; } = "";
+
+    /// <summary>登录/绑定类操作的按 IP 限流（与 AuthenticateUser 共用同一只桶）。</summary>
+    public bool LoginRateLimitAllows(string clientIp) => _loginRateLimiter.Allow(NetworkUtils.NormalizeIp(clientIp));
     /// <summary>中心审计日志（追加式，每行一个 JSON：ts/ip/device/user/action/result/detail）。复审 A-9。public 供端点层（RegistryHubServerHost）记录。</summary>
     public string AuditLogPath => _auditFile;
 
@@ -1124,6 +1130,191 @@ public sealed class RegistryHubStore
         }
     }
 
+    // =====================================================================
+    // 第二批 P1-9：纯 Skill 只读凭据（中心单跳 HTTPS 代理）
+    //
+    // 场景：同事机器上没装 LanDocShare（或没开），但想用 AI Skill 查院内资料。
+    //   · 有线固定 IP → /whoami 直接按 TCP 真实来源 IP 认人，零输入（authMode=StaticIp）；
+    //   · 办公 Wi-Fi 动态 IP → 管理员给一个 6 位激活码，`query.py bind --name X --code 123456`
+    //     换一把 32 字节高熵只读令牌（服务端**只存 SHA-256 哈希**）。
+    // 令牌记在用户名下的 BoundDevices（BoundSource=SkillActivationCode），所以现有
+    // 「管理后台 → 撤销设备」一键就能将它吊销；吊销后 /whoami 立即不再认可。
+    // =====================================================================
+
+    public const string SkillBoundSource = "SkillActivationCode";
+    public const int SkillTokenBytes = 32;
+
+    /// <summary>
+    /// 用一次性 6 位激活码换取只读 Skill 令牌。成功时返回**明文令牌**（仅此一次）。
+    /// 设备标识由令牌哈希推导（deviceId 本身也是哈希，不含可反推信息），公钥留空以便与
+    /// 「设备钥匙」区分开（空公钥的 BoundDevice 不会被当成签名设备）。
+    /// </summary>
+    public (bool Ok, string Error, string SkillToken, string Username, string Department) BindSkillToken(
+        string clientIp, string username, string activationCode, string deviceLabel)
+    {
+        var normIp = NetworkUtils.NormalizeIp(clientIp);
+        var cleanName = (username ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(cleanName))
+            return (false, "请提供姓名 username", "", "", "");
+        var code = (activationCode ?? "").Trim();
+        if (code.Length != 6 || !code.All(char.IsAsciiDigit))
+            return (false, "激活码必须是 6 位数字，请向管理员获取", "", "", "");
+
+        lock (_usersLock)
+        {
+            var user = FindUserByNameUnsafe(cleanName);
+            if (user is null || user.DeletedAtUnix > 0)
+            {
+                Audit("skill.bind", normIp, cleanName, "", "rejected", "账号不存在");
+                return (false, "全院花名册中未找到该账号，请联系管理员", "", "", "");
+            }
+            if (!user.Enabled)
+            {
+                Audit("skill.bind", normIp, cleanName, "", "rejected", "账号已停用");
+                return (false, "该账号已被停用，请联系管理员", "", "", "");
+            }
+            if (!_activationCodes.TryGetValue(code, out var pending) ||
+                pending.ExpiresAt <= DateTime.UtcNow ||
+                !pending.Username.Equals(user.Username, StringComparison.OrdinalIgnoreCase))
+            {
+                Audit("skill.bind", normIp, user.Username, "", "rejected", "激活码无效或过期");
+                return (false, "激活码无效、已过期或与当前姓名不匹配，请联系管理员重新生成", "", "", "");
+            }
+
+            // 32 字节高熵令牌；服务端只存 SHA-256 哈希
+            var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(SkillTokenBytes)).ToLowerInvariant();
+            var hash = NodeIdentityStore.Sha256Hex(token);
+            var deviceId = "skill-" + hash[..20];
+            var nowOffset = DateTimeOffset.UtcNow;
+            var nowText = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            user.BoundDevices.RemoveAll(d => d.SkillTokenHash.Length > 0 && d.SkillTokenHash.Equals(hash, StringComparison.OrdinalIgnoreCase));
+            user.BoundDevices.Add(new BoundDevice
+            {
+                DeviceId = deviceId,
+                DeviceLabel = string.IsNullOrWhiteSpace(deviceLabel) ? "AI Skill 只读凭据" : deviceLabel.Trim(),
+                PublicKeyPem = "",                       // 空公钥 = 不是签名设备，不会被当成 DeviceKey 身份
+                SkillTokenHash = hash,
+                BoundAt = nowOffset.ToString("O"),
+                LastIp = normIp,
+                LastUsedAt = nowText,
+                BoundSource = SkillBoundSource
+            });
+            user.RevokedDevices.Remove(deviceId);
+            user.UpdatedAtUnix = Math.Max(nowOffset.ToUnixTimeMilliseconds(), user.UpdatedAtUnix + 1);
+            _activationCodes.TryRemove(code, out _);            // 一次性激活码：绑定成功即作废
+            SaveUsersToDisk();
+            Audit("skill.bind", normIp, user.Username, deviceId, "ok", "只读 Skill 凭据已签发");
+            return (true, "", token, user.Username, user.Department);
+        }
+    }
+
+    /// <summary>校验 Skill 只读令牌（只比对哈希；已停用/已吊销/已删号一律不认）。</summary>
+    public (bool Ok, string Username, string Department) ValidateSkillToken(string skillToken)
+    {
+        var token = (skillToken ?? "").Trim();
+        if (token.Length != SkillTokenBytes * 2) return (false, "", "");
+        var hash = NodeIdentityStore.Sha256Hex(token);
+        lock (_usersLock)
+        {
+            foreach (var user in _users.Values.Where(u => u.DeletedAtUnix == 0 && u.Enabled))
+            {
+                var dev = user.BoundDevices.FirstOrDefault(d =>
+                    d.SkillTokenHash.Length > 0 &&
+                    string.Equals(d.SkillTokenHash, hash, StringComparison.OrdinalIgnoreCase));
+                if (dev is null) continue;
+                if (IsDeviceRevoked(user, dev))
+                {
+                    Audit("skill.whoami", "", user.Username, dev.DeviceId, "revoked", "凭据已吊销");
+                    return (false, "", "");
+                }
+                return (true, user.Username, user.Department);
+            }
+        }
+        return (false, "", "");
+    }
+
+    /// <summary>
+    /// 按 TCP 真实来源 IP 认人（有线固定 IP 零输入）。
+    /// 唯一命中 → 返回该成员；同 IP 命中多人 → Ambiguous + 候选人名单（只给姓名，不暴露任何凭据）。
+    /// </summary>
+    public (bool Ok, bool Ambiguous, string Username, string Department, List<string> Candidates) ResolveMemberByStaticIp(string clientIp)
+    {
+        var normIp = NetworkUtils.NormalizeIp(clientIp);
+        if (string.IsNullOrWhiteSpace(normIp) || NetworkUtils.IsLoopback(normIp))
+            return (false, false, "", "", []);
+        lock (_usersLock)
+        {
+            var hits = _users.Values
+                .Where(u => u.DeletedAtUnix == 0 && u.Enabled &&
+                            u.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normIp))
+                .OrderBy(u => u.Username, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (hits.Count == 0) return (false, false, "", "", []);
+            if (hits.Count > 1) return (false, true, "", "", hits.Select(h => h.Username).Take(10).ToList());
+            return (true, false, hits[0].Username, hits[0].Department, []);
+        }
+    }
+
+    /// <summary>
+    /// 中心单跳代理要用的在线部门共享库清单（**绝不包含任何同事的 ip/port/url**）。
+    /// 只给 lib_key（脱敏后的）、库主人姓名、库名、篇数、在线状态、心跳秒数。
+    /// </summary>
+    /// <summary>
+    /// 纯 Skill 只读代理可见的库（第二批 P1-9）：只给「部门共享」的在线库。
+    /// 受限库 / 仅本机自用库按设计不进中心名单，这里更不许被代理顺手带出来。
+    /// </summary>
+    internal static bool SkillVisibleLibrary(RegisteredLibraryEntry e)
+    {
+        if (!string.IsNullOrWhiteSpace(e.Scope) &&
+            !e.Scope.Equals("Department", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (e.BridgedFromPeer && !e.Verified) return false;   // 未验签的桥接条目不当检索目标
+        return true;
+    }
+
+    public List<Dictionary<string, object>> GetOnlineLibrariesForSkill(int max = 200)
+    {
+        if (PruneExpired() > 0) SaveToDisk();
+        double now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var list = new List<Dictionary<string, object>>();
+        foreach (var e in _entries.Values)
+        {
+            if (!SkillVisibleLibrary(e)) continue;
+            double age = Math.Max(0, now - e.LastSeenUnix);
+            bool online = age <= OnlineTtlSeconds;
+            if (!online) continue;
+            list.Add(new Dictionary<string, object>
+            {
+                ["lib_key"] = PeerAuthService.MakePublicLibKey(e.Key),
+                ["name"] = e.Name,
+                ["lib_name"] = e.LibName,
+                ["doc_count"] = e.DocCount,
+                ["online"] = online,
+                ["age_seconds"] = Math.Round(age, 1)
+            });
+        }
+        return list
+            .OrderBy(x => (string)x["name"], StringComparer.OrdinalIgnoreCase)
+            .ThenBy(x => (string)x["lib_name"], StringComparer.OrdinalIgnoreCase)
+            .Take(Math.Clamp(max, 1, 1000))
+            .ToList();
+    }
+
+    /// <summary>
+    /// 中心代查：返回「库标识 → 回环入口」的清单（只给服务端内部用）。
+    /// 普通成员只会拿到在线部门共享库，retrieve 时再用 lib_key / 库主人名筛选。
+    /// </summary>
+    public List<RegisteredLibraryEntry> GetOnlineLibraryEntries(int max = 200)
+    {
+        if (PruneExpired() > 0) SaveToDisk();
+        double now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        return _entries.Values
+            .Where(e => now - e.LastSeenUnix <= OnlineTtlSeconds && SkillVisibleLibrary(e))
+            .OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase)
+            .Take(Math.Clamp(max, 1, 1000))
+            .ToList();
+    }
+
     public (bool Ok, bool NeedsActivationCode, string Message, UserAccountSession? Session) AuthenticateUser(
         string clientIp,
         string username,
@@ -1620,6 +1811,8 @@ public sealed class RegistryHubStore
         {
             Username = u.Username,
             Department = u.Department.Trim(),
+            // 第二批 P1-9：角色随花名册下发（签名覆盖整个 members JSON），库端据此决定是否放宽目录分层
+            Role = u.Role,
             StaticIps = u.StaticIps.Where(s => !string.IsNullOrWhiteSpace(s)).Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
             BoundDevices = u.BoundDevices
                 .Where(d => !string.IsNullOrWhiteSpace(d.DeviceId) && !string.IsNullOrWhiteSpace(d.PublicKeyPem))
@@ -2609,6 +2802,236 @@ public static class RegistryHubServerHost
             }
         });
 
+        // =====================================================================
+        // 第二批 P1-9：纯 Skill 只读凭据 + 中心单跳 HTTPS 只读代理
+        //   · /api/v2/hub/skill/bind   6 位激活码 → 32 字节只读令牌（只存哈希，记入 BoundDevices 可一键吊销）
+        //   · /api/v2/hub/skill/whoami 先验 X-LanDoc-Skill-Token，再按 TCP 真实来源 IP 认人（有线零输入）
+        //   · /api/v2/hub/skill/libs|search|tables 由中心代查，**绝不向客户端暴露任何同事 ip/port/url**
+        // =====================================================================
+        static string SkillDeptOf(string department) => string.IsNullOrWhiteSpace(department) ? "" : department.Trim();
+
+        (bool Ok, string Name, string Dept, string Mode, IResult? Fail) ResolveSkillIdentity(HttpContext ctx, string ip)
+        {
+            var headerToken = ctx.Request.Headers["X-LanDoc-Skill-Token"].ToString().Trim();
+            if (headerToken.Length > 0)
+            {
+                var (tokOk, tokUser, tokDept) = store.ValidateSkillToken(headerToken);
+                if (tokOk) return (true, tokUser, SkillDeptOf(tokDept), "SkillToken", null);
+                return (false, "", "", "", Results.Json(new
+                {
+                    ok = false,
+                    error = "Skill 只读凭据无效、已被管理员吊销或账号已停用。" +
+                            "请重新向管理员获取 6 位激活码，然后运行：python query.py bind --name <你的姓名> --code <6位激活码>"
+                }, statusCode: 401));
+            }
+
+            var byIp = store.ResolveMemberByStaticIp(ip);
+            if (byIp.Ok) return (true, byIp.Username, SkillDeptOf(byIp.Department), "StaticIp", null);
+            if (byIp.Ambiguous)
+                return (false, "", "", "", Results.Json(new
+                {
+                    ok = false,
+                    ambiguous = true,
+                    candidates = byIp.Candidates,
+                    error = "当前办公 IP 同时命中多个院内账号，请用 6 位激活码绑定：python query.py bind --name <你的姓名> --code <6位激活码>"
+                }, statusCode: 409));
+
+            return (false, "", "", "", Results.Json(new
+            {
+                ok = false,
+                currentIp = ip,
+                error = "未能识别当前设备身份。" +
+                        "① 单位办公有线（固定 IP）建议把本机 IP 报给管理员登记进花名册；" +
+                        "② 办公 Wi-Fi / 家里：向管理员要 6 位激活码，然后运行 python query.py bind --name <你的姓名> --code <6位激活码>"
+            }, statusCode: 401));
+        }
+
+        app.MapPost("/api/v2/hub/skill/bind", async (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            if (!store.LoginRateLimitAllows(ip))
+                return Results.Json(new { ok = false, error = "绑定尝试过于频繁，请稍后再试" }, statusCode: 429);
+            if (!ctx.Request.HasJsonContentType())
+                return Results.Json(new { ok = false, error = "请求必须使用 application/json" }, statusCode: 415);
+            string username = "", code = "", deviceName = "";
+            try
+            {
+                var (bodyJson, _) = await ReadRawBodyAsync(ctx);
+                using var doc = JsonDocument.Parse(bodyJson);
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object)
+                    return Results.Json(new { ok = false, error = "请求体必须是 JSON 对象" }, statusCode: 400);
+                username = ReadStringProp(root, "username");
+                code = ReadStringProp(root, "activationCode");
+                deviceName = ReadStringProp(root, "deviceName");
+            }
+            catch (JsonException)
+            {
+                return Results.Json(new { ok = false, error = "请求体不是合法 JSON" }, statusCode: 400);
+            }
+
+            var (ok, err, token, user, dept) = store.BindSkillToken(ip, username, code, deviceName);
+            if (!ok) return Results.Json(new { ok = false, error = err }, statusCode: 401);
+            return Results.Json(new
+            {
+                ok = true,
+                username = user,
+                department = SkillDeptOf(dept),
+                skillToken = token,               // 只在这里返回一次；客户端自己加密保存
+                authMode = "SkillToken",
+                readOnly = true,
+                message = "已签发只读检索凭据。请把它存进本机 config.json 的 skill_token，之后不需要再输入激活码；" +
+                          "如需停用，请让管理员在「管理后台 → 撤销设备」里删除这条记录。"
+            });
+        });
+
+        app.MapGet("/api/v2/hub/skill/whoami", (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var id = ResolveSkillIdentity(ctx, ip);
+            if (id.Fail is not null) return id.Fail;
+            return Results.Json(new
+            {
+                ok = true,
+                username = id.Name,
+                department = id.Dept,
+                authMode = id.Mode,
+                readOnly = true
+            });
+        });
+
+        app.MapGet("/api/v2/hub/skill/libs", (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var id = ResolveSkillIdentity(ctx, ip);
+            if (id.Fail is not null) return id.Fail;
+            var libs = store.GetOnlineLibrariesForSkill();
+            return Results.Json(new
+            {
+                ok = true,
+                username = id.Name,
+                authMode = id.Mode,
+                count = libs.Count,
+                libraries = libs          // 只有 lib_key / name / lib_name / doc_count / online / age_seconds
+            });
+        });
+
+        app.MapGet("/api/v2/hub/skill/search", async (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var id = ResolveSkillIdentity(ctx, ip);
+            if (id.Fail is not null) return id.Fail;
+            var q = ctx.Request.Query;
+            var query = (q["q"].ToString() ?? "").Trim();
+            if (query.Length == 0) return Results.Json(new { ok = false, error = "q required" }, statusCode: 400);
+            if (query.Length > 200) query = query[..200];
+            var libSelector = (q["lib"].ToString() ?? "").Trim();
+            var extFilter = (q["ext"].ToString() ?? "").Trim();
+            int limit = int.TryParse(q["limit"].ToString(), out var lim) ? Math.Clamp(lim, 1, 20) : 8;
+
+            var entries = store.GetOnlineLibraryEntries();
+            if (libSelector.Length > 0)
+            {
+                entries = entries.Where(e =>
+                    e.Name.Equals(libSelector, StringComparison.OrdinalIgnoreCase) ||
+                    e.LibName.Equals(libSelector, StringComparison.OrdinalIgnoreCase) ||
+                    PeerAuthService.MakePublicLibKey(e.Key).Equals(libSelector, StringComparison.OrdinalIgnoreCase) ||
+                    PeerAuthService.MakePublicLibKey(e.Key).Equals("lib-" + libSelector, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+            }
+
+            var results = new List<object>();
+            var unreachable = new List<string>();
+            int answered = 0;
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+            cts.CancelAfter(TimeSpan.FromSeconds(5));
+            var gate = new SemaphoreSlim(8, 8);
+            var tasks = entries.Select(async (RegisteredLibraryEntry e) =>
+            {
+                (RegisteredLibraryEntry? Entry, List<Dictionary<string, object>>? Hits) outcome;
+                try
+                {
+                    await gate.WaitAsync(cts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return ((RegisteredLibraryEntry?)null, (List<Dictionary<string, object>>?)null);
+                }
+                try
+                {
+                    var hits = await ProxyPeerSearchAsync(store, e, query, extFilter, limit, cts.Token).ConfigureAwait(false);
+                    return ((RegisteredLibraryEntry?)e, hits);
+                }
+                catch (OperationCanceledException)
+                {
+                    return ((RegisteredLibraryEntry?)e, (List<Dictionary<string, object>>?)null);
+                }
+                finally { gate.Release(); }
+            }).ToList();
+            var gathered = await Task.WhenAll(tasks).ConfigureAwait(false);
+            foreach (var (hitEntry, hits) in gathered)
+            {
+                if (hitEntry is null) continue;
+                if (hits is null) { unreachable.Add(hitEntry.Name); continue; }
+                answered++;
+                results.AddRange(hits);
+            }
+
+            store.Audit("skill.search", ip, id.Name, "", "ok", $"q={query} libs={entries.Count} answered={answered} hits={results.Count}");
+            return Results.Json(new
+            {
+                ok = true,
+                username = id.Name,
+                authMode = id.Mode,
+                query,
+                librariesQueried = entries.Count,
+                librariesAnswered = answered,
+                unreachable,
+                count = results.Count,
+                results
+            });
+        });
+
+        app.MapGet("/api/v2/hub/skill/tables", async (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var id = ResolveSkillIdentity(ctx, ip);
+            if (id.Fail is not null) return id.Fail;
+            var q = ctx.Request.Query;
+            var libSelector = (q["lib"].ToString() ?? "").Trim();
+            var docRef = (q["doc_ref"].ToString() ?? "").Trim();
+            var path = (q["path"].ToString() ?? "").Trim();
+            if (libSelector.Length == 0)
+                return Results.Json(new { ok = false, error = "lib required（库主人姓名或 lib_key）" }, statusCode: 400);
+            if (docRef.Length == 0 && path.Length == 0)
+                return Results.Json(new { ok = false, error = "doc_ref 或 path 至少给一个" }, statusCode: 400);
+
+            var entry = store.GetOnlineLibraryEntries().FirstOrDefault(e =>
+                e.Name.Equals(libSelector, StringComparison.OrdinalIgnoreCase) ||
+                e.LibName.Equals(libSelector, StringComparison.OrdinalIgnoreCase) ||
+                PeerAuthService.MakePublicLibKey(e.Key).Equals(libSelector, StringComparison.OrdinalIgnoreCase) ||
+                PeerAuthService.MakePublicLibKey(e.Key).Equals("lib-" + libSelector, StringComparison.OrdinalIgnoreCase));
+            if (entry is null)
+                return Results.Json(new { ok = false, error = "未找到该知识库（可能已下线）" }, statusCode: 404);
+
+            var payload = await ProxyPeerTablesAsync(store, ip, entry, docRef, path, ctx.RequestAborted).ConfigureAwait(false);
+            if (payload is null)
+                return Results.Json(new { ok = false, error = "未能从目标知识库获取表格（路径不存在或无权限）" }, statusCode: 404);
+            store.Audit("skill.tables", ip, id.Name, "", "ok", $"lib={entry.Name} doc_ref={docRef}");
+            return Results.Json(new
+            {
+                ok = true,
+                username = id.Name,
+                authMode = id.Mode,
+                lib_key = PeerAuthService.MakePublicLibKey(entry.Key),
+                lib_owner = entry.Name,
+                doc_ref = docRef,
+                file = payload.Value.File,
+                count = payload.Value.Count,
+                tables = payload.Value.Tables
+            });
+        });
+
         app.MapGet("/skill.zip", (HttpContext ctx) =>
         {
             if (!GuardCidr(ctx, out _)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
@@ -2704,6 +3127,110 @@ public static class RegistryHubServerHost
         });
 
         return app;
+    }
+
+    /// <summary>从 JSON 对象里安全读一个字符串字段（类型不对就当空串，绝不抛异常）。</summary>
+    internal static string ReadStringProp(JsonElement root, string name)
+        => root.ValueKind == JsonValueKind.Object && root.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.String
+            ? (el.GetString() ?? "").Trim()
+            : "";
+
+    /// <summary>
+    /// 第二批 P1-9：中心代一个纯 Skill 用户去请求同事库的 /api/search。
+    /// 中心用**自己的设备签名**发出请求（同事库按花名册里的管理员/成员身份验签），
+    /// 返回给客户端的每条结果只保留「库主人 + 纯文件名 + doc_ref + lib_key」，绝不带 ip/url/目录。
+    /// 失败时返回 null（该库记入 unreachable）。
+    /// </summary>
+    private static async Task<List<Dictionary<string, object>>?> ProxyPeerSearchAsync(
+        RegistryHubStore store, RegisteredLibraryEntry entry,
+        string query, string extFilter, int limit, CancellationToken ct)
+    {
+        if (!RegistryHubStore.SkillVisibleLibrary(entry)) return null;
+        var scheme = entry.Https ? "https" : "http";
+        var baseUri = new UriBuilder(scheme, entry.Ip, entry.Port).Uri;
+        var pathAndQuery = $"/api/search?q={Uri.EscapeDataString(query)}&limit={limit}" +
+                           (string.IsNullOrWhiteSpace(extFilter) ? "" : $"&ext={Uri.EscapeDataString(extFilter)}");
+        try
+        {
+            using var http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(3), maxConnectionsPerServer: 4, allowAutoRedirect: false);
+            using var req = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, pathAndQuery));
+            var target = $"{baseUri.Host}:{baseUri.Port}".ToLowerInvariant();
+            foreach (var (hk, hv) in store.Identity.SignOutboundHeaders("GET", pathAndQuery, store.SelfOwnerName, target, null))
+                req.Headers.TryAddWithoutValidation(hk, hv);
+            using var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return null;
+            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(body);
+            var outRows = new List<Dictionary<string, object>>();
+            if (!doc.RootElement.TryGetProperty("results", out var arr) || arr.ValueKind != JsonValueKind.Array) return outRows;
+            foreach (var row in arr.EnumerateArray())
+            {
+                if (row.ValueKind != JsonValueKind.Object) continue;
+                var relPath = row.TryGetProperty("raw_path", out var rp) && rp.ValueKind == JsonValueKind.String
+                    ? rp.GetString() ?? ""
+                    : (row.TryGetProperty("path", out var pp) && pp.ValueKind == JsonValueKind.String ? pp.GetString() ?? "" : "");
+                var docRef = row.TryGetProperty("doc_ref", out var dr) && dr.ValueKind == JsonValueKind.String ? (dr.GetString() ?? "") : "";
+                if (docRef.Length == 0) docRef = PeerAuthService.MakePublicDocRef(entry.Key, relPath);
+                outRows.Add(new Dictionary<string, object>
+                {
+                    ["lib_key"] = PeerAuthService.MakePublicLibKey(entry.Key),
+                    ["lib_owner"] = entry.Name,
+                    ["lib_name"] = entry.LibName,
+                    ["doc_ref"] = docRef,
+                    ["file"] = PeerAuthService.PureFileName(relPath),
+                    ["title"] = ReadStringProp(row, "title"),
+                    ["ext"] = ReadStringProp(row, "ext"),
+                    // 片段是同事文档里的文本：只在终端渲染由 query.py 统一剥 ESC/OSC，这里原样透传
+                    ["snippet"] = ReadStringProp(row, "snippet"),
+                    ["table_count"] = row.TryGetProperty("table_count", out var tc) && tc.TryGetInt32(out var tcv) ? tcv : 0
+                });
+            }
+            return outRows;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or UriFormatException ||
+                                   ex is OperationCanceledException && !ct.IsCancellationRequested)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 第二批 P1-9：中心代取表格。优先按 doc_ref（同事库自己反查路径），
+    /// 老库不认识 doc_ref 时退回 path（纯文件名无法定位时由超时/404 失败，绝不猜目录）。
+    /// </summary>
+    private static async Task<(string File, int Count, JsonElement Tables)?> ProxyPeerTablesAsync(
+        RegistryHubStore store, string clientIp, RegisteredLibraryEntry entry,
+        string docRef, string path, CancellationToken ct)
+    {
+        var scheme = entry.Https ? "https" : "http";
+        var baseUri = new UriBuilder(scheme, entry.Ip, entry.Port).Uri;
+        var pathAndQuery = docRef.Length > 0
+            ? $"/api/tables?doc_ref={Uri.EscapeDataString(docRef)}"
+            : $"/api/tables?path={Uri.EscapeDataString(path)}";
+        try
+        {
+            using var http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(4), maxConnectionsPerServer: 4, allowAutoRedirect: false);
+            using var req = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, pathAndQuery));
+            var target = $"{baseUri.Host}:{baseUri.Port}".ToLowerInvariant();
+            foreach (var (hk, hv) in store.Identity.SignOutboundHeaders("GET", pathAndQuery, store.SelfOwnerName, target, null))
+                req.Headers.TryAddWithoutValidation(hk, hv);
+            using var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return null;
+            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            var file = root.TryGetProperty("path", out var pp) && pp.ValueKind == JsonValueKind.String
+                ? PeerAuthService.PureFileName(pp.GetString() ?? "")
+                : PeerAuthService.PureFileName(path);
+            var count = root.TryGetProperty("count", out var cp) && cp.TryGetInt32(out var cv) ? cv : 0;
+            var tables = root.TryGetProperty("tables", out var tp) ? tp.Clone() : JsonDocument.Parse("[]").RootElement;
+            return (file, count, tables);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or UriFormatException ||
+                                   ex is OperationCanceledException && !ct.IsCancellationRequested)
+        {
+            return null;
+        }
     }
 
     public static byte[] BuildClientSkillZip(string registryUrl, string? pinnedHubCertSha256 = null)

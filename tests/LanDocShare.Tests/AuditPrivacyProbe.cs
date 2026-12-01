@@ -29,7 +29,7 @@ public class AuditPrivacyProbe
     private readonly ITestOutputHelper _out;
     public AuditPrivacyProbe(ITestOutputHelper output) => _out = output;
 
-    private static AuditEventDto Ev(string name, string query, string scope, string ip = "10.91.1.50")
+    private static AuditEventDto Ev(string name, string query, string scope, string ip = "10.91.249.50")
         => new(1, "2026-11-29 10:00:00", ip, name, "/api/search", 200, query, "", 0, false, scope);
 
     private static object? InvokeBuild(object events, object denied, object zero, object visitors,
@@ -48,7 +48,7 @@ public class AuditPrivacyProbe
         var events = new List<AuditEventDto>
         {
             Ev("张三", "四方井特征水位", scope: ""),          // 泛搜
-            Ev("李四", "潦河防洪", scope: "陈鋆的资料库")     // 指名别人的库
+            Ev("李四", "潦河防洪", scope: "李四的资料库")     // 指名别人的库
         };
         Func<AuditEventDto, bool> none = _ => false;         // 普通用户：一条都不许显示详情
 
@@ -74,9 +74,9 @@ public class AuditPrivacyProbe
     [Fact]
     public void 普通用户_别人点名只搜我的库时保留访问人与查询词()
     {
-        var events = new List<AuditEventDto> { Ev("张三", "四方井特征水位", scope: "郑泽锋的资料库") };
+        var events = new List<AuditEventDto> { Ev("张三", "四方井特征水位", scope: "张三的资料库") };
         // 模拟 IsScopeTargetingMyLibrary 命中
-        Func<AuditEventDto, bool> mine = ev => ev.Scope == "郑泽锋的资料库";
+        Func<AuditEventDto, bool> mine = ev => ev.Scope == "张三的资料库";
 
         var payload = InvokeBuild(events, new List<AuditEventDto>(), new List<ZeroHitTermDto>(),
             new List<string>(), 1, 1, 50, includeDenied: false, mine, null);
@@ -94,7 +94,7 @@ public class AuditPrivacyProbe
     public void 普通用户_访问人清单_被拦截记录_缺口榜都不下发()
     {
         var events = new List<AuditEventDto> { Ev("张三", "x", scope: "") };
-        var denied = new List<AuditEventDto> { new(2, "2026-11-29 11:00:00", "10.91.1.99", "陌生IP", "/api/search", 401, "", "", 0, false) };
+        var denied = new List<AuditEventDto> { new(2, "2026-11-29 11:00:00", "10.91.249.99", "陌生IP", "/api/search", 401, "", "", 0, false) };
         var zero = new List<ZeroHitTermDto> { new("缺口词", 3, "2026-11-29 09:00:00") };
 
         Func<AuditEventDto, bool> none = _ => false;
@@ -113,7 +113,7 @@ public class AuditPrivacyProbe
     public void 管理员_保持现状_一切都可见()
     {
         var events = new List<AuditEventDto> { Ev("张三", "四方井特征水位", scope: "") };
-        var denied = new List<AuditEventDto> { new(2, "2026-11-29 11:00:00", "10.91.1.99", "陌生IP", "/api/search", 401, "", "", 0, false) };
+        var denied = new List<AuditEventDto> { new(2, "2026-11-29 11:00:00", "10.91.249.99", "陌生IP", "/api/search", 401, "", "", 0, false) };
         var zero = new List<ZeroHitTermDto> { new("缺口词", 3, "2026-11-29 09:00:00") };
         Func<AuditEventDto, bool> all = _ => true;   // 管理员
 
@@ -124,7 +124,7 @@ public class AuditPrivacyProbe
 
         Assert.Equal("张三", rows[0].Name);
         Assert.Equal("四方井特征水位", rows[0].Query);
-        Assert.Equal("10.91.1.50", rows[0].Ip);
+        Assert.Equal("10.91.249.50", rows[0].Ip);
         Assert.Equal(0, (int)dict["maskedCount"]!);
         Assert.Single((IEnumerable<string>)dict["distinctVisitors"]!);
         Assert.Single((IEnumerable<AuditEventDto>)dict["deniedEvents"]!);

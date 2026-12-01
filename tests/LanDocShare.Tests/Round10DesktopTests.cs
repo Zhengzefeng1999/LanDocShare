@@ -51,7 +51,7 @@ public class Round10DesktopTests
     [InlineData("http://127.0.0.1:8767/")]          // 其它端口（如登记中心 8767）
     [InlineData("http://127.0.0.1/")]               // 默认 80 端口
     [InlineData("http://localhost:8080/")]
-    [InlineData("http://10.91.1.206:8766/")]        // 内网网卡 IP（E-1：非回环即非 Owner）
+    [InlineData("http://10.91.249.206:8766/")]        // 内网网卡 IP（E-1：非回环即非 Owner）
     [InlineData("https://127.0.0.1:8766/")]         // scheme 不同
     [InlineData("data:text/html,<script>alert(1)</script>")]
     [InlineData("file:///C:/Windows/win.ini")]
@@ -91,8 +91,8 @@ public class Round10DesktopTests
     // ------------------------------------------------------------------
 
     [Theory]
-    [InlineData("http://10.91.1.206:8766/")]
-    [InlineData("https://10.91.1.206:8769/libraries")]
+    [InlineData("http://10.91.249.206:8766/")]
+    [InlineData("https://10.91.249.206:8769/libraries")]
     [InlineData("http://localhost:8767/some/path?x=1#frag")]
     [InlineData("http://127.0.0.1:8766/")]
     [InlineData("http://[::1]:8766/")]
@@ -107,7 +107,7 @@ public class Round10DesktopTests
     [Theory]
     [InlineData("http://evil.example:8766/")]          // 域名（含 DNS rebinding 面）
     [InlineData("https://registry.hospital.lan/")]     // 内网域名也不行：只认 IP 字面量
-    [InlineData("ftp://10.91.1.206/")]
+    [InlineData("ftp://10.91.249.206/")]
     [InlineData("file:///C:/Windows/win.ini")]
     [InlineData("data:text/html,<script>alert(1)</script>")]
     [InlineData("javascript:alert(1)")]
@@ -144,21 +144,21 @@ public class Round10DesktopTests
     [Fact]
     public void ExternalUri_UserInfo_IsRejected()
     {
-        // http://10.91.1.206:8766/@evil.example/ 之类：userinfo 非空一律不开
-        var (ok, _) = TryParseExternal("http://10.91.1.206:8766@evil.example/");
+        // http://10.91.249.206:8766/@evil.example/ 之类：userinfo 非空一律不开
+        var (ok, _) = TryParseExternal("http://10.91.249.206:8766@evil.example/");
         Assert.False(ok);
-        var (ok2, _) = TryParseExternal("http://user@10.91.1.206:8766/");
+        var (ok2, _) = TryParseExternal("http://user@10.91.249.206:8766/");
         Assert.False(ok2);
     }
 
     [Fact]
     public void ExternalUri_Normalization_Drops_Default_Port_Only()
     {
-        var (ok, external) = TryParseExternal("https://10.91.1.206:443/x");
+        var (ok, external) = TryParseExternal("https://10.91.249.206:443/x");
         Assert.True(ok);
-        Assert.Equal("https://10.91.1.206/x", external);
-        var (ok2, external2) = TryParseExternal("https://10.91.1.206:8769/x");
+        Assert.Equal("https://10.91.249.206/x", external);
+        var (ok2, external2) = TryParseExternal("https://10.91.249.206:8769/x");
         Assert.True(ok2);
-        Assert.Equal("https://10.91.1.206:8769/x", external2);
+        Assert.Equal("https://10.91.249.206:8769/x", external2);
     }
 }

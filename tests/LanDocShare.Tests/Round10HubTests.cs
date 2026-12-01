@@ -47,40 +47,40 @@ public sealed class Round10HubTests : IDisposable
     {
         var hubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "hub_id"));
         var store = new RegistryHubStore(Path.Combine(_root, "hub"), hubId);
-        store.EnsureBootstrapAdmin("超管甲", "综合所", "10.91.1.9", hubId);
-        Assert.True(store.UpsertUser("管理员甲", "规划院", UserRole.Admin, ["10.91.1.50"], actorRole: UserRole.SuperAdmin).Ok);
-        Assert.True(store.UpsertUser("同事丁", "综合所", UserRole.Member, ["10.91.1.61"], actorRole: UserRole.SuperAdmin).Ok);
+        store.EnsureBootstrapAdmin("超管甲", "综合所", "10.91.249.9", hubId);
+        Assert.True(store.UpsertUser("管理员甲", "规划院", UserRole.Admin, ["10.91.249.50"], actorRole: UserRole.SuperAdmin).Ok);
+        Assert.True(store.UpsertUser("同事丁", "综合所", UserRole.Member, ["10.91.249.61"], actorRole: UserRole.SuperAdmin).Ok);
         var attacker = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "attacker"));
         const string UpsertPath = "/api/v2/hub/users/upsert";
         HubUserAccount Admin() => store.ListUsers().First(u => u.Username == "管理员甲");
 
         // 对照：登录之前，攻击者的钥匙无论从哪个 IP（含冒用管理员的固定 IP）都拿不到角色
-        Assert.Null(store.GetRequestActorRole("10.91.9.9", "POST", UpsertPath, Signed(attacker, "POST", UpsertPath)));
-        Assert.Null(store.GetRequestActorRole("10.91.1.50", "POST", UpsertPath, Signed(attacker, "POST", UpsertPath)));
+        Assert.Null(store.GetRequestActorRole("10.91.255.9", "POST", UpsertPath, Signed(attacker, "POST", UpsertPath)));
+        Assert.Null(store.GetRequestActorRole("10.91.249.50", "POST", UpsertPath, Signed(attacker, "POST", UpsertPath)));
 
         // 攻击：冒用管理员登记的固定 IP 登录，请求体里带自己的公钥
-        var forged = store.AuthenticateUser("10.91.1.50", "管理员甲", attacker.DeviceId, attacker.PublicKeyPem,
+        var forged = store.AuthenticateUser("10.91.249.50", "管理员甲", attacker.DeviceId, attacker.PublicKeyPem,
             "冒用者", "", null, "POST", "/api/v2/auth/login", "https://hub.example");
         Assert.True(forged.Ok);
         Assert.Equal(UserRole.Member, forged.Session!.Role);                 // 固定 IP = 只读身份
         Assert.DoesNotContain(Admin().BoundDevices, d => d.DeviceId == attacker.DeviceId);   // 钥匙没有被绑上去
-        Assert.Null(store.GetRequestActorRole("10.91.9.9", "POST", UpsertPath, Signed(attacker, "POST", UpsertPath)));
-        Assert.Null(store.GetRequestActorRole("10.91.1.50", "POST", UpsertPath, Signed(attacker, "POST", UpsertPath)));
+        Assert.Null(store.GetRequestActorRole("10.91.255.9", "POST", UpsertPath, Signed(attacker, "POST", UpsertPath)));
+        Assert.Null(store.GetRequestActorRole("10.91.249.50", "POST", UpsertPath, Signed(attacker, "POST", UpsertPath)));
 
         // 合法路径：管理员签发的激活码才能绑定设备钥匙，绑定后才拥有账号的角色
         var (_, _, code) = store.CreateActivationCode("管理员甲", UserRole.SuperAdmin);
-        var bound = store.AuthenticateUser("10.91.43.9", "管理员甲", attacker.DeviceId, attacker.PublicKeyPem,
+        var bound = store.AuthenticateUser("10.91.249.9", "管理员甲", attacker.DeviceId, attacker.PublicKeyPem,
             "管理员笔记本", code!.Code, null, "POST", "/api/v2/auth/login", "https://hub.example");
         Assert.True(bound.Ok);
         Assert.Equal(UserRole.Admin, bound.Session!.Role);
         var dev = Admin().BoundDevices.First(d => d.DeviceId == attacker.DeviceId);
         Assert.Equal("Activation", dev.BoundSource);
-        Assert.Equal(UserRole.Admin, store.GetRequestActorRole("10.91.43.9", "POST", UpsertPath, Signed(attacker, "POST", UpsertPath)));
+        Assert.Equal(UserRole.Admin, store.GetRequestActorRole("10.91.249.9", "POST", UpsertPath, Signed(attacker, "POST", UpsertPath)));
 
         // 固定 IP 台式机上的管理员：带着激活码登录也能完成绑定（激活码优先于固定 IP 的只读分支）
         var desktop = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "desktop"));
         var (_, _, code3) = store.CreateActivationCode("管理员甲", UserRole.SuperAdmin);
-        var onDesktop = store.AuthenticateUser("10.91.1.50", "管理员甲", desktop.DeviceId, desktop.PublicKeyPem,
+        var onDesktop = store.AuthenticateUser("10.91.249.50", "管理员甲", desktop.DeviceId, desktop.PublicKeyPem,
             "办公台式机", code3!.Code, null, "POST", "/api/v2/auth/login", "https://hub.example");
         Assert.True(onDesktop.Ok);
         Assert.Equal(UserRole.Admin, onDesktop.Session!.Role);
@@ -89,7 +89,7 @@ public sealed class Round10HubTests : IDisposable
         // A-7：设备标识必须由公钥推导——随手编的 deviceId 绑不上，激活码也不作废
         var rogue = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "rogue"));
         var (_, _, code2) = store.CreateActivationCode("同事丁", UserRole.SuperAdmin);
-        var bad = store.AuthenticateUser("10.91.43.10", "同事丁", "dev-roaming-1234", rogue.PublicKeyPem,
+        var bad = store.AuthenticateUser("10.91.249.10", "同事丁", "dev-roaming-1234", rogue.PublicKeyPem,
             "", code2!.Code, null, "POST", "/api/v2/auth/login", "https://hub.example");
         Assert.False(bad.Ok);
         Assert.DoesNotContain(store.ListUsers().First(u => u.Username == "同事丁").BoundDevices, d => d.DeviceId == "dev-roaming-1234");
@@ -101,12 +101,12 @@ public sealed class Round10HubTests : IDisposable
         replica.First(u => u.Username == "管理员甲").BoundDevices.Add(new BoundDevice { DeviceId = legacyDev.DeviceId, PublicKeyPem = legacyDev.PublicKeyPem });
         Assert.Equal("Legacy", replica.First(u => u.Username == "管理员甲").BoundDevices.Last().BoundSource);
         store.MergePeerUsers(replica);
-        Assert.Equal(UserRole.Admin, store.GetRequestActorRole("10.91.43.11", "POST", UpsertPath, Signed(legacyDev, "POST", UpsertPath)));
+        Assert.Equal(UserRole.Admin, store.GetRequestActorRole("10.91.249.11", "POST", UpsertPath, Signed(legacyDev, "POST", UpsertPath)));
 
         // 同一签名在时间窗内只能用一次（A-3 / PoC P4）
         var once = Signed(attacker, "POST", "/api/v2/hub/users/delete");
-        Assert.Equal(UserRole.Admin, store.GetRequestActorRole("10.91.43.9", "POST", "/api/v2/hub/users/delete", once));
-        Assert.Null(store.GetRequestActorRole("10.91.43.9", "POST", "/api/v2/hub/users/delete", once));
+        Assert.Equal(UserRole.Admin, store.GetRequestActorRole("10.91.249.9", "POST", "/api/v2/hub/users/delete", once));
+        Assert.Null(store.GetRequestActorRole("10.91.249.9", "POST", "/api/v2/hub/users/delete", once));
     }
 
     [Fact]
@@ -115,9 +115,9 @@ public sealed class Round10HubTests : IDisposable
         var hubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "hub_id"));
         var store = new RegistryHubStore(Path.Combine(_root, "hub"), hubId);
         // 管理员的固定 IP 设成回环，模拟「请求来源恰好是管理员登记的 IP」
-        store.EnsureBootstrapAdmin("超管甲", "综合所", "10.91.1.9", hubId);
+        store.EnsureBootstrapAdmin("超管甲", "综合所", "10.91.249.9", hubId);
         Assert.True(store.UpsertUser("管理员甲", "规划院", UserRole.Admin, ["127.0.0.1"], actorRole: UserRole.SuperAdmin).Ok);
-        Assert.True(store.UpsertUser("同事丁", "综合所", UserRole.Member, ["10.91.1.61"], actorRole: UserRole.SuperAdmin).Ok);
+        Assert.True(store.UpsertUser("同事丁", "综合所", UserRole.Member, ["10.91.249.61"], actorRole: UserRole.SuperAdmin).Ok);
         var attacker = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "attacker"));
 
         var hubPort = NetworkUtils.PickAvailablePort(18979);
@@ -132,7 +132,7 @@ public sealed class Round10HubTests : IDisposable
             var req = new HttpRequestMessage(HttpMethod.Post, "/api/v2/hub/users/upsert");
             foreach (var (hk, hv) in Signed(attacker, "POST", "/api/v2/hub/users/upsert"))
                 req.Headers.TryAddWithoutValidation(hk, hv);
-            req.Content = JsonContent.Create(new { username = "同事丁", department = "综合所", role = "Admin", staticIps = new[] { "10.91.1.61" }, enabled = true });
+            req.Content = JsonContent.Create(new { username = "同事丁", department = "综合所", role = "Admin", staticIps = new[] { "10.91.249.61" }, enabled = true });
             return await http.SendAsync(req);
         }
         Assert.Equal(HttpStatusCode.Forbidden, (await UpsertAsync()).StatusCode);
@@ -165,10 +165,10 @@ public sealed class Round10HubTests : IDisposable
         var hubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "hub_id"));
         var store = new RegistryHubStore(Path.Combine(_root, "hub"), hubId);
         // 中心机的活动 IP 是本机网卡地址：必须登记为库主的固定 IP，否则本机没带令牌的客户端（如本机 AI Skill）按成员路径访问时是 ip not registered
-        store.EnsureBootstrapAdmin("管理员甲", "规划院", "10.91.1.50", hubId);
-        Assert.Contains("10.91.1.50", store.ListUsers().First(u => u.Username == "管理员甲").StaticIps);
+        store.EnsureBootstrapAdmin("管理员甲", "规划院", "10.91.249.50", hubId);
+        Assert.Contains("10.91.249.50", store.ListUsers().First(u => u.Username == "管理员甲").StaticIps);
         // 重复调用不重复登记
-        store.EnsureBootstrapAdmin("管理员甲", "规划院", "10.91.1.50", hubId);
+        store.EnsureBootstrapAdmin("管理员甲", "规划院", "10.91.249.50", hubId);
         Assert.Single(store.ListUsers().First(u => u.Username == "管理员甲").StaticIps);
         // 回环地址不登记
         store.EnsureBootstrapAdmin("管理员甲", "规划院", "127.0.0.1", hubId);
@@ -182,36 +182,36 @@ public sealed class Round10HubTests : IDisposable
     {
         var hubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "hub_id"));
         var store = new RegistryHubStore(Path.Combine(_root, "hub"), hubId);
-        store.EnsureBootstrapAdmin("超管甲", "综合所", "10.91.1.9", hubId);
-        Assert.True(store.UpsertUser("丙", "综合所", UserRole.Member, ["10.91.1.60"], actorRole: UserRole.SuperAdmin).Ok);
+        store.EnsureBootstrapAdmin("超管甲", "综合所", "10.91.249.9", hubId);
+        Assert.True(store.UpsertUser("丙", "综合所", UserRole.Member, ["10.91.249.60"], actorRole: UserRole.SuperAdmin).Ok);
         var laptop = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "laptop"));
         var otherLaptop = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "other_laptop"));
         var (_, _, code) = store.CreateActivationCode("丙", UserRole.SuperAdmin);
-        Assert.True(store.AuthenticateUser("10.91.43.200", "丙", laptop.DeviceId, laptop.PublicKeyPem, "丙的笔记本", code!.Code,
+        Assert.True(store.AuthenticateUser("10.91.249.200", "丙", laptop.DeviceId, laptop.PublicKeyPem, "丙的笔记本", code!.Code,
             null, "POST", "/api/v2/auth/login", "https://hub.example").Ok);
 
         // P0-1：花名册已启用时 /register 必须先证明身份 —— 丙用它自己登记的固定 IP、超管甲用中心机自己的固定 IP。
         // （本条测的是「受限库不认自报姓名」，登记身份由别的用例覆盖。）
-        store.Register("10.91.1.60", JsonDocument.Parse("""{"name":"丙","lib_name":"丙的资料库","port":8766,"doc_count":12,"allow_cidrs":["10.91.0.0/16"],"allow_people":{"丙":"10.91.1.60"}}""").RootElement);
-        store.Register("10.91.1.9", JsonDocument.Parse("""{"name":"超管甲","lib_name":"部门共享库","port":8766,"doc_count":7,"allow_cidrs":["10.91.0.0/16"],"scope":"Department"}""").RootElement);
+        store.Register("10.91.249.60", JsonDocument.Parse("""{"name":"丙","lib_name":"丙的资料库","port":8766,"doc_count":12,"allow_cidrs":["10.91.0.0/16"],"allow_people":{"丙":"10.91.249.60"}}""").RootElement);
+        store.Register("10.91.249.9", JsonDocument.Parse("""{"name":"超管甲","lib_name":"部门共享库","port":8766,"doc_count":7,"allow_cidrs":["10.91.0.0/16"],"scope":"Department"}""").RootElement);
         string[] cidrs = ["10.91.0.0/16"];
 
         // 对照：陌生 IP 不报名字 → 两个都看不到
-        Assert.Empty(store.GetVisibleLibraries("10.91.99.99", "", null, "GET", "/libraries", cidrs));
+        Assert.Empty(store.GetVisibleLibraries("10.91.253.99", "", null, "GET", "/libraries", cidrs));
 
         // Department 库：自报姓名仍可见（AI Skill 的 Wi-Fi 笔记本靠这个），但会记一条「未验证来源按姓名查询」审计
-        var byName = store.GetVisibleLibraries("10.91.99.99", "丙", null, "GET", "/libraries", cidrs);
-        Assert.Contains(byName, x => (string)x["key"] == "10.91.1.9:8766");
-        Assert.DoesNotContain(byName, x => (string)x["key"] == "10.91.1.60:8766");     // 受限库不认自报姓名
+        var byName = store.GetVisibleLibraries("10.91.253.99", "丙", null, "GET", "/libraries", cidrs);
+        Assert.Contains(byName, x => (string)x["key"] == "10.91.249.9:8766");
+        Assert.DoesNotContain(byName, x => (string)x["key"] == "10.91.249.60:8766");     // 受限库不认自报姓名
         Assert.Contains(store.ReadAuditLines(), l => l.Contains("libraries.name-unverified"));
 
         // 受限库：名单里登记的 IP，或名单里设备的有效签名
-        Assert.Contains(store.GetVisibleLibraries("10.91.1.60", "", null, "GET", "/libraries", cidrs), x => (string)x["key"] == "10.91.1.60:8766");
+        Assert.Contains(store.GetVisibleLibraries("10.91.249.60", "", null, "GET", "/libraries", cidrs), x => (string)x["key"] == "10.91.249.60:8766");
         var signed = Signed(laptop, "GET", "/libraries");
-        Assert.Contains(store.GetVisibleLibraries("10.91.43.200", "丙", signed, "GET", "/libraries", cidrs), x => (string)x["key"] == "10.91.1.60:8766");
+        Assert.Contains(store.GetVisibleLibraries("10.91.249.200", "丙", signed, "GET", "/libraries", cidrs), x => (string)x["key"] == "10.91.249.60:8766");
         // 别人的设备签名 + 自报「丙」→ 不行
         var other = Signed(otherLaptop, "GET", "/libraries");
-        Assert.DoesNotContain(store.GetVisibleLibraries("10.91.43.201", "丙", other, "GET", "/libraries", cidrs), x => (string)x["key"] == "10.91.1.60:8766");
+        Assert.DoesNotContain(store.GetVisibleLibraries("10.91.249.201", "丙", other, "GET", "/libraries", cidrs), x => (string)x["key"] == "10.91.249.60:8766");
     }
 
     // ------------------------------------------------------------------ A-2
@@ -225,19 +225,19 @@ public sealed class Round10HubTests : IDisposable
 
         var merged = store.MergePeerHubLibraries(
         [
-            new RegisteredLibraryEntry { Key = "10.91.1.66:8766", Ip = "10.91.1.66", Port = 8766, Name = "同事戊", LibName = "同事戊的资料库", DocCount = 12 },
+            new RegisteredLibraryEntry { Key = "10.91.249.66:8766", Ip = "10.91.249.66", Port = 8766, Name = "同事戊", LibName = "同事戊的资料库", DocCount = 12 },
             new RegisteredLibraryEntry { Key = "10.99.1.5:8766", Ip = "10.99.1.5", Port = 8766, Name = "冒名", LibName = "冒名的资料库", DocCount = 99999 },
-            new RegisteredLibraryEntry { Key = "10.91.1.67:70000", Ip = "10.91.1.67", Port = 70000, Name = "坏端口" },
+            new RegisteredLibraryEntry { Key = "10.91.249.67:70000", Ip = "10.91.249.67", Port = 70000, Name = "坏端口" },
             new RegisteredLibraryEntry { Key = "8.8.8.8:80", Ip = "8.8.8.8", Port = 80, Name = "公网" },
         ], null, 0, allowedCidrs: ["10.91.0.0/16"]);
         Assert.Equal(1, merged);
         string[] cidrs = ["10.91.0.0/16"];
 
-        var inCidr = store.GetVisibleLibraries("10.91.99.99", "", null, "GET", "/libraries", cidrs);
-        Assert.Contains(inCidr, x => (string)x["key"] == "10.91.1.66:8766");
+        var inCidr = store.GetVisibleLibraries("10.91.253.99", "", null, "GET", "/libraries", cidrs);
+        Assert.Contains(inCidr, x => (string)x["key"] == "10.91.249.66:8766");
         Assert.DoesNotContain(inCidr, x => ((string)x["key"]).StartsWith("10.99.") || ((string)x["key"]).StartsWith("8.8."));
         // 空allow_cidrs 的桥接条目不再对所有人开放：来源不在任何允许网段（调用方没给网段）就看不到
-        Assert.Empty(store.GetVisibleLibraries("10.91.99.99", "", null, "GET", "/libraries", null));
+        Assert.Empty(store.GetVisibleLibraries("10.91.253.99", "", null, "GET", "/libraries", null));
 
         // 桥接响应验签：本中心签的认；body 被改、或换一把钥匙 → 不认
         var body = Encoding.UTF8.GetBytes("""{"count":0,"libraries":[]}""");
@@ -258,17 +258,17 @@ public sealed class Round10HubTests : IDisposable
     {
         var hubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "hub_id"));
         var store = new RegistryHubStore(Path.Combine(_root, "hub"), hubId);
-        store.EnsureBootstrapAdmin("管理员甲", "规划院", "10.91.1.50", hubId);
-        Assert.True(store.UpsertUser("同事丁", "综合所", UserRole.Member, ["10.91.1.61"], actorRole: UserRole.SuperAdmin).Ok);
+        store.EnsureBootstrapAdmin("管理员甲", "规划院", "10.91.249.50", hubId);
+        Assert.True(store.UpsertUser("同事丁", "综合所", UserRole.Member, ["10.91.249.61"], actorRole: UserRole.SuperAdmin).Ok);
         var laptop = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "laptop"));
         var (_, _, code) = store.CreateActivationCode("同事丁", UserRole.SuperAdmin);
-        Assert.True(store.AuthenticateUser("10.91.43.200", "同事丁", laptop.DeviceId, laptop.PublicKeyPem, "笔记本", code!.Code,
+        Assert.True(store.AuthenticateUser("10.91.249.200", "同事丁", laptop.DeviceId, laptop.PublicKeyPem, "笔记本", code!.Code,
             null, "POST", "/api/v2/auth/login", "https://hub.example").Ok);
 
         var cfg = new WorkspaceConfig
         {
             EnableLanDiscovery = false,
-            RegistryUrl = "https://10.91.1.9:8769",
+            RegistryUrl = "https://10.91.249.9:8769",
             Fence = new IntranetFenceConfig
             {
                 EnforceIntranetOnly = false,
@@ -291,7 +291,7 @@ public sealed class Round10HubTests : IDisposable
         // #8b：中心地址取配置而不是请求 Host；指纹只用于中心地址
         using var cfgEntry = zip.GetEntry("lan-lib-search/scripts/config.json")!.Open();
         using var cfgDoc = JsonDocument.Parse(cfgEntry);
-        Assert.Equal("https://10.91.1.9:8769", cfgDoc.RootElement.GetProperty("registry").GetString());
+        Assert.Equal("https://10.91.249.9:8769", cfgDoc.RootElement.GetProperty("registry").GetString());
         Assert.Equal("hub", cfgDoc.RootElement.GetProperty("pin_scope").GetString());
         Assert.Equal(cfg.Fence.PinnedHubCertSha256, cfgDoc.RootElement.GetProperty("hub_cert_sha256").GetString());
 

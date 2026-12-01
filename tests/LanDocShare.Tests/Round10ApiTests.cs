@@ -78,7 +78,7 @@ public sealed class Round10ApiTests
                     Paused = false,
                     StrictStaticIpOnly = false,
                     DefaultScope = ShareScope.Department,
-                    AllowedPeers = [new AuthorizedPeer { Name = "同事戊", Department = "审查测试所", StaticIps = ["10.91.1.77"] }],
+                    AllowedPeers = [new AuthorizedPeer { Name = "同事戊", Department = "审查测试所", StaticIps = ["10.91.249.77"] }],
                     Fence = new IntranetFenceConfig
                     {
                         EnforceIntranetOnly = false,
@@ -110,7 +110,7 @@ public sealed class Round10ApiTests
                 new DepartmentRosterSnapshot
                 {
                     Department = "ALL", RosterVersion = 1, SyncedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), HubDeviceId = "r10",
-                    Members = [new DepartmentMemberAuth { Username = "同事戊", Department = "审查测试所", StaticIps = ["10.91.1.77"], BoundDevices = [] }]
+                    Members = [new DepartmentMemberAuth { Username = "同事戊", Department = "审查测试所", StaticIps = ["10.91.249.77"], BoundDevices = [] }]
                 }.Save(appData);
                 h.Host = new LanDocRuntimeHost(cfg, cfgPath, appData);
                 h.Host.ClampMemberShareScopes();
@@ -190,7 +190,7 @@ public sealed class Round10ApiTests
         Assert.True(LibraryServerBuilder.IsAllowedRequestHost("localhost"));
         Assert.True(LibraryServerBuilder.IsAllowedRequestHost("LOCALHOST"));
         Assert.True(LibraryServerBuilder.IsAllowedRequestHost("[::1]"));
-        Assert.True(LibraryServerBuilder.IsAllowedRequestHost("10.91.1.206"));
+        Assert.True(LibraryServerBuilder.IsAllowedRequestHost("10.91.249.206"));
         Assert.False(LibraryServerBuilder.IsAllowedRequestHost("evil.example"));
         Assert.False(LibraryServerBuilder.IsAllowedRequestHost("desktop-abc.corp.local"));
         Assert.False(LibraryServerBuilder.IsAllowedRequestHost(""));
@@ -246,14 +246,14 @@ public sealed class Round10ApiTests
         await using var h = await Harness.StartAsync();
         ClearDeniedBuckets();
 
-        // 对照：花名册内合法同事（10.91.1.77）方法级鉴权照旧放行，但读不到 LocalOnly 库 B
-        var member = h.Host.Auth.Authorize("10.91.1.77", "GET", "/api/search?q=BRAVO002", "", null, null, null);
+        // 对照：花名册内合法同事（10.91.249.77）方法级鉴权照旧放行，但读不到 LocalOnly 库 B
+        var member = h.Host.Auth.Authorize("10.91.249.77", "GET", "/api/search?q=BRAVO002", "", null, null, null);
         Assert.True(member.Allowed);
         Assert.False(member.IsOwner);
         Assert.Equal("DeptStaticIp", member.AuthMethod);
-        Assert.False(h.Host.Auth.Authorize("10.91.1.77", "GET", "/api/search?q=BRAVO002", "", null, null, null, h.Config.Libraries[1]).Allowed);
+        Assert.False(h.Host.Auth.Authorize("10.91.249.77", "GET", "/api/search?q=BRAVO002", "", null, null, null, h.Config.Libraries[1]).Allowed);
         // 对照：未登记 IP 仍被拒
-        Assert.False(h.Host.Auth.Authorize("10.91.43.200", "GET", "/api/search?q=x", "", null, null, null).Allowed);
+        Assert.False(h.Host.Auth.Authorize("10.91.249.200", "GET", "/api/search?q=x", "", null, null, null).Allowed);
 
         // 回环 + 无令牌 → 403，且不是 Owner
         using var anon = h.NewClient();
@@ -368,12 +368,12 @@ public sealed class Round10ApiTests
         Assert.Equal("李四(办公台式)", LibraryServerBuilder.SanitizeDeniedName("李四(办公台式)", "王五")); // 花名册解析出来的保留
 
         long t0 = 1_000_000;
-        Assert.Equal((true, 1), LibraryServerBuilder.AcquireDeniedAuditSlot("10.91.9.9-slot", t0));
-        Assert.Equal((false, 2), LibraryServerBuilder.AcquireDeniedAuditSlot("10.91.9.9-slot", t0 + 1000));
-        Assert.Equal((false, 3), LibraryServerBuilder.AcquireDeniedAuditSlot("10.91.9.9-slot", t0 + 59_999));
+        Assert.Equal((true, 1), LibraryServerBuilder.AcquireDeniedAuditSlot("10.91.255.9-slot", t0));
+        Assert.Equal((false, 2), LibraryServerBuilder.AcquireDeniedAuditSlot("10.91.255.9-slot", t0 + 1000));
+        Assert.Equal((false, 3), LibraryServerBuilder.AcquireDeniedAuditSlot("10.91.255.9-slot", t0 + 59_999));
         // 窗口过期：下一条落盘，并带上上一窗口的计数（1 + 3 = 4，界面可显示「另有 N 条被聚合」）
-        Assert.Equal((true, 4), LibraryServerBuilder.AcquireDeniedAuditSlot("10.91.9.9-slot", t0 + 60_001));
-        Assert.Equal((false, 2), LibraryServerBuilder.AcquireDeniedAuditSlot("10.91.9.9-slot", t0 + 61_000));
+        Assert.Equal((true, 4), LibraryServerBuilder.AcquireDeniedAuditSlot("10.91.255.9-slot", t0 + 60_001));
+        Assert.Equal((false, 2), LibraryServerBuilder.AcquireDeniedAuditSlot("10.91.255.9-slot", t0 + 61_000));
     }
 
     [Fact]
@@ -589,9 +589,9 @@ public sealed class Round10ApiTests
         var idxB = states.First(s => s.Profile.Id == LibBId).Index;
         // 先记 B 库的一条，再记 A 库 251 条：排序键是 (ts desc, id desc)，这样 B 的记录确定落在最后一页
         // （跨库记录可能同秒，也可能 A 的批量写入跨秒——两种情况 B 都在末尾）
-        idxB.RecordAudit("10.91.1.51", "同事己", "/api/search", 200, "库B词", "", 1);
+        idxB.RecordAudit("10.91.249.51", "同事己", "/api/search", 200, "库B词", "", 1);
         for (int i = 0; i < 251; i++)
-            idxA.RecordAudit("10.91.1.50", "同事戊", "/api/search", 200, $"词{i:D3}", "", 1);
+            idxA.RecordAudit("10.91.249.50", "同事戊", "/api/search", 200, $"词{i:D3}", "", 1);
 
         async Task<JsonElement> Page(int p) => JsonDocument.Parse(await http.GetStringAsync($"/api/v2/admin/audit?range=7d&page={p}&pageSize=50")).RootElement;
 

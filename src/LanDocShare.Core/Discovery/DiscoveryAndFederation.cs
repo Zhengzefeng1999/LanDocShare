@@ -36,7 +36,8 @@ public sealed record DiscoveredLibraryDto(
     string LibNames = "");
 
 /// <summary>折叠后保留的单个来源，带自己的库标识与路径，便于逐个打开表格。</summary>
-public sealed record FederatedHitSource(string LibOwner, string LibName, string LibKey, string? LibId, string Path, string? RawPath, int TableCount);
+/// <param name="DocRef">不透明文档句柄（第二批 P1-9）：普通成员查同事库时只有它 + 纯文件名可用。</param>
+public sealed record FederatedHitSource(string LibOwner, string LibName, string LibKey, string? LibId, string Path, string? RawPath, int TableCount, string? DocRef = null);
 
 public sealed record FederatedHitDto(
     string LibOwner,
@@ -56,7 +57,9 @@ public sealed record FederatedHitDto(
     string? LibId,
     string? RawPath,
     bool IsSelf,
-    IReadOnlyList<FederatedHitSource>? DuplicateSources = null);
+    IReadOnlyList<FederatedHitSource>? DuplicateSources = null,
+    /// <summary>不透明文档句柄（第二批 P1-9）。库端直接给；老库不返回时由本机按 libKey + path 推导一个稳定值。本机库命中按库内 rel_path 算。</summary>
+    string? DocRef = null);
 
 public sealed record FederatedSearchResponse(
     string Query,
@@ -155,6 +158,16 @@ public sealed class DiscoveryAndFederationService : IDisposable
 {
     private static readonly Regex NormKeyRegex = new(@"[\W_]+", RegexOptions.Compiled);
     private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);
+
+    /// <summary>
+    /// 测试注入：直接提供「可见的同事库」清单（生产路径仍然是中心/UDP/配对发现）。
+    /// 联合检索与拉表的逻辑本身不变，只是目标来源可替换，避免单元测试依赖真实网络。
+    /// </summary>
+    internal List<DiscoveredLibraryDto>? TestLibraryOverride { get; set; }
+
+    /// <summary>测试注入：把「可访问的同事库」清单整体替换掉（见 TestLibraryOverride）。</summary>
+    public void SetLibraryOverrideForTest(List<DiscoveredLibraryDto>? libraries)
+        => TestLibraryOverride = libraries;
     private sealed record RemoteTablePayload(int Index, string? Kind, string? Context, string? Markdown, string? Text, bool Truncated);
     private sealed record RemoteTablesPayload(List<RemoteTablePayload> Tables);
     private sealed record RemoteTableResult(string Path, int Count, List<TableBlockDto> Tables);
@@ -179,6 +192,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
     private static readonly TimeSpan UdpPeerExpiry = TimeSpan.FromMinutes(5);
     private readonly ConcurrentDictionary<string, (string LibName, int DocCount, string Version, bool Online, DateTime FetchedAt)> _remoteHealthCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly CancellationTokenSource _cts = new();
+    private IReadOnlyCollection<string>? _localIpOverride;
     private UdpClient? _udpListener;
     private int _beaconsSincePrune;
 
@@ -669,6 +683,10 @@ public sealed class DiscoveryAndFederationService : IDisposable
 
     public async Task<List<DiscoveredLibraryDto>> GetAccessibleLibrariesAsync(bool includeSelf = true, CancellationToken ct = default)
     {
+        // 测试注入：整套「可访问同事库」直接替换（见 SetLibraryOverrideForTest）
+        if (TestLibraryOverride is not null)
+            return includeSelf ? [GetCurrentNode(true, _getSelfState().PrimaryLibName, _getSelfState().TotalDocs), .. TestLibraryOverride] : TestLibraryOverride.ToList();
+
         var cfg = _getConfig();
         var merged = new Dictionary<string, DiscoveredLibraryDto>(StringComparer.OrdinalIgnoreCase);
         var (selfPort, selfDocs, selfLibName) = _getSelfState();
@@ -898,6 +916,9 @@ public sealed class DiscoveryAndFederationService : IDisposable
     }
 
     public List<DiscoveredLibraryDto> GetDirectVisitorLibraries() =>
+        TestLibraryOverride ?? DirectVisitorLibrariesCore();
+
+    private List<DiscoveredLibraryDto> DirectVisitorLibrariesCore() =>
         _udpPeers.Values.Where(l => l.IsPublicAnnouncement && IsCurrentAnnouncement(l))
             .Select(l => l with { OwnerName = l.Ip, LibName = "同事知识库", DocCount = 0, Version = "", DirectOnly = true })
             .OrderBy(l => l.Ip, StringComparer.Ordinal)
@@ -958,6 +979,14 @@ public sealed class DiscoveryAndFederationService : IDisposable
         return request;
     }
 
+    /// <summary>
+    /// 测试注入：指定「算作本机」的地址集合（默认取 NetworkUtils.GetLocalIps()）。
+    /// 这样合一响应里「本机自己那条被跳过」的逻辑不依赖跑测试那台机器恰好有哪块网卡（第二批 P1-9）。
+    /// </summary>
+    public void SetLocalAddressesForTest(IReadOnlyCollection<string> addresses) => _localIpOverride = addresses;
+
+    private IReadOnlyCollection<string> LocalAddresses() => _localIpOverride ?? NetworkUtils.GetLocalIps();
+
     /// <summary>一次中心载荷的合并结果。StructuralFailure = 不是 JSON / 根不是对象 / 没有 libraries 数组。</summary>
     public readonly record struct RegistryMergeResult(int Merged, int Skipped, int Total, bool StructuralFailure);
 
@@ -1009,7 +1038,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
             // 复审 E-6(c)：port/online/doc_count 等字段类型不符（如 "port":"8766"）时只跳过该条并计数，
             // 不抛异常、不丢整批。所有读取都用 TryGet…。
             int merged = 0, skipped = 0, total = 0;
-            var localIps = NetworkUtils.GetLocalIps();
+            var localIps = LocalAddresses();
             foreach (var item in arr.EnumerateArray())
             {
                 total++;
@@ -1110,7 +1139,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
         int take = 30,
         bool strictAnd = false,
         CancellationToken ct = default,
-        TimeSpan? overallBudget = null)   // 仅供测试缩短总预算；正式调用不传
+        TimeSpan? overallBudget = null,   // 仅供测试缩短总预算；正式调用不传
+        bool pathIsolation = false)      // 第二批 P1-9：普通成员查同事库 → 路径/raw_path 只留纯文件名
     {
         var sw = Stopwatch.StartNew();
         var filters = filterLibKeys?.ToHashSet(StringComparer.OrdinalIgnoreCase) ?? [];
@@ -1126,7 +1156,9 @@ public sealed class DiscoveryAndFederationService : IDisposable
             filters.Contains(PeerAuthService.MakePublicLibKey(l.Key)) ||
             filters.Contains(l.OwnerName) ||
             filters.Contains(BaseOwner(l.OwnerName));
-        var remoteLibraries = isOwner ? await GetAccessibleLibrariesAsync(includeSelf: false, ct) : [];
+        var remoteLibraries = isOwner
+            ? await GetAccessibleLibrariesAsync(includeSelf: false, ct)
+            : TestLibraryOverride ?? [];
         // 有中心花名册时，未验签的 UDP 条目不作为检索目标（复审 E-2）
         var targets = remoteLibraries.Where(l => l.Online && MatchesNode(l) && IsSearchTarget(l)).ToList();
 
@@ -1150,7 +1182,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 currentNode.OwnerName, x.Profile.Name, currentNode.Url, currentNode.DocCount, x.Hit.Title,
                 showPrefix ? $"{x.Profile.Name}/{x.Hit.Path}" : x.Hit.Path, x.Hit.Ext, x.Hit.Snippet, x.Hit.Snippets,
                 x.Hit.TableCount, x.Hit.Score, NormalizeScore(x.Hit.Score, bestScore), [],
-                currentNode.Key, x.Profile.Id, x.Hit.Path, IsSelf: true)).ToList();
+                currentNode.Key, x.Profile.Id, pathIsolation ? null : x.Hit.Path, IsSelf: true,
+                DocRef: LibraryIndex.MakeDocRef(x.Hit.Path))).ToList();
             bag.Add((currentNode, true, localFallback, "", localHits));
         }
 
@@ -1218,6 +1251,13 @@ public sealed class DiscoveryAndFederationService : IDisposable
 
                             var title = row.TryGetProperty("title", out var tP) ? tP.GetString() ?? "" : "";
                             var relPath = row.TryGetProperty("path", out var pP) ? pP.GetString() ?? "" : "";
+                            // 第二批 P1-9：库端给的是不透明句柄 → 用它；老库没给 → 用「库标识 + 路径」自己推一个稳定值，
+                            // 不把同事的内网 URL 或真实目录拼进句柄（否则脱敏就白做了）
+                            var docRef = row.TryGetProperty("doc_ref", out var drP) && drP.ValueKind == JsonValueKind.String
+                                ? (drP.GetString() ?? "").Trim()
+                                : "";
+                            if (docRef.Length == 0)
+                                docRef = PeerAuthService.MakePublicDocRef(lib.Key, row.TryGetProperty("raw_path", out var rpP) ? rpP.GetString() ?? relPath : relPath);
                             var score = row.TryGetProperty("score", out var sP) && sP.TryGetDouble(out var sv) ? sv : -1.0;
                             var snippets = new List<string>();
                             if (row.TryGetProperty("snippets", out var snArr) && snArr.ValueKind == JsonValueKind.Array)
@@ -1240,7 +1280,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
                                 lib.Url,
                                 lib.DocCount,
                                 title,
-                                relPath,
+                                pathIsolation ? PeerAuthService.PureFileName(relPath) : relPath,
                                 ext,
                                 singleSnippet,
                                 snippets,
@@ -1250,8 +1290,9 @@ public sealed class DiscoveryAndFederationService : IDisposable
                                 [],
                                 lib.Key,
                                 row.TryGetProperty("lib_id", out var libId) ? libId.GetString() : null,
-                                row.TryGetProperty("raw_path", out var rawPath) ? rawPath.GetString() : null,
-                                IsSelf: false));
+                                pathIsolation ? null : (row.TryGetProperty("raw_path", out var rawPath) ? rawPath.GetString() : null),
+                                IsSelf: false,
+                                DocRef: docRef));
                         }
                     }
                     bag.Add((lib, true, remoteFallback, "", list));
@@ -1300,7 +1341,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
             var docKey = foldedPath.Length > 0
                 ? $"{libTag}|{NormText(hit.Ext)}|{foldedPath}"
                 : $"{libTag}|{NormText(hit.Title)}|{NormText(hit.Ext)}|{FoldKeyPath(Path.GetFileName(hit.Path ?? ""))}";
-            var src = new FederatedHitSource(hit.LibOwner, hit.LibName, hit.LibKey, hit.LibId, hit.Path, hit.RawPath, hit.TableCount);
+            var src = new FederatedHitSource(hit.LibOwner, hit.LibName, hit.LibKey, hit.LibId, hit.Path, hit.RawPath, hit.TableCount, hit.DocRef);
             if (!seen.TryGetValue(docKey, out var entry))
             {
                 var locs = new List<string> { $"{hit.LibOwner}:{hit.Path}" };
@@ -1398,7 +1439,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
 
     private static double NormalizeScore(double score, double bestScore) => Math.Round(score < 0 ? Math.Clamp(score / bestScore, 0.05, 1.0) : 0.5, 4);
 
-    public async Task<JsonElement?> FetchRemoteTablesAsync(string selector, string docPath, string? libraryId, CancellationToken ct = default)
+    public async Task<JsonElement?> FetchRemoteTablesAsync(string selector, string docPath, string? libraryId, CancellationToken ct = default,
+        string? docRef = null)
     {
         var libraries = await GetAccessibleLibrariesAsync(includeSelf: false, ct);
         // 未验签的 UDP 条目不拉表（复审 E-2：伪造库不能回灌表格内容）
@@ -1409,7 +1451,11 @@ public sealed class DiscoveryAndFederationService : IDisposable
             string.Equals(l.Url.TrimEnd('/'), selector.TrimEnd('/'), StringComparison.OrdinalIgnoreCase)));
         if (library is null || !TryGetRemoteOrigin(library.Url, out var origin)) return null;
         var cfg = _getConfig();
-        var pathAndQuery = $"/api/tables?path={Uri.EscapeDataString(docPath)}&name={Uri.EscapeDataString(cfg.OwnerName ?? "")}";
+        // 第二批 P1-9：优先用不透明句柄取表（同事库收到后自己反查路径，不再需要把目录传给中心/本机）
+        var cleanRef = (docRef ?? "").Trim();
+        var pathAndQuery = cleanRef.Length > 0
+            ? $"/api/tables?doc_ref={Uri.EscapeDataString(cleanRef)}&name={Uri.EscapeDataString(cfg.OwnerName ?? "")}"
+            : $"/api/tables?path={Uri.EscapeDataString(docPath)}&name={Uri.EscapeDataString(cfg.OwnerName ?? "")}";
         if (!string.IsNullOrWhiteSpace(libraryId)) pathAndQuery += $"&lib={Uri.EscapeDataString(libraryId)}";
         using var req = CreateRemoteReadRequest(origin, pathAndQuery, cfg.OwnerName, PeerSupportsV2Signature(library.Version));
 

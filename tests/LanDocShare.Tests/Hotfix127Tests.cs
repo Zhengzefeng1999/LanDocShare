@@ -37,7 +37,7 @@ public sealed class Hotfix127Tests : IDisposable
         Fence = new IntranetFenceConfig { EnforceIntranetOnly = false, AllowedIntranetCidrs = ["10.91.0.0/16"] }
     };
 
-    /// <summary>建一个中心：账号「吴涛」没有登记任何固定 IP，只用激活码绑定了笔记本设备（办公 Wi-Fi 场景）。</summary>
+    /// <summary>建一个中心：账号「王五」没有登记任何固定 IP，只用激活码绑定了笔记本设备（办公 Wi-Fi 场景）。</summary>
     private sealed class HubHarness(WebApplication app, HttpClient http, RegistryHubStore store, NodeIdentityStore device, string hubUrl, string userName)
         : IAsyncDisposable
     {
@@ -59,12 +59,12 @@ public sealed class Hotfix127Tests : IDisposable
     {
         var hubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "hub_id"));
         var store = new RegistryHubStore(Path.Combine(_root, "hub"), hubId);
-        store.EnsureBootstrapAdmin("管理员甲", "规划院", "10.91.1.9", hubId);
-        const string user = "吴涛";
+        store.EnsureBootstrapAdmin("管理员甲", "规划院", "10.91.249.9", hubId);
+        const string user = "王五";
         Assert.True(store.UpsertUser(user, "战略所", UserRole.Member, [], actorRole: UserRole.SuperAdmin).Ok);   // 没有固定 IP
         var laptop = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "laptop"));
         var (_, _, code) = store.CreateActivationCode(user, UserRole.SuperAdmin);
-        var act = store.AuthenticateUser("10.91.43.88", user, laptop.DeviceId, laptop.PublicKeyPem, "吴涛笔记本", code!.Code, null, "POST", "/api/v2/auth/login", "https://hub.example");
+        var act = store.AuthenticateUser("10.91.249.88", user, laptop.DeviceId, laptop.PublicKeyPem, "王五笔记本", code!.Code, null, "POST", "/api/v2/auth/login", "https://hub.example");
         Assert.True(act.Ok);
         Assert.Equal("DeviceActivation", act.Session!.AuthMode);
 
@@ -87,7 +87,7 @@ public sealed class Hotfix127Tests : IDisposable
     public async Task Hub_Login_With_V2_Body_Hash_Signature_Authenticates_By_Device_Key()
     {
         await using var h = await StartHubAsync();
-        var body = JsonSerializer.Serialize(new { username = h.UserName, deviceId = h.Device.DeviceId, publicKeyPem = h.Device.PublicKeyPem, deviceLabel = "吴涛笔记本", activationCode = "" });
+        var body = JsonSerializer.Serialize(new { username = h.UserName, deviceId = h.Device.DeviceId, publicKeyPem = h.Device.PublicKeyPem, deviceLabel = "王五笔记本", activationCode = "" });
         const string path = "/api/v2/auth/login";
 
         // 对照：旧格式签名（1.2.25 客户端）照旧能登录
@@ -134,7 +134,7 @@ public sealed class Hotfix127Tests : IDisposable
     {
         await using var h = await StartHubAsync();
         const string path = "/register";
-        var body = JsonSerializer.Serialize(new { name = h.UserName, port = 8766, lib_name = "吴涛的资料库", doc_count = 3, version = "1.2.27" });
+        var body = JsonSerializer.Serialize(new { name = h.UserName, port = 8766, lib_name = "王五的资料库", doc_count = 3, version = "1.2.27" });
 
         // P1-4：带请求体的写接口不再接受「不绑定请求体哈希」的旧格式签名（改包重放验不出来）→ 403
         var legacy = Signed(h.Device, false, HttpMethod.Post, h.HubUrl, path, h.UserName, body);
@@ -158,8 +158,8 @@ public sealed class Hotfix127Tests : IDisposable
     public void LatencyBook_Gives_Slow_Libraries_More_Time_After_Timeout_And_Shrinks_Only_For_Unreachable_Ones()
     {
         var book = new LatencyBook();
-        const string slow = "http://10.91.1.197:8768/";
-        const string dead = "http://10.91.9.9:8766/";
+        const string slow = "http://10.91.249.197:8768/";
+        const string dead = "http://10.91.255.9:8766/";
 
         // 没打过交道：首次预算要容得下「稳定 0.9 秒」的库（以前 1.2 s，卡在边缘）
         Assert.True(book.GetTimeoutFor(slow) >= TimeSpan.FromMilliseconds(1900));

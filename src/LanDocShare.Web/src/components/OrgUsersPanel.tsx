@@ -476,7 +476,7 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
                   disabled={!editModal.isNew}
                   value={editModal.username}
                   onChange={(e) => setEditModal({ ...editModal, username: e.target.value })}
-                  placeholder="如：吴涛"
+                  placeholder="如：张三"
                   className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm disabled:bg-slate-100 dark:border-zinc-700 dark:bg-zinc-800"
                 />
               </div>
@@ -509,7 +509,7 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
                   type="text"
                   value={editModal.ipsText}
                   onChange={(e) => setEditModal({ ...editModal, ipsText: e.target.value })}
-                  placeholder="如：10.91.1.206, 10.91.1.170"
+                  placeholder="如：10.0.0.10, 10.0.0.11"
                   className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-sm dark:border-zinc-700 dark:bg-zinc-800"
                 />
               </div>
@@ -551,7 +551,7 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
                 setCsvText(e.target.value);
                 setCsvPreview(null);
               }}
-              placeholder={'姓名,IP,专业所\n吴涛,10.91.1.170,战略所\n杨金桥,10.91.1.103,防洪减灾所'}
+              placeholder={'姓名,IP,专业所\n张三,10.0.0.10,示例所\n李四,10.0.0.11,示例所'}
               className="mt-3 w-full rounded-xl border border-slate-200 p-3 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-800"
             />
             {csvPreview && (

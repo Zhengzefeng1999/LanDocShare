@@ -1,15 +1,33 @@
-﻿# 一键修复：把本院中心统一指向 10.91.1.206:8769，并停掉本机多余的老中心
+﻿# 一键修复：把本机 LanDocShare 指定的登记中心地址统一指向管理员给定的 Hub，并停掉本机多余的老中心
 #
-# 用法：右键「使用 PowerShell 运行」，或在 PowerShell 里
-#   powershell -ExecutionPolicy Bypass -File 修复中心地址.ps1
+# 用法：
+#   powershell -ExecutionPolicy Bypass -File fix-center-address.ps1 -NewHub https://<中心主机>:<端口>
+#   例如：... -NewHub https://10.0.0.10:8769
 #
 # 做三件事：
-#   1) 停掉本机的老登记中心（0.2.31，占用 8767，不支持账号登录）
-#   2) 把 LanDocShare 的 registryUrl 改成 https://10.91.1.206:8769
-#   3) 清空 backupRegistryUrls（原先是 http://10.91.1.197:8767，指向自己的老中心）
+#   1) 停掉本机的老登记中心（0.2.31 这类，占用 8767，不支持账号登录）
+#   2) 把 LanDocShare 的 registryUrl 改成 -NewHub 指定的地址
+#   3) 清空 backupRegistryUrls（它们原先多半指向本机自己的老中心）
+#
+# 说明：脚本里不写任何真实单位内网地址——中心地址一律由调用方用 -NewHub 传入，
+# 这样这个文件进公开仓库也不会泄露院内拓扑。
+
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$NewHub
+)
 
 $ErrorActionPreference = 'Stop'
-$NewHub = 'https://10.91.1.206:8769'
+
+$NewHub = $NewHub.Trim().TrimEnd('/')
+if ($NewHub -notmatch '^https?://[^/\s]+(:\d+)?$') {
+    Write-Host ("-NewHub 不是合法的中心地址：{0}" -f $NewHub) -ForegroundColor Red
+    Write-Host '  正确示例：https://10.0.0.10:8769' -ForegroundColor Yellow
+    exit 1
+}
+$hubUri = [System.Uri]$NewHub
+$hubHost = $hubUri.Host
+$hubPort = if ($hubUri.Port -gt 0) { $hubUri.Port } else { if ($hubUri.Scheme -eq 'https') { 443 } else { 80 } }
 
 Write-Host '=== LanDocShare 中心地址修复 ===' -ForegroundColor Cyan
 
@@ -100,15 +118,15 @@ Write-Host '[3/3] 验证能否连上新中心' -ForegroundColor Cyan
 $reachable = $false
 try {
     $tcp = New-Object System.Net.Sockets.TcpClient
-    $tcp.Connect('10.91.1.206', 8769)
+    $tcp.Connect($hubHost, $hubPort)
     $reachable = $tcp.Connected
     $tcp.Close()
 } catch { }
 
 if ($reachable) {
-    Write-Host '  端口 10.91.1.206:8769 可连通' -ForegroundColor Green
+    Write-Host ("  端口 {0}:{1} 可连通" -f $hubHost, $hubPort) -ForegroundColor Green
 } else {
-    Write-Host '  连接失败：请确认这台机器能访问 10.91.1.206:8769，且中心主机已开机' -ForegroundColor Red
+    Write-Host ("  连接失败：请确认这台机器能访问 {0}:{1}，且中心主机已开机" -f $hubHost, $hubPort) -ForegroundColor Red
 }
 
 Write-Host ''

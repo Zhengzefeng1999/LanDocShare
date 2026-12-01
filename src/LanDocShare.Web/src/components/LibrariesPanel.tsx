@@ -683,7 +683,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                           });
                         }}
                         onBlur={(e) => inspectDbPath(e.target.value, e.target.value)}
-                        placeholder="例如：E:\Jeff-KB\index.db"
+                        placeholder="例如：D:\MyKB\index.db"
                         className="min-w-0 flex-1 rounded-xl border border-slate-200 px-3.5 py-2 font-mono text-xs focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
                       />
                       <button
@@ -755,7 +755,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                       id="library-source-path"
                       value={folderInput}
                       onChange={(e) => setFolderInput(e.target.value)}
-                      placeholder="也可直接粘贴本机文件夹路径后点右侧添加，如 D:\2026年工作\成果报告"
+                      placeholder="也可直接粘贴本机文件夹路径后点右侧添加，如 D:\示例资料\成果报告"
                       className="min-w-0 flex-1 rounded-xl border border-slate-200 px-3 py-1.5 font-mono text-xs focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
                     />
                     <button

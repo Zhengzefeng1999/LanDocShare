@@ -126,7 +126,7 @@ export const LoginGate: React.FC<Props> = ({ onLoggedIn, onNotify }) => {
               autoFocus
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              placeholder="输入或选择姓名（如：郑泽锋）"
+              placeholder="输入或选择姓名（如：张三）"
               className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
             />
             <datalist id="hub-directory-names">

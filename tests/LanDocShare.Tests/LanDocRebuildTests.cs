@@ -192,7 +192,7 @@ public sealed class LanDocRebuildTests : IDisposable
         // 验证家用网段 192.168.1.x 与个人热点 172.20.10.x 识别拦截
         Assert.True(NetworkUtils.IsTypicalHomeOrHotspotIp("192.168.1.105"));
         Assert.True(NetworkUtils.IsTypicalHomeOrHotspotIp("172.20.10.4"));
-        Assert.False(NetworkUtils.IsTypicalHomeOrHotspotIp("10.91.1.23"));
+        Assert.False(NetworkUtils.IsTypicalHomeOrHotspotIp("10.91.249.23"));
 
         var deptPeers = new List<AuthorizedPeer>
         {
@@ -200,7 +200,7 @@ public sealed class LanDocRebuildTests : IDisposable
             {
                 Name = "张三",
                 Department = "水资源所",
-                StaticIps = ["10.91.1.23"]
+                StaticIps = ["10.91.249.23"]
             }
         };
         var cfg = new WorkspaceConfig
@@ -214,7 +214,7 @@ public sealed class LanDocRebuildTests : IDisposable
                 // 单测环境下关闭本机物理网卡判断，专门测试来访请求围栏与中心花名册鉴权逻辑
                 EnforceIntranetOnly = false,
                 AllowedIntranetCidrs = ["10.91.0.0/16"], // 10.91.1.x 有线 + 10.91.20.x 办公 Wi-Fi
-                DeniedCidrs = ["10.91.99.0/24"]
+                DeniedCidrs = ["10.91.253.0/24"]
             },
             AllowedPeers = deptPeers
         };
@@ -224,7 +224,7 @@ public sealed class LanDocRebuildTests : IDisposable
         var auth = new PeerAuthService(() => cfg, fence, ownerIdentity, getDepartmentPeers: () => deptPeers);
 
         // 1. 未在中心花名册中的 IP 访问 -> 401 拒绝
-        var unauthDec = auth.Authorize("10.91.1.88", "GET", "/api/search?q=a", null, null, null, null);
+        var unauthDec = auth.Authorize("10.91.249.88", "GET", "/api/search?q=a", null, null, null, null);
         Assert.False(unauthDec.Allowed);
         Assert.Equal(401, unauthDec.HttpStatus);
 
@@ -233,14 +233,14 @@ public sealed class LanDocRebuildTests : IDisposable
         Assert.False(homeDec.Allowed);
         Assert.Equal(403, homeDec.HttpStatus);
 
-        // 3. 张三在工位有线固定 IP (10.91.1.23) 访问 -> 直接放行！
-        var wiredDec = auth.Authorize("10.91.1.23", "GET", "/api/search?q=a", null, null, null, null);
+        // 3. 张三在工位有线固定 IP (10.91.249.23) 访问 -> 直接放行！
+        var wiredDec = auth.Authorize("10.91.249.23", "GET", "/api/search?q=a", null, null, null, null);
         Assert.True(wiredDec.Allowed);
         Assert.Equal("张三", wiredDec.AuditName);
         Assert.Equal("DeptStaticIp", wiredDec.AuthMethod);
 
-        // 4. 张三抱笔记本去会议室连院内办公 Wi-Fi（动态 IP 10.91.20.166），设备绑定前 -> 401
-        var wifiBefore = auth.Authorize("10.91.20.166", "GET", "/api/search?q=a", null, null, null, null);
+        // 4. 张三抱笔记本去会议室连院内办公 Wi-Fi（动态 IP 10.91.252.166），设备绑定前 -> 401
+        var wifiBefore = auth.Authorize("10.91.252.166", "GET", "/api/search?q=a", null, null, null, null);
         Assert.False(wifiBefore.Allowed);
 
         // 5. 张三通过设备公私钥绑定后，办公 Wi-Fi 动态 IP 漫游放行
@@ -252,17 +252,17 @@ public sealed class LanDocRebuildTests : IDisposable
             PublicKeyPem = zhangLaptop.PublicKeyPem
         });
 
-        // 6. 张三笔记本第二天办公 Wi-Fi IP 变成了 10.91.20.209，凭设备签名自动漫游放行！
+        // 6. 张三笔记本第二天办公 Wi-Fi IP 变成了 10.91.252.209，凭设备签名自动漫游放行！
         var pathAndQuery = "/api/search?q=flood";
         var signedHeaders = zhangLaptop.SignOutboundHeaders("GET", pathAndQuery, "张三");
-        var wifiAfter = auth.Authorize("10.91.20.209", "GET", pathAndQuery, "张三", null, signedHeaders, null);
+        var wifiAfter = auth.Authorize("10.91.252.209", "GET", pathAndQuery, "张三", null, signedHeaders, null);
         Assert.True(wifiAfter.Allowed);
         Assert.Equal("张三", wifiAfter.AuditName);
         Assert.Equal("DeptDeviceKey", wifiAfter.AuthMethod);
 
         // 7. 若开启「严格仅认静态 IP」开关 -> 动态 Wi-Fi 立即被挡回
         cfg.StrictStaticIpOnly = true;
-        var strictBlock = auth.Authorize("10.91.20.209", "GET", pathAndQuery, "张三", null, signedHeaders, null);
+        var strictBlock = auth.Authorize("10.91.252.209", "GET", pathAndQuery, "张三", null, signedHeaders, null);
         Assert.False(strictBlock.Allowed);
     }
 
@@ -280,7 +280,7 @@ public sealed class LanDocRebuildTests : IDisposable
         int hubPort = NetworkUtils.PickAvailablePort(19767);
         var cfg = new WorkspaceConfig
         {
-            OwnerName = "陈工",
+            OwnerName = "测试库主",
             DefaultScope = ShareScope.Department,
             EnableHubServer = true,
             HubPort = hubPort,
@@ -297,7 +297,7 @@ public sealed class LanDocRebuildTests : IDisposable
                 new LibraryProfile
                 {
                     Id = "e2e",
-                    Name = "陈工水文库",
+                    Name = "测试库主水文库",
                     Mode = LibraryMode.SourceFolders,
                     DataDir = Path.Combine(_tempRoot, "e2e_lib"),
                     SourceFolders = [docDir],
@@ -347,7 +347,7 @@ public sealed class LanDocRebuildTests : IDisposable
 
         // 3) 验证登记中心 Hub /libraries 与 /api/anchor-challenge 正常工作
         var hubLibsJson = await http.GetStringAsync($"http://127.0.0.1:{hubPort}/libraries");
-        Assert.Contains("陈工水文库", hubLibsJson);
+        Assert.Contains("测试库主水文库", hubLibsJson);
 
         var anchorJson = await http.GetStringAsync($"http://127.0.0.1:{hubPort}/api/anchor-challenge?nonce=test123");
         using (var aDoc = JsonDocument.Parse(anchorJson))

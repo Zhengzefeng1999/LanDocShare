@@ -51,6 +51,7 @@ interface LocalFileRow {
   lib_name?: string;
   lib_id?: string;
   raw_path?: string;
+  doc_ref?: string;
 }
 
 interface FederatedHit {
@@ -59,6 +60,7 @@ interface FederatedHit {
   libKey: string;
   libId?: string;
   rawPath?: string;
+  docRef?: string;
   isSelf: boolean;
   libDocCount: number;
   title: string;
@@ -76,6 +78,7 @@ interface FederatedHit {
     libId?: string;
     path: string;
     rawPath?: string;
+    docRef?: string;
     tableCount: number;
   }[];
 }
@@ -152,6 +155,7 @@ export const SearchWorkspace: React.FC<Props> = ({
     rawPath?: string;
     libId?: string;
     libKey?: string;
+    docRef?: string;
   }>({
     open: false,
     title: '',
@@ -893,6 +897,7 @@ export const SearchWorkspace: React.FC<Props> = ({
                                       title: hit.title,
                                       path: src.path,
                                       rawPath: src.rawPath,
+                                      docRef: src.docRef,
                                       libId: src.libId,
                                       libKey: src.libKey === hit.libKey && hit.isSelf ? undefined : src.libKey,
                                     })
@@ -918,6 +923,7 @@ export const SearchWorkspace: React.FC<Props> = ({
                               title: hit.title,
                               path: hit.path,
                               rawPath: hit.rawPath,
+                              docRef: hit.docRef,
                               libId: hit.libId,
                               libKey: hit.isSelf ? undefined : hit.libKey,
                             })
@@ -1072,7 +1078,7 @@ export const SearchWorkspace: React.FC<Props> = ({
                         {hasTables && (
                           <button
                             type="button"
-                            onClick={() => setDrawer({ open: true, title: row.title, path: row.path, rawPath: row.raw_path, libId: row.lib_id })}
+                            onClick={() => setDrawer({ open: true, title: row.title, path: row.path, rawPath: row.raw_path, docRef: row.doc_ref, libId: row.lib_id })}
                             className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50/70 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100 dark:border-blue-900 dark:bg-blue-950/60 dark:text-blue-300"
                           >
                             <Table2 className="h-3.5 w-3.5" />
@@ -1118,6 +1124,7 @@ export const SearchWorkspace: React.FC<Props> = ({
         rawPath={drawer.rawPath}
         libId={drawer.libId}
         libKey={drawer.libKey}
+        docRef={drawer.docRef}
         onClose={() => setDrawer((d) => ({ ...d, open: false }))}
       />
 

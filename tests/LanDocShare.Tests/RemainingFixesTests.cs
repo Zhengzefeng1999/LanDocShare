@@ -52,7 +52,7 @@ public sealed class RemainingFixesTests : IDisposable
     {
         var hubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "hub"));
         var store = new RegistryHubStore(Path.Combine(_root, "state"), hubId);
-        store.EnsureBootstrapAdmin("郑泽锋", "规划院", "10.91.1.206", hubId);
+        store.EnsureBootstrapAdmin("张三", "规划院", "10.91.249.206", hubId);
 
         // 对端中心已经到 100 版：合并时要抬高本地版本下限
         store.MergePeerUsers(
@@ -63,7 +63,7 @@ public sealed class RemainingFixesTests : IDisposable
         Assert.True(before > 100, $"合并后本地版本应高于对端见过的最大版本，实际 {before}");
 
         // 再改一次本机账号，版本必须继续增加
-        Assert.True(store.UpsertUser("本机同事", "规划院", UserRole.Member, ["10.91.1.211"], actorRole: UserRole.SuperAdmin).Ok);
+        Assert.True(store.UpsertUser("本机同事", "规划院", UserRole.Member, ["10.91.249.211"], actorRole: UserRole.SuperAdmin).Ok);
         Assert.True(store.RosterVersion > before);
     }
 }

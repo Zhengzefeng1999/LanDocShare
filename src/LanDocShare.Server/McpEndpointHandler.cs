@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using LanDocShare.Core.Discovery;
 using LanDocShare.Core.Models;
+using LanDocShare.Core.Security;
 using LanDocShare.Core.Storage;
 using Microsoft.AspNetCore.Http;
 
@@ -26,7 +27,8 @@ public static class McpEndpointHandler
         DiscoveredLibraryDto currentNode,
         DiscoveryAndFederationService federation,
         bool isOwner,
-        List<AuditEntry>? audit = null)
+        List<AuditEntry>? audit = null,
+        bool isAdmin = false)
     {
         JsonDocument doc;
         try
@@ -133,7 +135,7 @@ public static class McpEndpointHandler
                 var toolName = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("name", out var nEl) ? nEl.GetString() ?? "" : "";
                 var args = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("arguments", out var aEl) ? aEl : default;
 
-                var textOut = await ExecuteToolAsync(toolName, args, readableLibraries, currentNode, federation, isOwner, ctx.RequestAborted, audit);
+                var textOut = await ExecuteToolAsync(toolName, args, readableLibraries, currentNode, federation, isOwner, ctx.RequestAborted, audit, isAdmin);
                 return Results.Json(new
                 {
                     jsonrpc = "2.0",
@@ -162,10 +164,32 @@ public static class McpEndpointHandler
         DiscoveryAndFederationService federation,
         bool isOwner,
         CancellationToken ct,
-        List<AuditEntry>? audit = null)
+        List<AuditEntry>? audit = null,
+        bool isAdmin = false)
     {
         void Record(string api, string query, int count, bool fallback = false, string scope = "")
             => audit?.Add(new AuditEntry(string.IsNullOrWhiteSpace(api) ? "/mcp" : "/mcp " + api, query, count, fallback, scope));
+
+        // 第二批 P1-8：普通成员（非本人、非管理员）看同事库时：
+        //   URL 一律隐藏、LibKey 脱敏、命中只显示纯文件名（+ 不透明 doc_ref）。
+        bool fullPaths = isOwner || isAdmin;
+
+        // 工具参数的类型校验：非字符串一律走规范 JSON-RPC 错误，不能抛未处理异常变成 HTTP 500。
+        static bool TryStringArg(JsonElement args, string name, out string value, out string error)
+        {
+            value = "";
+            error = "";
+            if (args.ValueKind != JsonValueKind.Object || !args.TryGetProperty(name, out var el) || el.ValueKind == JsonValueKind.Null ||
+                el.ValueKind == JsonValueKind.Undefined)
+                return true;                                   // 未提供 → 交给后续必填校验
+            if (el.ValueKind != JsonValueKind.String)
+            {
+                error = $"参数 {name} 必须是字符串（实际为 {el.ValueKind}）";
+                return false;
+            }
+            value = el.GetString() ?? "";
+            return true;
+        }
 
         if (toolName == "list_accessible_libraries")
         {
@@ -179,20 +203,29 @@ public static class McpEndpointHandler
             foreach (var l in libs)
             {
                 if (l.DirectOnly)
-                    sb.AppendLine($"- {l.LibName} · {l.Url}（由目标库验证访问权限）");
-                else
+                    sb.AppendLine(fullPaths
+                        ? $"- {l.LibName} · {l.Url}（由目标库验证访问权限）"
+                        : $"- {l.LibName}（请直接连接目标知识库，由目标库验证访问权限）");
+                else if (fullPaths)
                     sb.AppendLine($"- [{(l.Online ? "在线" : "离线")}] {l.OwnerName} · {l.LibName}（{l.DocCount} 篇） URL={l.Url}");
+                else
+                    sb.AppendLine($"- [{(l.Online ? "在线" : "离线")}] {l.OwnerName} · {l.LibName}（{l.DocCount} 篇）lib_key={PeerAuthService.MakePublicLibKey(l.Key)}");
             }
+            if (!fullPaths) sb.AppendLine("\n（普通成员视角：不展示任何同事库地址；查表请用搜索结果里的 doc_ref）");
             return sb.ToString();
         }
 
         if (toolName == "search_lan_knowledge")
         {
-            var q = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("query", out var qEl) ? qEl.GetString()?.Trim() ?? "" : "";
+            if (!TryStringArg(args, "query", out var rawQuery, out var queryTypeError)) return queryTypeError;
+            if (!TryStringArg(args, "owner", out var rawOwner, out var ownerTypeError)) return ownerTypeError;
+            if (!TryStringArg(args, "scope", out var rawScope, out var scopeTypeError)) return scopeTypeError;
+            var q = rawQuery.Trim();
             if (string.IsNullOrEmpty(q)) return "请提供非空关键词 query。";
             if (q.Length > 200) q = q[..200];
-            var owner = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("owner", out var oEl) ? oEl.GetString()?.Trim() : null;
-            var scope = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("scope", out var sEl) ? sEl.GetString()?.Trim() : "federated";
+            var owner = rawOwner.Trim();
+            if (owner.Length == 0) owner = null;
+            var scope = rawScope.Trim();
 
             if (string.IsNullOrEmpty(scope)) scope = "federated";
             if (string.Equals(scope, "local", StringComparison.OrdinalIgnoreCase))
@@ -202,22 +235,30 @@ public static class McpEndpointHandler
                 bool anyFallback = false;
                 foreach (var (prof, idx) in readableLibraries)
                 {
+                    // scope=local 时若点名了 owner，就按库名/库主人过滤（以前完全忽略，还把 owner 误记进审计 Scope）
+                    if (!string.IsNullOrWhiteSpace(owner) &&
+                        !prof.Name.Equals(owner, StringComparison.OrdinalIgnoreCase) &&
+                        !prof.Id.Equals(owner, StringComparison.OrdinalIgnoreCase))
+                        continue;
                     var (hits, fellBack) = idx.Search(q, "", 10, includeWithdrawn: isOwner);
                     if (fellBack) anyFallback = true;
                     foreach (var h in hits)
                     {
                         count++;
                         sbLocal.AppendLine($"{count}. [{prof.Name}] {h.Title} ({h.Ext}) | 表格:{h.TableCount} 张");
-                        sbLocal.AppendLine($"   lib_id: {prof.Id} | path: {h.Path}");
+                        sbLocal.AppendLine($"   lib_id: {prof.Id} | doc_ref: {LibraryIndex.MakeDocRef(h.Path)}" +
+                                          (fullPaths ? $" | path: {h.Path}" : $" | file: {PeerAuthService.PureFileName(h.Path)}"));
                         sbLocal.AppendLine($"   片段: {h.Snippet}");
                     }
                 }
-                Record(toolName, q, count, anyFallback, owner ?? "");
+                // 本机范围检索不涉及任何同事库身份，审计 Scope 不再写 owner（那是误记）
+                Record(toolName, q, count, anyFallback, "");
                 return count == 0 ? $"当前节点未命中「{q}」。" : sbLocal.ToString();
             }
 
             IReadOnlyCollection<string>? filter = string.IsNullOrWhiteSpace(owner) ? null : [owner!];
-            var fed = await federation.SearchAcrossLibrariesAsync(currentNode, readableLibraries, isOwner, q, filter, null, 8, 20, strictAnd: false, ct: ct);
+            var fed = await federation.SearchAcrossLibrariesAsync(currentNode, readableLibraries, isOwner, q, filter, null, 8, 20, strictAnd: false, ct: ct,
+                pathIsolation: !fullPaths);
             Record(toolName, q, fed.Results.Count, false, owner ?? "");
             if (fed.Results.Count == 0)
                 return $"已检索 {fed.LibrariesAnswered}/{fed.LibrariesQueried} 个在线知识库，未找到包含「{q}」的文档。";
@@ -228,7 +269,11 @@ public static class McpEndpointHandler
             foreach (var r in fed.Results)
             {
                 sb.AppendLine($"{idxNo++}. 【{r.LibOwner} · {r.LibName}】 {r.Title} ({r.Ext}) | 表格:{Math.Max(0, r.TableCount)} 张");
-                sb.AppendLine($"   lib_key: {r.LibKey} | lib_id: {r.LibId} | lib_url: {r.LibUrl} | path: {r.RawPath ?? r.Path}");
+                if (fullPaths)
+                    sb.AppendLine($"   lib_key: {r.LibKey} | lib_id: {r.LibId} | lib_url: {r.LibUrl} | path: {r.RawPath ?? r.Path} | doc_ref: {r.DocRef}");
+                else
+                    // 普通成员：不给任何同事库地址/内网 IP/目录，只给库主人 + 纯文件名 + 句柄
+                    sb.AppendLine($"   lib_key: {PeerAuthService.MakePublicLibKey(r.LibKey)} | doc_ref: {r.DocRef} | file: {PeerAuthService.PureFileName(r.RawPath ?? r.Path)}");
                 sb.AppendLine($"   片段: {r.Snippet}");
             }
             sb.AppendLine("\n（注：仅提供命中片段与表格，不含全文与下载）");
@@ -237,27 +282,39 @@ public static class McpEndpointHandler
 
         if (toolName == "get_document_tables")
         {
-            var path = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("path", out var pEl) ? pEl.GetString()?.Trim() ?? "" : "";
-            var libUrl = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("lib_url", out var uEl) ? uEl.GetString()?.Trim() ?? "" : "";
-            var libKey = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("lib_key", out var kEl) ? kEl.GetString()?.Trim() ?? "" : "";
-            var libId = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("lib_id", out var iEl) ? iEl.GetString()?.Trim() ?? "" : "";
-            var selector = string.IsNullOrEmpty(libKey) ? libUrl : libKey;
-            if (string.IsNullOrEmpty(path)) return "请提供文档相对路径 path。";
+            if (!TryStringArg(args, "path", out var rawPath, out var pathTypeError)) return pathTypeError;
+            if (!TryStringArg(args, "lib_url", out var libUrl, out var urlTypeError)) return urlTypeError;
+            if (!TryStringArg(args, "lib_key", out var libKey, out var keyTypeError)) return keyTypeError;
+            if (!TryStringArg(args, "lib_id", out var libId, out var idTypeError)) return idTypeError;
+            if (!TryStringArg(args, "doc_ref", out var docRef, out var refTypeError)) return refTypeError;
+            var path = rawPath.Trim();
+            var selector = string.IsNullOrEmpty(libKey.Trim()) ? libUrl.Trim() : libKey.Trim();
+            if (string.IsNullOrEmpty(path) && string.IsNullOrWhiteSpace(docRef))
+                return "请提供文档相对路径 path 或 doc_ref。";
 
             if (!LibraryServerBuilder.IsCurrentNode(currentNode, selector))
             {
                 if (!isOwner) return "请直接连接目标知识库，由目标库验证访问权限。";
-                var remote = await federation.FetchRemoteTablesAsync(selector, path, libId, ct);
+                var remote = await federation.FetchRemoteTablesAsync(selector, path, libId, ct, docRef);
                 Record(toolName, "", remote is null ? 0 : 1, false, libId);
                 return remote is null ? "未能从目标知识库获取表格（路径不存在或无权限）。" : remote.Value.GetRawText();
             }
 
             var candidates = string.IsNullOrEmpty(libId) ? readableLibraries :
                 readableLibraries.Where(l => l.Profile.Id.Equals(libId, StringComparison.OrdinalIgnoreCase)).ToList();
-            var (tables, _) = LibraryServerBuilder.FindTables(candidates, path, isOwner, legacyPath: libId.Length == 0);
+            List<TableBlockDto>? tables;
+            if (!string.IsNullOrWhiteSpace(docRef))
+            {
+                var resolved = LibraryServerBuilder.ResolveDocRefToPath(candidates, docRef, out var byIndex);
+                tables = resolved is null ? null : byIndex!.ExtractTables(resolved, includeWithdrawn: isOwner);
+            }
+            else
+            {
+                (tables, _) = LibraryServerBuilder.FindTables(candidates, path, isOwner, legacyPath: libId.Length == 0);
+            }
             Record(toolName, "", tables?.Count ?? 0, false, libId);
-            if (tables is null) return $"未在可访问知识库中找到文档：{path}";
-            if (tables.Count == 0) return $"文档 {path} 中没有识别到表格。";
+            if (tables is null) return $"未在可访问知识库中找到文档：{(string.IsNullOrWhiteSpace(docRef) ? path : docRef)}";
+            if (tables.Count == 0) return $"文档 {(string.IsNullOrWhiteSpace(docRef) ? path : docRef)} 中没有识别到表格。";
             return string.Join("\n\n", tables.Select(t => $"### 表 {t.Index}{(string.IsNullOrEmpty(t.Context) ? "" : "：" + t.Context)}\n{t.Markdown}"));
         }
 

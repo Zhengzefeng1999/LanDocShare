@@ -18,16 +18,16 @@ public sealed class AccountAndRoleTests : IDisposable
     {
         var hubIdentity = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "hub_id"));
         var store = new RegistryHubStore(Path.Combine(_root, "hub_state"), hubIdentity);
-        store.EnsureBootstrapAdmin("郑泽锋", "规划院", "10.91.1.206", hubIdentity);
+        store.EnsureBootstrapAdmin("张三", "规划院", "10.91.249.206", hubIdentity);
 
-        var (uOk, uErr, _) = store.UpsertUser("吴涛", "战略所", UserRole.Member, ["10.91.1.170"]);
+        var (uOk, uErr, _) = store.UpsertUser("王五", "战略所", UserRole.Member, ["10.91.249.170"]);
         Assert.True(uOk, uErr);
 
         // 1) 固定 IP 一致 → 免密登录成功并签发有效 ECDSA 签名会话
         var memberId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "member_id"));
         var loginOk = store.AuthenticateUser(
-            "10.91.1.170", "吴涛", memberId.DeviceId, memberId.PublicKeyPem, "吴涛台式机", "",
-            null, "POST", "/api/v2/auth/login", "http://10.91.1.206:8767");
+            "10.91.249.170", "王五", memberId.DeviceId, memberId.PublicKeyPem, "王五台式机", "",
+            null, "POST", "/api/v2/auth/login", "http://10.91.249.206:8767");
         Assert.True(loginOk.Ok);
         Assert.NotNull(loginOk.Session);
         Assert.Equal(UserRole.Member, loginOk.Session!.Role);
@@ -43,31 +43,31 @@ public sealed class AccountAndRoleTests : IDisposable
         // 3) 不同 IP 冒名或 Wi-Fi 动态 IP 首次登录 → 拒绝并提示需要 6 位激活码
         var laptopId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "laptop_id"));
         var wrongIp = store.AuthenticateUser(
-            "10.91.43.88", "吴涛", laptopId.DeviceId, laptopId.PublicKeyPem, "吴涛笔记本", "",
-            null, "POST", "/api/v2/auth/login", "http://10.91.1.206:8767");
+            "10.91.249.88", "王五", laptopId.DeviceId, laptopId.PublicKeyPem, "王五笔记本", "",
+            null, "POST", "/api/v2/auth/login", "http://10.91.249.206:8767");
         Assert.False(wrongIp.Ok);
         Assert.True(wrongIp.NeedsActivationCode);
 
         // 4) 管理员签发 6 位激活码后，Wi-Fi 笔记本激活成功并绑定设备公钥；随后换 IP 靠签名自动免密登录
-        var (cOk, _, actCode) = store.CreateActivationCode("吴涛");
+        var (cOk, _, actCode) = store.CreateActivationCode("王五");
         Assert.True(cOk);
         Assert.NotNull(actCode);
         var actRes = store.AuthenticateUser(
-            "10.91.43.88", "吴涛", laptopId.DeviceId, laptopId.PublicKeyPem, "吴涛笔记本", actCode!.Code,
-            null, "POST", "/api/v2/auth/login", "http://10.91.1.206:8767");
+            "10.91.249.88", "王五", laptopId.DeviceId, laptopId.PublicKeyPem, "王五笔记本", actCode!.Code,
+            null, "POST", "/api/v2/auth/login", "http://10.91.249.206:8767");
         Assert.True(actRes.Ok);
         Assert.Equal("DeviceActivation", actRes.Session!.AuthMode);
 
-        var roamHeaders = laptopId.SignOutboundHeaders("POST", "/api/v2/auth/login", "吴涛");
+        var roamHeaders = laptopId.SignOutboundHeaders("POST", "/api/v2/auth/login", "王五");
         var roamRes = store.AuthenticateUser(
-            "10.91.43.201", "吴涛", laptopId.DeviceId, laptopId.PublicKeyPem, "吴涛笔记本", "",
-            roamHeaders, "POST", "/api/v2/auth/login", "http://10.91.1.206:8767");
+            "10.91.249.201", "王五", laptopId.DeviceId, laptopId.PublicKeyPem, "王五笔记本", "",
+            roamHeaders, "POST", "/api/v2/auth/login", "http://10.91.249.206:8767");
         Assert.True(roamRes.Ok);
         Assert.Equal("DeviceKey", roamRes.Session!.AuthMode);
 
         // 5) 保护最后一位管理员不可被删除或降级为普通用户
-        Assert.False(store.DeleteUsers(["郑泽锋"]).Ok);
-        Assert.False(store.UpsertUser("郑泽锋", "规划院", UserRole.Member, ["10.91.1.206"]).Ok);
+        Assert.False(store.DeleteUsers(["张三"]).Ok);
+        Assert.False(store.UpsertUser("张三", "规划院", UserRole.Member, ["10.91.249.206"]).Ok);
     }
 
     [Fact]
@@ -75,40 +75,40 @@ public sealed class AccountAndRoleTests : IDisposable
     {
         var hubAId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "hub_a_id"));
         var hubA = new RegistryHubStore(Path.Combine(_root, "hub_a"), hubAId);
-        hubA.EnsureBootstrapAdmin("郑泽锋", "规划院", "10.91.1.206", hubAId);
+        hubA.EnsureBootstrapAdmin("张三", "规划院", "10.91.249.206", hubAId);
 
         // 1) 两级角色（管理员 / 普通用户）：管理员拥有完整账号与角色管理权限
-        Assert.True(hubA.UpsertUser("陈鋆", "综合所", UserRole.Admin, ["10.91.1.197"], actorRole: UserRole.Admin).Ok);
-        Assert.True(hubA.UpsertUser("科室管理", "水资源所", UserRole.Admin, ["10.91.1.180"], actorRole: UserRole.Admin).Ok);
-        Assert.True(hubA.UpsertUser("普通同事A", "水资源所", UserRole.Member, ["10.91.1.170"], actorRole: UserRole.Admin).Ok);
+        Assert.True(hubA.UpsertUser("李四", "综合所", UserRole.Admin, ["10.91.249.197"], actorRole: UserRole.Admin).Ok);
+        Assert.True(hubA.UpsertUser("科室管理", "水资源所", UserRole.Admin, ["10.91.249.180"], actorRole: UserRole.Admin).Ok);
+        Assert.True(hubA.UpsertUser("普通同事A", "水资源所", UserRole.Member, ["10.91.249.170"], actorRole: UserRole.Admin).Ok);
 
         // 2) 普通用户禁止增删改账号或签发激活码；管理员可正常管理所有账号与激活码
-        Assert.False(hubA.UpsertUser("普通同事B", "水资源所", UserRole.Admin, ["10.91.1.171"], actorRole: UserRole.Member).Ok);
-        Assert.False(hubA.DeleteUsers(["陈鋆"], actorRole: UserRole.Member).Ok);
+        Assert.False(hubA.UpsertUser("普通同事B", "水资源所", UserRole.Admin, ["10.91.249.171"], actorRole: UserRole.Member).Ok);
+        Assert.False(hubA.DeleteUsers(["李四"], actorRole: UserRole.Member).Ok);
         Assert.False(hubA.CreateActivationCode("普通同事A", actorRole: UserRole.Member).Ok);
-        Assert.True(hubA.CreateActivationCode("陈鋆", actorRole: UserRole.Admin).Ok);
+        Assert.True(hubA.CreateActivationCode("李四", actorRole: UserRole.Admin).Ok);
         Assert.True(hubA.CreateActivationCode("普通同事A", actorRole: UserRole.Admin).Ok);
 
         // 3) 管理员可将另一位管理员降级为普通用户（只要至少保留一名启用管理员）
-        Assert.True(hubA.UpsertUser("科室管理", "水资源所", UserRole.Member, ["10.91.1.180"], actorRole: UserRole.Admin).Ok);
+        Assert.True(hubA.UpsertUser("科室管理", "水资源所", UserRole.Member, ["10.91.249.180"], actorRole: UserRole.Admin).Ok);
 
-        // 4) 桥接协同中心/旧中心库条目（如 10.91.1.197:8768），同时绝不覆盖已直接向本中心注册的新鲜条目
-        hubA.Register("10.91.1.206", JsonDocument.Parse("""{"name":"郑泽锋","lib_name":"郑泽锋的资料库","port":8766,"doc_count":14116,"allow_cidrs":["10.91.0.0/16"]}""").RootElement);
+        // 4) 桥接协同中心/旧中心库条目（如 10.91.249.197:8768），同时绝不覆盖已直接向本中心注册的新鲜条目
+        hubA.Register("10.91.249.206", JsonDocument.Parse("""{"name":"张三","lib_name":"张三的资料库","port":8766,"doc_count":14116,"allow_cidrs":["10.91.0.0/16"]}""").RootElement);
         hubA.MergePeerHubLibraries([
-            new RegisteredLibraryEntry { Key = "10.91.1.197:8768", Name = "陈鋆的资料库", Ip = "10.91.1.197", Port = 8768, LibName = "陈鋆的资料库", DocCount = 1093, Version = "0.2.31" },
-            new RegisteredLibraryEntry { Key = "10.91.1.206:8766", Name = "旧数据不应覆盖", Ip = "10.91.1.206", Port = 8766, LibName = "旧名字", DocCount = 1 }
-        ], selfActiveIp: "10.91.1.206", selfPort: 8766);
+            new RegisteredLibraryEntry { Key = "10.91.249.197:8768", Name = "李四的资料库", Ip = "10.91.249.197", Port = 8768, LibName = "李四的资料库", DocCount = 1093, Version = "0.2.31" },
+            new RegisteredLibraryEntry { Key = "10.91.249.206:8766", Name = "旧数据不应覆盖", Ip = "10.91.249.206", Port = 8766, LibName = "旧名字", DocCount = 1 }
+        ], selfActiveIp: "10.91.249.206", selfPort: 8766);
 
         // 桥接条目 allow_cidrs 为空时，只对「中心允许内网网段内的来源」或花名册成员可见（复审 A-2）；调用方传网段，与生产 /libraries 路由一致
-        var visible = hubA.GetVisibleLibraries("10.91.43.154", allowedViewerCidrs: ["10.91.0.0/16"]);
-        Assert.Contains(visible, x => (string)x["key"] == "10.91.1.197:8768" && (int)x["doc_count"] == 1093);
-        Assert.Contains(visible, x => (string)x["key"] == "10.91.1.206:8766" && (int)x["doc_count"] == 14116);
+        var visible = hubA.GetVisibleLibraries("10.91.249.154", allowedViewerCidrs: ["10.91.0.0/16"]);
+        Assert.Contains(visible, x => (string)x["key"] == "10.91.249.197:8768" && (int)x["doc_count"] == 1093);
+        Assert.Contains(visible, x => (string)x["key"] == "10.91.249.206:8766" && (int)x["doc_count"] == 14116);
 
         // 5) 双中心账号互相同步（hubB 合并 hubA 的超管/成员配置）
         var hubBId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "hub_b_id"));
         var hubB = new RegistryHubStore(Path.Combine(_root, "hub_b"), hubBId);
         Assert.True(hubB.MergePeerUsers(hubA.ListUsers()) >= 3);
-        var bChen = hubB.ListUsers().First(u => u.Username == "陈鋆");
+        var bChen = hubB.ListUsers().First(u => u.Username == "李四");
         Assert.Equal(UserRole.Admin, bChen.Role);
     }
 
@@ -143,7 +143,7 @@ public sealed class AccountAndRoleTests : IDisposable
                 Username = "普通同事",
                 Department = "水文所",
                 Role = UserRole.Member,
-                VerifiedIp = "10.91.1.170",
+                VerifiedIp = "10.91.249.170",
                 AuthMode = "StaticIp",
                 HubUrl = "http://127.0.0.1:9",
                 HubPublicKeyPem = hubId.PublicKeyPem,
@@ -161,8 +161,8 @@ public sealed class AccountAndRoleTests : IDisposable
 
         // 直接往审计库写两条：一条泛搜（scope 空）、一条别人点名只搜我的库
         var idx = host.Coordinator.GetAllLibraryStates().First().Index;
-        idx.RecordAudit("10.91.1.50", "张三", "/api/search", 200, "四方井特征水位", "", 3, false);
-        idx.RecordAudit("10.91.1.51", "李四", "/api/search", 200, "潦河防洪", "", 2, false, "我的库");
+        idx.RecordAudit("10.91.249.50", "张三", "/api/search", 200, "四方井特征水位", "", 3, false);
+        idx.RecordAudit("10.91.249.51", "李四", "/api/search", 200, "潦河防洪", "", 2, false, "我的库");
 
         using var http = new HttpClient(new HttpClientHandler { UseProxy = false })
         {
@@ -234,7 +234,7 @@ public sealed class AccountAndRoleTests : IDisposable
                 Username = "普通同事",
                 Department = "水文所",
                 Role = UserRole.Member,
-                VerifiedIp = "10.91.1.170",
+                VerifiedIp = "10.91.249.170",
                 AuthMode = "StaticIp",
                 HubUrl = "http://127.0.0.1:9",
                 HubPublicKeyPem = hubId.PublicKeyPem,
@@ -266,7 +266,7 @@ public sealed class AccountAndRoleTests : IDisposable
         Assert.Equal(HttpStatusCode.Forbidden, peopleResp.StatusCode);
 
         // 普通成员禁止修改围栏/中心设置
-        using var fenceResp = await http.PostAsJsonAsync("/api/v2/admin/settings", new { registryUrl = "http://10.91.1.99:8767" });
+        using var fenceResp = await http.PostAsJsonAsync("/api/v2/admin/settings", new { registryUrl = "http://10.91.249.99:8767" });
         Assert.Equal(HttpStatusCode.Forbidden, fenceResp.StatusCode);
 
         // 普通成员允许把工作区范围改成 LocalOnly 或 Department
@@ -330,14 +330,14 @@ public sealed class AccountAndRoleTests : IDisposable
     {
         var hubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "sec_hub_id"));
         var store = new RegistryHubStore(Path.Combine(_root, "sec_hub"), hubId);
-        store.EnsureBootstrapAdmin("郑泽锋", "规划院", "10.91.1.206", hubId);
+        store.EnsureBootstrapAdmin("张三", "规划院", "10.91.249.206", hubId);
 
         // 创建普通管理员与普通成员
-        Assert.True(store.UpsertUser("科室管理", "水文所", UserRole.Admin, ["10.91.1.180"], actorRole: UserRole.SuperAdmin).Ok);
-        Assert.True(store.UpsertUser("吴涛", "战略所", UserRole.Member, ["10.91.1.170"], actorRole: UserRole.SuperAdmin).Ok);
+        Assert.True(store.UpsertUser("科室管理", "水文所", UserRole.Admin, ["10.91.249.180"], actorRole: UserRole.SuperAdmin).Ok);
+        Assert.True(store.UpsertUser("王五", "战略所", UserRole.Member, ["10.91.249.170"], actorRole: UserRole.SuperAdmin).Ok);
 
         // 1) 两级角色：普通用户无权批量导入全院账号；管理员可维护全员账号（含历史超管账号）
-        var csv = "姓名,IP,部门\n郑泽锋,10.91.99.99,规划院\n新同事,10.91.1.200,水文所";
+        var csv = "姓名,IP,部门\n张三,10.91.253.99,规划院\n新同事,10.91.249.200,水文所";
         var (importedByMember, _, memberWarnings) = store.ImportUsersFromCsv(csv, actorRole: UserRole.Member);
         Assert.Equal(0, importedByMember);
         Assert.Contains(memberWarnings, w => w.Contains("无权"));
@@ -345,8 +345,8 @@ public sealed class AccountAndRoleTests : IDisposable
 
         var (importedByAdmin, _, _) = store.ImportUsersFromCsv(csv, actorRole: UserRole.Admin);
         Assert.True(importedByAdmin >= 2);
-        var super = store.ListUsers().First(u => u.Username == "郑泽锋");
-        Assert.Contains("10.91.99.99", super.StaticIps);
+        var super = store.ListUsers().First(u => u.Username == "张三");
+        Assert.Contains("10.91.253.99", super.StaticIps);
         Assert.Contains(store.ListUsers(), u => u.Username == "新同事" && u.Role == UserRole.Member);
 
         // 2) 设备撤销墓碑 + 账号删除墓碑在 MergePeerUsers 时不会被旧副本复活
@@ -354,16 +354,16 @@ public sealed class AccountAndRoleTests : IDisposable
         var wuDev = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "wu_dev"));
         var devId = wuDev.DeviceId;
         var devKey = wuDev.PublicKeyPem;
-        var (_, _, wuCode) = store.CreateActivationCode("吴涛", UserRole.SuperAdmin);
-        var wuAct = store.AuthenticateUser("10.91.43.88", "吴涛", devId, devKey, "吴涛笔记本", wuCode!.Code, null, "POST", "/api/v2/auth/login", "http://10.91.1.206:8769");
+        var (_, _, wuCode) = store.CreateActivationCode("王五", UserRole.SuperAdmin);
+        var wuAct = store.AuthenticateUser("10.91.249.88", "王五", devId, devKey, "王五笔记本", wuCode!.Code, null, "POST", "/api/v2/auth/login", "http://10.91.249.206:8769");
         Assert.True(wuAct.Ok);
         var staleReplica = store.ListUsersIncludingTombstones()
             .Select(u => JsonSerializer.Deserialize<HubUserAccount>(JsonSerializer.Serialize(u))!)
             .ToList();
 
-        Assert.True(store.RevokeUserDevice("吴涛", devId, UserRole.Admin).Ok);
+        Assert.True(store.RevokeUserDevice("王五", devId, UserRole.Admin).Ok);
         store.MergePeerUsers(staleReplica); // 传入撤销前的旧副本
-        var wuAfter = store.ListUsers().First(u => u.Username == "吴涛");
+        var wuAfter = store.ListUsers().First(u => u.Username == "王五");
         Assert.Empty(wuAfter.BoundDevices); // 已撤销设备绝不复活！
 
         Assert.True(store.DeleteUsers(["新同事"], UserRole.Admin).Ok);
@@ -374,9 +374,9 @@ public sealed class AccountAndRoleTests : IDisposable
         Assert.DoesNotContain(storeReplica.ListUsers(), u => u.Username == "新同事");
 
         // 3) 激活码摘要不含明文，且按角色过滤
-        var (_, _, superCode) = store.CreateActivationCode("郑泽锋", UserRole.SuperAdmin);
+        var (_, _, superCode) = store.CreateActivationCode("张三", UserRole.SuperAdmin);
         Assert.NotNull(superCode);
-        var (_, _, memberCode) = store.CreateActivationCode("吴涛", UserRole.Admin);
+        var (_, _, memberCode) = store.CreateActivationCode("王五", UserRole.Admin);
         Assert.NotNull(memberCode);
         var adminSummariesJson = JsonSerializer.Serialize(
             store.GetActiveActivationSummaries(UserRole.Admin),
@@ -384,16 +384,16 @@ public sealed class AccountAndRoleTests : IDisposable
         Assert.DoesNotContain(superCode!.Code, adminSummariesJson);
         Assert.DoesNotContain(memberCode!.Code, adminSummariesJson);
         Assert.DoesNotContain("\"code\"", adminSummariesJson, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("郑泽锋", adminSummariesJson);
-        Assert.Contains("吴涛", adminSummariesJson);
+        Assert.Contains("张三", adminSummariesJson);
+        Assert.Contains("王五", adminSummariesJson);
 
         // 4) 会话校验：必须使用已锁定的发行者公钥（不接受伪造密钥），且拒绝过期会话
         var attackerHubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "attacker_hub_id"));
         var now = DateTimeOffset.UtcNow;
-        var forgedSig = attackerHubId.SignAccountSession("吴涛", UserRole.SuperAdmin, devId, now.ToString("O"), now.AddDays(7).ToString("O"));
+        var forgedSig = attackerHubId.SignAccountSession("王五", UserRole.SuperAdmin, devId, now.ToString("O"), now.AddDays(7).ToString("O"));
         var forgedSession = new UserAccountSession
         {
-            Username = "吴涛",
+            Username = "王五",
             Role = UserRole.SuperAdmin,
             HubPublicKeyPem = attackerHubId.PublicKeyPem, // 响应里自带伪造公钥
             IssuedAt = now.ToString("O"),
@@ -414,12 +414,12 @@ public sealed class AccountAndRoleTests : IDisposable
         };
         var adminDev = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "admin_dev"));
         var (_, _, adminCode) = store.CreateActivationCode("科室管理", UserRole.Admin);
-        var adminLogin = store.AuthenticateUser("10.91.1.180", "科室管理", adminDev.DeviceId, adminDev.PublicKeyPem, "科室电脑", adminCode!.Code, null, "POST", "/api/v2/auth/login", "http://127.0.0.1");
+        var adminLogin = store.AuthenticateUser("10.91.249.180", "科室管理", adminDev.DeviceId, adminDev.PublicKeyPem, "科室电脑", adminCode!.Code, null, "POST", "/api/v2/auth/login", "http://127.0.0.1");
         Assert.True(adminLogin.Ok);
 
         var memberDev = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "member_dev"));
-        var (_, _, memCode) = store.CreateActivationCode("吴涛", UserRole.Admin);
-        var memLogin = store.AuthenticateUser("10.91.1.170", "吴涛", memberDev.DeviceId, memberDev.PublicKeyPem, "普通电脑", memCode!.Code, null, "POST", "/api/v2/auth/login", "http://127.0.0.1");
+        var (_, _, memCode) = store.CreateActivationCode("王五", UserRole.Admin);
+        var memLogin = store.AuthenticateUser("10.91.249.170", "王五", memberDev.DeviceId, memberDev.PublicKeyPem, "普通电脑", memCode!.Code, null, "POST", "/api/v2/auth/login", "http://127.0.0.1");
         Assert.True(memLogin.Ok);
 
         var hubPort = NetworkUtils.PickAvailablePort(18779);
@@ -430,7 +430,7 @@ public sealed class AccountAndRoleTests : IDisposable
             BaseAddress = new Uri($"http://127.0.0.1:{hubPort}")
         };
         var req = new HttpRequestMessage(HttpMethod.Post, "/api/v2/hub/sync-users");
-        foreach (var (hk, hv) in memberDev.SignOutboundHeaders("POST", "/api/v2/hub/sync-users", "吴涛"))
+        foreach (var (hk, hv) in memberDev.SignOutboundHeaders("POST", "/api/v2/hub/sync-users", "王五"))
             req.Headers.TryAddWithoutValidation(hk, hv);
         req.Content = JsonContent.Create(new { users = Array.Empty<HubUserAccount>() });
         using var syncResp = await http.SendAsync(req);
@@ -454,15 +454,15 @@ public sealed class AccountAndRoleTests : IDisposable
         var hubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "r2_hub_id"));
         var peerHubId = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "r2_peer_hub_id"));
         var store = new RegistryHubStore(Path.Combine(_root, "r2_hub"), hubId);
-        store.EnsureBootstrapAdmin("郑泽锋", "规划院", "10.91.1.206", hubId);
+        store.EnsureBootstrapAdmin("张三", "规划院", "10.91.249.206", hubId);
         // P1-3：中心花名册接口的本机路径要求「严格回环 + 本机管理员令牌」。
         // 本用例的运行时宿主在中心同一台机器的回环上（不带中心管理令牌），按远端成员路径鉴权，
         // 因此把回环登记成库主的固定 IP，等价于生产里「中心机自己也是花名册成员」。
-        Assert.True(store.UpsertUser("郑泽锋", "规划院", UserRole.SuperAdmin, ["10.91.1.206", "127.0.0.1"], actorRole: UserRole.SuperAdmin).Ok);
+        Assert.True(store.UpsertUser("张三", "规划院", UserRole.SuperAdmin, ["10.91.249.206", "127.0.0.1"], actorRole: UserRole.SuperAdmin).Ok);
 
         var cfg = new WorkspaceConfig
         {
-            OwnerName = "郑泽锋",
+            OwnerName = "张三",
             EnableLanDiscovery = false,
             TrustedPeerHubPublicKeys = [peerHubId.PublicKeyPem],
             Fence = new IntranetFenceConfig
@@ -523,14 +523,14 @@ public sealed class AccountAndRoleTests : IDisposable
         Assert.Equal(HttpStatusCode.Forbidden, replayResp.StatusCode);
 
         // 2) 退出登录 / 会话过期后，运行时鉴权立即收紧为 LocalOnly（即使配置尚未重启也不会继续共享）
-        Assert.True(store.UpsertUser("同事甲", "水资源所", UserRole.Member, ["10.91.88.99"], actorRole: UserRole.Admin).Ok);
+        Assert.True(store.UpsertUser("同事甲", "水资源所", UserRole.Member, ["10.91.254.99"], actorRole: UserRole.Admin).Ok);
         var clientDir = Path.Combine(_root, "r2_client");
         var clientId = NodeIdentityStore.LoadOrCreate(clientDir);
         var now = DateTimeOffset.UtcNow;
-        var adminSig = hubId.SignAccountSession("郑泽锋", UserRole.Admin, clientId.DeviceId, now.ToString("O"), now.AddDays(7).ToString("O"));
+        var adminSig = hubId.SignAccountSession("张三", UserRole.Admin, clientId.DeviceId, now.ToString("O"), now.AddDays(7).ToString("O"));
         var hostCfg = new WorkspaceConfig
         {
-            OwnerName = "郑泽锋",
+            OwnerName = "张三",
             RegistryUrl = $"http://127.0.0.1:{hubPort}",
             DefaultScope = ShareScope.Department,
             EnableLanDiscovery = false,
@@ -543,7 +543,7 @@ public sealed class AccountAndRoleTests : IDisposable
             },
             AccountSession = new UserAccountSession
             {
-                Username = "郑泽锋",
+                Username = "张三",
                 Role = UserRole.Admin,
                 HubUrl = $"http://127.0.0.1:{hubPort}",
                 HubPublicKeyPem = hubId.PublicKeyPem,
@@ -558,18 +558,18 @@ public sealed class AccountAndRoleTests : IDisposable
         await clientHost.StartAsync(overridePort: 0);
         Assert.True(await clientHost.SyncDepartmentRosterAsync(force: true));
 
-        Assert.True(clientHost.Auth.Authorize("10.91.88.99", "GET", "/api/info", "同事甲", null, null, null).Allowed);
+        Assert.True(clientHost.Auth.Authorize("10.91.254.99", "GET", "/api/info", "同事甲", null, null, null).Allowed);
         // 模拟会话过期：部门同事立即失去访问权限
         clientHost.Config.AccountSession!.ExpiresAt = now.AddMinutes(-1).ToString("O");
         Assert.False(clientHost.HasValidAccountSession);
-        Assert.False(clientHost.Auth.Authorize("10.91.88.99", "GET", "/api/info", "同事甲", null, null, null).Allowed);
+        Assert.False(clientHost.Auth.Authorize("10.91.254.99", "GET", "/api/info", "同事甲", null, null, null).Allowed);
 
         // 恢复会话后正式退出：ClearAccountSession 立即清空会话并收紧共享范围为 LocalOnly
         clientHost.Config.AccountSession.ExpiresAt = now.AddDays(7).ToString("O");
         clientHost.Config.DefaultScope = ShareScope.Department;
         clientHost.ClearAccountSession();
         Assert.Equal(ShareScope.LocalOnly, clientHost.Config.DefaultScope);
-        Assert.False(clientHost.Auth.Authorize("10.91.88.99", "GET", "/api/info", "同事甲", null, null, null).Allowed);
+        Assert.False(clientHost.Auth.Authorize("10.91.254.99", "GET", "/api/info", "同事甲", null, null, null).Allowed);
 
         // 3) 未登录状态下调用 /api/v2/admin/hub/users/import-csv（带不存在的敏感路径测试）必须先 403 鉴权拒绝
         using var nodeHttp = new HttpClient(new HttpClientHandler { UseProxy = false })

@@ -876,13 +876,26 @@ public sealed class SlidingWindowRateLimiter
     public int BucketCount => _hits.Count;
 }
 
+/// <summary>
+/// 一次读访问的鉴权结论。
+/// <b>IsOwner</b> = 本人/本机库主视角（回环 + 正确管理令牌，或中心本机）；
+/// <b>IsAdmin</b> = 在「本人或管理员」基础上再放宽目录分层（第二批 P1-9）：
+///   本人 → 由本机直接决定；远端同事 → 仅当设备钥匙验签通过且花名册里该账号角色为 Admin/SuperAdmin；
+///   固定 IP（无法证明持有私钥）→ 一律 false。
+/// 普通成员（两者皆 false）同人库只能拿到纯文件名 + doc_ref，不开放目录树。
+/// </summary>
 public sealed record AuthDecision(
     bool Allowed,
     int HttpStatus,
     string Reason,
     string AuditName,
     bool IsOwner,
-    string AuthMethod); // "Owner" | "StaticIp" | "DeviceKey" | "BrowserToken" | "LanOpen" | "Denied"
+    string AuthMethod, // "Owner" | "StaticIp" | "DeviceKey" | "BrowserToken" | "LanOpen" | "Denied"
+    bool IsAdmin = false)
+{
+    /// <summary>「可看完整路径与目录树」的判定：本人或经签名证明的管理员。</summary>
+    public bool CanBrowsePaths => IsOwner || IsAdmin;
+}
 
 public sealed record PendingPairingCode(
     string Code,
@@ -942,6 +955,24 @@ public sealed class PeerAuthService
 
     public static string MakePublicLibKey(string rawKey)
         => "lib-" + NodeIdentityStore.Sha256Hex((rawKey ?? "").Trim())[..12];
+
+    /// <summary>
+    /// 第二批 P1-9：跨库的不透明文档句柄。本机库用 <c>LibraryIndex.MakeDocRef(rel_path)</c>（同一个库内稳定，且不含目录名）；
+    /// 老库不返回 doc_ref 时，本机用一个同样不可逆且绑定库标识的哈希，保证「不同库里的同名文件」不会被当成同一篇。
+    /// 两边的值都是 16 位小写十六进制，前端/脚本不必区分。
+    /// </summary>
+    public static string MakePublicDocRef(string libKey, string relPath)
+        => NodeIdentityStore.Sha256Hex($"docref|{(libKey ?? "").Trim().ToLowerInvariant()}|" +
+                                       (relPath ?? "").Replace('\\', '/').Trim().ToLowerInvariant())[..16];
+
+    /// <summary>去掉所有目录前缀，只留纯文件名（普通成员查同事库时的展示口径）。</summary>
+    public static string PureFileName(string? pathOrRaw)
+    {
+        var p = (pathOrRaw ?? "").Replace('\\', '/').Trim().TrimEnd('/');
+        if (p.Length == 0) return "";
+        var idx = p.LastIndexOf('/');
+        return idx >= 0 ? p[(idx + 1)..] : p;
+    }
 
     public PendingPairingCode CreatePairingCode(string peerName)
     {
@@ -1035,7 +1066,7 @@ public sealed class PeerAuthService
             headers is not null && headers.TryGetValue("X-LanDoc-Admin", out var headerToken))
             localAdminHeader = headerToken;
         if (isLoopback && FixedTimeTokenEquals(localAdminHeader, _identity.LocalAdminToken))
-            return new AuthDecision(true, 200, "", string.IsNullOrWhiteSpace(claimedName) ? "本机" : claimedName!, true, "Owner");
+            return new AuthDecision(true, 200, "", string.IsNullOrWhiteSpace(claimedName) ? "本机" : claimedName!, true, "Owner", IsAdmin: true);
 
         // 回环但没带/带错令牌：被拒时统一给这条文案，便于库端排查（真因仍走下面各分支）
         AuthDecision Deny(int status, string reason) => isLoopback
@@ -1069,7 +1100,7 @@ public sealed class PeerAuthService
         var ipMatchedPeer = peers.FirstOrDefault(p => p.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == ip));
         if (ipMatchedPeer is not null)
         {
-            // 若对方显式报了另一个人的名字且与该 IP 登记人不一致，防冒名（允许忽略如“郑泽锋(办公台式)”的括号备注）
+            // 若对方显式报了另一个人的名字且与该 IP 登记人不一致，防冒名（允许忽略如“张三(办公台式)”的括号备注）
             if (!string.IsNullOrEmpty(asked) && !PeerNameMatches(asked, ipMatchedPeer.Name))
                 return Deny(401, "ip mismatch for name");
 
@@ -1111,7 +1142,9 @@ public sealed class PeerAuthService
 
                     bound.LastIp = ip;
                     bound.LastUsedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-                    return new AuthDecision(true, 200, "", peer.Name, false, "DeptDeviceKey");
+                    // 第二批 P1-9：只有「验签通过（真持有私钥）」且花名册里该账号角色为 Admin/SuperAdmin 才算管理员。
+                    // 固定 IP 分支拿不到私钥（那是可自报的字段），一律不给 IsAdmin。
+                    return new AuthDecision(true, 200, "", peer.Name, false, "DeptDeviceKey", IsAdmin: peer.Role is UserRole.Admin or UserRole.SuperAdmin);
                 }
             }
 

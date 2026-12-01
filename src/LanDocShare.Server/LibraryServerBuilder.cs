@@ -213,7 +213,14 @@ public static class LibraryServerBuilder
 
         // =========================================================================
         // 1. 100% 向下兼容 v0.2.x 的只读检索接口（严格安全死线：仅返回命中片段与表格）
+        //
+        // 【第二批 P1-9 目录分层】dec.IsOwner || dec.IsAdmin = 可看完整相对路径与目录树；
+        // 普通成员（查同事库）= 路径只给纯文件名 + 不透明 doc_ref，且忽略 dir= 过滤。
         // =========================================================================
+
+        /// <summary>普通成员不可用目录树/目录平铺（返回 403）。</summary>
+        static IResult DirectoryBrowsingForbidden() =>
+            Results.Json(new { error = "普通成员仅支持关键词检索，不开放同事目录树浏览" }, statusCode: 403);
 
         app.MapGet("/api/info", async (HttpContext ctx) =>
         {
@@ -312,6 +319,9 @@ public static class LibraryServerBuilder
             var libFilter = q.GetValueOrDefault("lib", "");
             var strictParam = q.GetValueOrDefault("strict", "").Trim();
             bool strictAnd = strictParam is "1" or "true" or "yes";
+            // 第二批 P1-9：普通成员（非本人、非管理员）查同事库 → 忽略 dir=，路径只给纯文件名
+            bool fullPaths = dec.IsOwner || dec.IsAdmin;
+            if (!fullPaths) dirFilter = "";
 
             var libs = GetAuthorizedLocalLibraries(ctx, libFilter);
             bool multiLibPrefix = libs.Count > 1 && string.IsNullOrEmpty(libFilter);
@@ -338,10 +348,32 @@ public static class LibraryServerBuilder
                 foreach (var r in rows)
                 {
                     var outPath = multiLibPrefix ? $"{prof.Name}/{r.Path}" : r.Path;
+                    var docRef = LibraryIndex.MakeDocRef(r.Path);
+                    if (!fullPaths)
+                    {
+                        // 普通成员：不暴露任何子目录名，同名文件靠 doc_ref 区分
+                        scoredRows.Add((r.Score, new
+                        {
+                            path = PeerAuthService.PureFileName(r.Path),
+                            raw_path = PeerAuthService.PureFileName(r.Path),
+                            doc_ref = docRef,
+                            lib_id = prof.Id,
+                            lib_name = prof.Name,
+                            title = r.Title,
+                            ext = r.Ext,
+                            score = r.Score,
+                            snippet = r.Snippet,
+                            snippets = r.Snippets,
+                            table_count = r.TableCount,
+                            withdrawn = r.Withdrawn
+                        }));
+                        continue;
+                    }
                     scoredRows.Add((r.Score, new
                     {
                         path = outPath,
                         raw_path = r.Path,
+                        doc_ref = docRef,
                         lib_id = prof.Id,
                         lib_name = prof.Name,
                         title = r.Title,
@@ -364,6 +396,8 @@ public static class LibraryServerBuilder
                 query = queryText,
                 count = combined.Count,
                 fallback = anyFallback,
+                // 普通成员拿到的是「只给文件名 + doc_ref」的受限视图，前端据此调整展示口径
+                path_mode = fullPaths ? "full" : "filename",
                 results = combined
             });
         });
@@ -372,6 +406,8 @@ public static class LibraryServerBuilder
         {
             var (ok, dec, ip, q) = await CheckReadAccessAsync(ctx);
             if (!ok) return Results.Json(new { error = dec.Reason }, statusCode: dec.HttpStatus);
+            // 第二批 P1-9：普通成员（非本人、非管理员）不开放同事目录树
+            if (!dec.IsOwner && !dec.IsAdmin) return DirectoryBrowsingForbidden();
             var path = q.GetValueOrDefault("path", "").Trim('/');
             var libFilter = q.GetValueOrDefault("lib", "");
             var libs = GetAuthorizedLocalLibraries(ctx, libFilter);
@@ -407,6 +443,8 @@ public static class LibraryServerBuilder
         {
             var (ok, dec, ip, q) = await CheckReadAccessAsync(ctx);
             if (!ok) return Results.Json(new { error = dec.Reason }, statusCode: dec.HttpStatus);
+            // 第二批 P1-9：普通成员（非本人、非管理员）不开放同事目录平铺
+            if (!dec.IsOwner && !dec.IsAdmin) return DirectoryBrowsingForbidden();
             var path = q.GetValueOrDefault("path", "").Trim('/');
             var libFilter = q.GetValueOrDefault("lib", "");
             var libs = GetAuthorizedLocalLibraries(ctx, libFilter);
@@ -447,6 +485,8 @@ public static class LibraryServerBuilder
         {
             var (ok, dec, ip, q) = await CheckReadAccessAsync(ctx);
             if (!ok) return Results.Json(new { error = dec.Reason }, statusCode: dec.HttpStatus);
+            // 「最近入库」本质上是目录平铺的另一种形态，普通成员同样不开放（第二批 P1-9）
+            if (!dec.IsOwner && !dec.IsAdmin) return DirectoryBrowsingForbidden();
             int limit = int.TryParse(q.GetValueOrDefault("limit", "50"), out var lim) ? Math.Clamp(lim, 1, 100) : 50;
             var libFilter = q.GetValueOrDefault("lib", "");
             var libs = GetAuthorizedLocalLibraries(ctx, libFilter);
@@ -480,12 +520,48 @@ public static class LibraryServerBuilder
         {
             var (ok, dec, ip, q) = await CheckReadAccessAsync(ctx);
             if (!ok) return Results.Json(new { error = dec.Reason }, statusCode: dec.HttpStatus);
+            // 第二批 P1-9：支持 doc_ref=（不透明句柄，普通成员唯一路径）+ 兼容 path=（本人/管理员/老客户端）
+            var docRef = q.GetValueOrDefault("doc_ref", "").Trim();
             var reqPath = q.GetValueOrDefault("path", "").Trim();
-            if (string.IsNullOrEmpty(reqPath))
-                return Results.Json(new { error = "path required" }, statusCode: 400);
+            if (string.IsNullOrEmpty(reqPath) && string.IsNullOrEmpty(docRef))
+                return Results.Json(new { error = "path or doc_ref required" }, statusCode: 400);
 
             var libFilter = q.GetValueOrDefault("lib", "").Trim();
             var libs = GetAuthorizedLocalLibraries(ctx, libFilter);
+            bool fullPaths = dec.IsOwner || dec.IsAdmin;
+
+            if (!string.IsNullOrEmpty(docRef))
+            {
+                // 句柄优先：只有本库能反查，反查不到不计入命中
+                var resolved = ResolveDocRefToPath(libs, docRef, out var byIndex);
+                if (resolved is null)
+                {
+                    libs.FirstOrDefault().Index?.RecordAudit(ip, dec.AuditName, "/api/tables", 404);
+                    return Results.Json(new { error = "document not in this library" }, statusCode: 404);
+                }
+                var foundRef = byIndex!.ExtractTables(resolved, includeWithdrawn: dec.IsOwner);
+                if (foundRef is null)
+                {
+                    byIndex.RecordAudit(ip, dec.AuditName, "/api/tables", 404);
+                    return Results.Json(new { error = "document not in this library" }, statusCode: 404);
+                }
+                byIndex.RecordAudit(ip, dec.AuditName, "/api/tables", 200, count: foundRef.Count);
+                return Results.Json(new
+                {
+                    doc_ref = docRef.ToLowerInvariant(),
+                    path = fullPaths ? resolved : PeerAuthService.PureFileName(resolved),
+                    count = foundRef.Count,
+                    tables = foundRef.Select(t => new
+                    {
+                        index = t.Index,
+                        kind = t.Kind,
+                        context = t.Context,
+                        markdown = t.Markdown,
+                        truncated = t.Truncated
+                    })
+                });
+            }
+
             var (found, hitIdx) = FindTables(libs, reqPath, dec.IsOwner, legacyPath: libFilter.Length == 0);
 
             if (found is null)
@@ -497,7 +573,9 @@ public static class LibraryServerBuilder
             hitIdx?.RecordAudit(ip, dec.AuditName, "/api/tables", 200, count: found.Count);
             return Results.Json(new
             {
-                path = reqPath,
+                // 普通成员按 path 取表（旧客户端兼容）时也只回纯文件名与句柄
+                doc_ref = LibraryIndex.MakeDocRef(reqPath),
+                path = fullPaths ? reqPath : PeerAuthService.PureFileName(reqPath),
                 count = found.Count,
                 tables = found.Select(t => new
                 {
@@ -519,7 +597,7 @@ public static class LibraryServerBuilder
             if (!ok) return Results.Json(new { jsonrpc = "2.0", error = new { code = -32001, message = dec.Reason } }, statusCode: dec.HttpStatus);
             // 复审第十轮 T2（B-2）：MCP 工具调用与网页检索同样落审计（api 形如 "/mcp search_lan_knowledge"）
             var audit = new List<McpEndpointHandler.AuditEntry>();
-            var result = await McpEndpointHandler.HandleAsync(ctx, GetAuthorizedLocalLibraries(ctx), GetCurrentNode(ctx, dec.IsOwner), host.Federation, dec.IsOwner, audit);
+            var result = await McpEndpointHandler.HandleAsync(ctx, GetAuthorizedLocalLibraries(ctx), GetCurrentNode(ctx, dec.IsOwner), host.Federation, dec.IsOwner, audit, dec.IsAdmin);
             foreach (var a in audit)
                 GetAuthorizedLocalLibraries(ctx).FirstOrDefault().Index?.RecordAudit(ip, dec.AuditName, a.Api, 200, a.Query, "", a.Count, a.Fallback, a.Scope);
             return result;
@@ -634,14 +712,17 @@ public static class LibraryServerBuilder
             IReadOnlyCollection<string>? filter = filterTokens.Count == 0 ? null : filterTokens;
 
             if (query.Length > 200) query = query[..200];
+            // 第二批 P1-9：普通成员（本人或管理员之外）→ 忽略 dir 过滤、只回纯文件名；
+            // 且普通成员发起的联邦检索只查本机可读库（同事库由它们自己按自己的策略鉴权）。
+            bool fullPaths = dec.IsOwner || dec.IsAdmin;
             var resp = await host.Federation.SearchAcrossLibrariesAsync(
-                GetCurrentNode(ctx, dec.IsOwner), GetAuthorizedLocalLibraries(ctx), dec.IsOwner, query, filter, extFilter, 10, 30, strictAnd, ctx.RequestAborted);
-            if (dec.IsOwner && !host.IsCurrentUserAdmin)
+                GetCurrentNode(ctx, dec.IsOwner), GetAuthorizedLocalLibraries(ctx), dec.IsOwner, query, filter, extFilter, 10, 30, strictAnd, ctx.RequestAborted,
+                pathIsolation: !fullPaths);
+            // P1-7：非管理员（库主视角但不是管理员）→ 顶层 LibUrl 清空、LibKey 脱敏，
+            // 并把 DuplicateSources 里非本机来源的 LibKey 一并脱敏（以前漏了这里，同事的内网 IP 会经联合检索响应泄露）
+            if (dec.IsOwner && !host.IsCurrentUserAdmin || !fullPaths)
             {
-                var maskedHits = resp.Results.Select(h => h.IsSelf
-                    ? h
-                    : h with { LibUrl = "", LibKey = PeerAuthService.MakePublicLibKey(h.LibKey) }).ToList();
-                resp = resp with { Results = maskedHits };
+                resp = resp with { Results = MaskPeerHits(resp.Results) };
             }
             // 复审第十轮 T2（B-2）：联合检索落审计；scope 规则与 /api/search 一致（点名 lib 才记）
             GetAuthorizedLocalLibraries(ctx).FirstOrDefault().Index?.RecordAudit(
@@ -657,34 +738,61 @@ public static class LibraryServerBuilder
             if (selector.Length == 0) selector = q.GetValueOrDefault("libUrl", "").Trim();
             var libraryId = q.GetValueOrDefault("lib", "").Trim();
             var docPath = q.GetValueOrDefault("path", "").Trim();
-            if (string.IsNullOrEmpty(docPath))
-                return Results.Json(new { error = "path required" }, statusCode: 400);
+            // 第二批 P1-9：doc_ref= 可用于精确定位（普通成员唯一路径）；path= 继续兼容本人/管理员/老客户端
+            var docRef = q.GetValueOrDefault("doc_ref", "").Trim();
+            if (string.IsNullOrEmpty(docPath) && string.IsNullOrEmpty(docRef))
+                return Results.Json(new { error = "path or doc_ref required" }, statusCode: 400);
 
             var current = GetCurrentNode(ctx, dec.IsOwner);
+            bool fullPaths = dec.IsOwner || dec.IsAdmin;
             // 复审第十轮 T2（B-2）：表格提取落审计；scope 规则与 /api/search 一致（点名 lib 才记）
             void RecordTablesAudit(int count) => GetAuthorizedLocalLibraries(ctx).FirstOrDefault().Index?.RecordAudit(
                 ip, dec.AuditName, "/api/v2/federated/tables", 200, "", "", count, fallback: false, scope: libraryId);
 
             if (IsCurrentNode(current, selector))
             {
-                var (tables, _) = FindTables(GetAuthorizedLocalLibraries(ctx, libraryId), docPath, dec.IsOwner, legacyPath: libraryId.Length == 0);
+                var localLibs = GetAuthorizedLocalLibraries(ctx, libraryId);
+                if (docRef.Length > 0)
+                {
+                    var resolvedLocal = ResolveDocRefToPath(localLibs, docRef, out var refIndex);
+                    var refTables = resolvedLocal is null ? null : refIndex!.ExtractTables(resolvedLocal, includeWithdrawn: dec.IsOwner);
+                    RecordTablesAudit(refTables?.Count ?? 0);
+                    return refTables is null
+                        ? Results.Json(new { error = "document not in this library" }, statusCode: 404)
+                        : Results.Json(new
+                        {
+                            doc_ref = docRef.ToLowerInvariant(),
+                            path = fullPaths ? resolvedLocal : PeerAuthService.PureFileName(resolvedLocal),
+                            count = refTables.Count,
+                            tables = refTables
+                        });
+                }
+                var (tables, _) = FindTables(localLibs, docPath, dec.IsOwner, legacyPath: libraryId.Length == 0);
                 RecordTablesAudit(tables?.Count ?? 0);
                 return tables is null
                     ? Results.Json(new { error = "document not in this library" }, statusCode: 404)
-                    : Results.Json(new { path = docPath, count = tables.Count, tables });
+                    : Results.Json(new
+                    {
+                        doc_ref = LibraryIndex.MakeDocRef(docPath),
+                        path = fullPaths ? docPath : PeerAuthService.PureFileName(docPath),
+                        count = tables.Count,
+                        tables
+                    });
             }
 
             if (!dec.IsOwner)
                 return Results.Json(new { error = "请直接打开目标知识库，由目标库验证访问权限" }, statusCode: 403);
 
-            var remote = await host.Federation.FetchRemoteTablesAsync(selector, docPath, libraryId, ctx.RequestAborted);
+            var remote = await host.Federation.FetchRemoteTablesAsync(selector, docPath, libraryId, ctx.RequestAborted, docRef);
             if (remote is null)
             {
                 RecordTablesAudit(0);
                 return Results.Json(new { error = "remote table fetch failed" }, statusCode: 404);
             }
             RecordTablesAudit(1);
-            return Results.Json(remote.Value);
+            if (fullPaths) return Results.Json(remote.Value);
+            // 普通成员：远端返回体只保留文件名 + 句柄，把 path 洗成纯文件名
+            return Results.Json(ScrubRemoteTablePayload(remote.Value, docRef, docPath));
         });
 
         // =========================================================================
@@ -876,6 +984,90 @@ public static class LibraryServerBuilder
             if (tables is not null) return (tables, index);
         }
         return (null, null);
+    }
+
+    /// <summary>
+    /// P1-7：联合检索响应里，非本机命中的脱敏口径（库主非管理员、或普通成员视角）：
+    ///   · 顶层 LibUrl 一律清空（同事的内网地址绝不下发）；
+    ///   · LibKey 换成 <see cref="PeerAuthService.MakePublicLibKey"/> 的稳定别名（仍可用于取表定位，但反推不出 IP:端口）；
+    ///   · RawPath 清空、Path 只留纯文件名（别人的目录结构同样是隐私）；
+    ///   · DuplicateSources（同一篇文档的其余来源）逐条同样处理——这里以前漏了，同事内网 IP 会经它泄露。
+    /// 本机命中的 IsSelf=true 条目不处理（那是调用方自己的库）。
+    /// </summary>
+    internal static List<FederatedHitDto> MaskPeerHits(IEnumerable<FederatedHitDto> hits)
+        => hits.Select(h => h.IsSelf
+            ? h
+            : h with
+            {
+                LibUrl = "",
+                LibKey = PeerAuthService.MakePublicLibKey(h.LibKey),
+                RawPath = null,
+                Path = PeerAuthService.PureFileName(h.Path),
+                DuplicateSources = (h.DuplicateSources ?? [])
+                    .Select(s => s with
+                    {
+                        LibKey = PeerAuthService.MakePublicLibKey(s.LibKey),
+                        RawPath = null,
+                        Path = PeerAuthService.PureFileName(s.Path)
+                    })
+                    .ToList()
+            }).ToList();
+
+    /// <summary>
+    /// 第二批 P1-9：普通成员经中心/本机代理取同事库表格时，远端响应里的 path 只能是纯文件名。
+    /// tables 的内容（表头/单元格）不动：那本来就是「只给表格」的安全口径。
+    /// </summary>
+    internal static object ScrubRemoteTablePayload(JsonElement payload, string docRef, string requestedPath)
+    {
+        var list = new List<object>();
+        int count = 0;
+        if (payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("tables", out var arr) && arr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var t in arr.EnumerateArray())
+            {
+                if (t.ValueKind != JsonValueKind.Object) continue;
+                count++;
+                list.Add(new
+                {
+                    index = t.TryGetProperty("index", out var ip) && ip.TryGetInt32(out var iv) ? iv : count,
+                    kind = t.TryGetProperty("kind", out var kp) ? kp.GetString() ?? "text" : "text",
+                    context = t.TryGetProperty("context", out var cp) ? cp.GetString() ?? "" : "",
+                    markdown = t.TryGetProperty("markdown", out var mp) ? mp.GetString() ?? "" : "",
+                    truncated = t.TryGetProperty("truncated", out var tp) && tp.ValueKind == JsonValueKind.True
+                });
+            }
+        }
+        return new
+        {
+            doc_ref = (docRef ?? "").Trim().ToLowerInvariant(),
+            path = PeerAuthService.PureFileName(requestedPath),
+            count,
+            tables = list
+        };
+    }
+
+    /// <summary>
+    /// 第二批 P1-9：把不透明 doc_ref 反查成库内相对路径。只在本机库内反查（句柄里没有任何目录信息，
+    /// 由哈希匹配出来），绝不拿调用方给的文件名去拼接目录猜路径。
+    /// </summary>
+    internal static string? ResolveDocRefToPath(
+        IReadOnlyList<(LibraryProfile Profile, LibraryIndex Index)> libraries,
+        string docRef,
+        out LibraryIndex? hitIndex)
+    {
+        hitIndex = null;
+        var wanted = (docRef ?? "").Trim().ToLowerInvariant();
+        if (wanted.Length == 0) return null;
+        foreach (var (_, index) in libraries)
+        {
+            var rel = index.ResolveDocRef(wanted);
+            if (rel is not null)
+            {
+                hitIndex = index;
+                return rel;
+            }
+        }
+        return null;
     }
 
     /// <summary>

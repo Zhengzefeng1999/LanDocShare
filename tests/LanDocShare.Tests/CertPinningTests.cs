@@ -107,7 +107,7 @@ public sealed class CertPinningTests
     }
 
     /// <summary>
-    /// P1-2：中心地址通常带端口（https://10.91.1.9:8769），而 TLS 回调里只有 SslStream.TargetHostName（**不含端口**）。
+    /// P1-2：中心地址通常带端口（https://10.91.249.9:8769），而 TLS 回调里只有 SslStream.TargetHostName（**不含端口**）。
     /// 修复前 pinScopePolicy 拿 "https://host/" 去和带端口的 authority 比，永远不相等 → policy 恒 false
     /// → 中心自签名证书只能靠系统信任链判断（自签必失败），或企业 MITM 根证书签的「中心证书」能过。
     /// 这里验证：非 443 端口 + 正确指纹必须连通；错误指纹必须拒；按 Host 匹配的 policy 在非 443 端口也命中。
@@ -157,7 +157,7 @@ public sealed class CertPinningTests
         // 中心 HttpClient 现在的用法：pinScopePolicy 按 Host 命中 → 非 443 端口同样排他地只认指纹
         Func<Uri, bool> policy = uri => Server.LibraryServerBuilder.IsHubHostInPinScope(uri, [hubUrl]);
         Assert.True(policy(new Uri("https://127.0.0.1/")));            // TLS 回调实际给出的是这种形态（无端口）
-        Assert.False(policy(new Uri("https://10.91.1.197/")));         // 同事库不是中心主机 → 不排他
+        Assert.False(policy(new Uri("https://10.91.249.197/")));         // 同事库不是中心主机 → 不排他
 
         using (var ok = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(5),
                    pinnedCertSha256: expected, pinScopePolicy: policy))

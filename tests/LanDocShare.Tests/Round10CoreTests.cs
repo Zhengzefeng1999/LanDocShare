@@ -497,10 +497,10 @@ public sealed class Round10CoreTests : IDisposable
     public async Task Pinned_Callback_Is_Exclusive_For_Center_Address_And_Lenient_Elsewhere()
     {
         using var cert = CreateSelfSigned("landoc-center-test");
-        var center = new Uri("https://10.91.1.206:8767/");
-        var peer = new Uri("https://10.91.1.5:8766/");
+        var center = new Uri("https://10.91.249.206:8767/");
+        var peer = new Uri("https://10.91.249.5:8766/");
         var wrongPin = new string('f', 64);
-        var isCenter = NetworkUtils.CreatePinnedCertificateCallback(wrongPin, u => u.Host == "10.91.1.206");
+        var isCenter = NetworkUtils.CreatePinnedCertificateCallback(wrongPin, u => u.Host == "10.91.249.206");
 
         // 中心：指纹不符，即使系统信任链没问题（SslPolicyErrors.None）也拒
         Assert.False(isCenter(center, cert, null, System.Net.Security.SslPolicyErrors.None));
@@ -510,7 +510,7 @@ public sealed class Round10CoreTests : IDisposable
         Assert.False(isCenter(peer, cert, null, System.Net.Security.SslPolicyErrors.RemoteCertificateChainErrors));
         // 中心但指纹一致 → 放行
         var rightPin = Convert.ToHexString(cert.GetCertHash(HashAlgorithmName.SHA256)).ToLowerInvariant();
-        var isCenterRight = NetworkUtils.CreatePinnedCertificateCallback(rightPin, u => u.Host == "10.91.1.206");
+        var isCenterRight = NetworkUtils.CreatePinnedCertificateCallback(rightPin, u => u.Host == "10.91.249.206");
         Assert.True(isCenterRight(center, cert, null, System.Net.Security.SslPolicyErrors.None));
         Assert.True(isCenterRight(peer, cert, null, System.Net.Security.SslPolicyErrors.RemoteCertificateChainErrors));
 
@@ -534,7 +534,7 @@ public sealed class Round10CoreTests : IDisposable
                 await Task.Delay(200);
             }
         });
-        foreach (var (targetHost, expectAllowed) in new[] { ("10.91.1.206", false), ("10.91.1.5", true) })
+        foreach (var (targetHost, expectAllowed) in new[] { ("10.91.249.206", false), ("10.91.249.5", true) })
         {
             using var raw = new TcpClient();
             raw.Connect(IPAddress.Loopback, port);

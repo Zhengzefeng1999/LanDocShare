@@ -31,8 +31,8 @@ if ($WithFlavor) {
 # ---- 版本号：三处必须一致（脚本字面量 / Directory.Build.props / AppConstants.Version）----
 # 踩过的坑（2026-11-29）：改完代码忘了升版本号，中心发布的版本号与已装机器相同，
 # 结果「已装机器永远看不到更新」，只能手工换包。这里硬拦：同一版本号不允许重新打包。
-$newVersion = "1.2.32"
-$manifestVersion = "1.2.32"
+$newVersion = "1.2.33"
+$manifestVersion = "1.2.33"
 if ($manifestVersion -ne $newVersion) { throw "脚本内部版本号不一致：`$newVersion=$newVersion，清单 version=$manifestVersion" }
 $propsText = Get-Content -LiteralPath (Join-Path $root "Directory.Build.props") -Raw
 $mProps = [regex]::Match($propsText, '<VersionPrefix>\s*([0-9]+\.[0-9]+\.[0-9]+)\s*</VersionPrefix>')
@@ -231,9 +231,11 @@ if ($NotesFile -and (Test-Path $NotesFile)) {
 } else {
     # 面向普通用户的更新说明：只写「这次修了什么、要不要动」，历史流水在 CHANGELOG.md
     $notes = @(
-        "修复：点「立即更新」后升级完成又自动退回了旧版本。新版本其实已经正常启动，是更新程序最后一步的「确认新版本是否正常」被挡住了，",
-        "　　　　现在已修好。之前装的 1.2.30 / 1.2.31 直接点「立即更新」就能升上来，不用手动换包，账号、配置、知识库数据都不受影响。",
-        "其余与 1.2.31 相同（拷贝后逐文件核对、单一包形态、校验失败提示实际/期望大小）"
+        "修复：安装包卸载时会把安装目录里的东西全部删掉，现在卸载只删软件自己的文件，你放进安装目录的东西原样保留",
+        "安全：打开含宏的 Word / 演示文档前，先确认「宏已禁用」确实生效；只有 WPS 的电脑上 .ppt / .dps 演示文档暂不入库（.pptx 不受影响）",
+        "修复：共享盘掉线、移动硬盘没插时，不再把整个目录判成「源文件已移除」；有目录访问不到时不允许「清理缺失源」",
+        "修复：用 HTTPS 的库、以及挂载库点「立即更新」升不上去 / 没反应；卡片「立即更新」的完成提示以实际处理完为准",
+        "安装版在线升级后，「应用和功能」里显示的版本和大小会跟着更新"
     )
 }
 $manifestTable = @{

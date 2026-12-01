@@ -54,7 +54,8 @@ public sealed class Hotfix129Tests : IDisposable
             syncStarted.Set();
             releaseSync.Wait(TimeSpan.FromSeconds(20));   // 在写锁里面停住，模拟一次很慢的挂载同步
         }, force: true));
-        Assert.True(syncStarted.Wait(TimeSpan.FromSeconds(15)), "挂载同步没有开始（进度回调未触发）");
+        // 全量并行、机器很忙时任务会排队：给足时间，不影响这条测试的意义
+        Assert.True(syncStarted.Wait(TimeSpan.FromSeconds(30)), "挂载同步没有开始（进度回调未触发）");
 
         // 同步正占着写锁：这时「新建知识库」触发的 UpdateProfile 必须马上返回
         var updated = new LibraryProfile
@@ -67,7 +68,10 @@ public sealed class Hotfix129Tests : IDisposable
         bool finishedInTime;
         try
         {
-            finishedInTime = apply.Wait(TimeSpan.FromSeconds(2));
+            // 判断标准是「没被写锁挡住」，不是「有多快」：同步此刻一直被卡在写锁里（上面还没放行），
+            // 所以只要在这段时间里返回了，就说明 UpdateProfile 没去抢那把锁。原来写死 2 秒，机器很忙时会偶发超时
+            //（2026-12-01 发 1.2.33 时，Release 全量偶发一次；单独跑和再跑三次全量都没复现）。
+            finishedInTime = apply.Wait(TimeSpan.FromSeconds(10));
         }
         finally
         {

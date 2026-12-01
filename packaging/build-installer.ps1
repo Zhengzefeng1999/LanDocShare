@@ -86,12 +86,20 @@ Write-Host "=== LanDocShare 安装包 v$Version ===" -ForegroundColor Cyan
 $zipSha = ReadSha256 $PortableZip
 Write-Host ("输入：{0}`n      {1} 字节  sha256={2}" -f $PortableZip, (Get-Item -LiteralPath $PortableZip).Length, $zipSha) -ForegroundColor DarkGray
 
-# 同目录的便携版清单如果存在，必须和这个 zip 一致（说明它确实是正式签过名的那一个包）
+# 同目录的清单如果存在：版本号必须对得上；清单就是给这个 zip 签的（清单里的 file 与 zip 同名）时，SHA-256 也必须一致
+# ——说明它确实是正式签过名的那一个包。
+# build-release.ps1 传进来的是它自己从发布目录重新打包的 LanDocShare-installer-src.zip：内容相同、字节不同，清单不是给它签的，
+# 所以只核对版本号；内容是否一致由下面的安装自检逐文件比对哈希来保证。
+#（2026-12-01 发 1.2.33 时踩过：这里的默认清单从早已不存在的 latest-portable.json 改成 latest.json 后，
+#  这项检查对主脚本的调用突然生效，把安装包拦掉了。）
 $signedManifest = Join-Path (Split-Path -Parent $PortableZip) 'latest.json'
 if (Test-Path -LiteralPath $signedManifest) {
     $pm = Get-Content -LiteralPath $signedManifest -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($pm.version -and [string]$pm.version -ne $Version) { Fail "版本对不上：latest-portable.json 是 v$($pm.version)，要打的版本号是 v$Version。" }
-    if ($pm.sha256 -and ([string]$pm.sha256).ToLowerInvariant() -ne $zipSha) { Fail "latest-portable.json 记录的 sha256 与便携版 zip 不一致（清单可能是给另一个包签的）。先重跑 build-release.ps1。" }
+    $zipName = [IO.Path]::GetFileName($PortableZip)
+    $manifestIsForThisZip = (-not $pm.file) -or ([string]$pm.file).Equals($zipName, [StringComparison]::OrdinalIgnoreCase)
+    if ($pm.version -and [string]$pm.version -ne $Version) { Fail "版本对不上：latest.json 是 v$($pm.version)，要打的版本号是 v$Version。" }
+    if ($manifestIsForThisZip -and $pm.sha256 -and ([string]$pm.sha256).ToLowerInvariant() -ne $zipSha) {
+        Fail "latest.json 记录的 sha256 与 $zipName 不一致（清单可能是给另一个包签的）。先跑 packaging\build-release.ps1。" }
 }
 
 # ---------------------------------------------------------------- 解压发布包

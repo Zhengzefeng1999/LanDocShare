@@ -16,6 +16,8 @@ python scripts/query.py search 马斯京根
 python scripts/query.py search "太湖水库 特征库容"        # 多个词必须加引号
 python scripts/query.py search 马斯京根 --scope self      # 只想看自己库里有没有
 python scripts/query.py search 马斯京根 --scope others    # 只想看同事库里有没有
+python scripts/query.py search 玉田水库 --lib 陈鋆        # 用户点名「只查陈鋆的库」
+python scripts/query.py search 批复 --lib 徐小雪          # 一条命令一个人；要查几个人就各跑一条
 python scripts/query.py search 审查意见 --dir 2026年项目   # 只在自己库里按子目录过滤
 
 # 第二步：只要数值/表格时才取表（一次一篇，用 doc_ref）
@@ -53,6 +55,9 @@ python scripts/query.py bind --name 张三 --code 123456     # 6 位码向管理
 
 1. **查一次**：`query.py search "<关键词>"`。查询词 **2–4 个字/词、越具体越好**
    （"马斯京根"而不是"马斯京根洪水演算方法"）。不要先跑 `libs`——`search` 自己会处理通道。
+   **自然语言 → 参数**：用户说「只查 XX 的库」「XX 那里有没有」→ 加 `--lib XX`（名字的一部分也行）；
+   「只看我自己有没有」→ `--scope self`；「别查我的、只看同事」→ `--scope others`。
+   「某几个人」= 每人一条命令。注意点名会让那个库主看到你的姓名和查询词，不确定时先用泛搜。
 2. **判读结果**：输出固定分两段——
    - `=== 我的知识库 ===`：**显示完整相对路径**（自己的目录结构，不涉及别人隐私）；
    - `=== 同事共享知识库 ===`：**只有库主人 + 纯文件名 + `doc_ref`**，不打印任何内网地址或目录。

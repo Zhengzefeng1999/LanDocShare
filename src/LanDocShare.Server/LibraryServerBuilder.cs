@@ -1005,6 +1005,58 @@ public static class LibraryServerBuilder
         if (!string.IsNullOrWhiteSpace(index.MarkdownRootDir)) yield return index.MarkdownRootDir;
     }
 
+    /// <summary>v1.3.2：保存库时比较路径差异用的归一化（绝对路径、小写、去尾分隔符）。</summary>
+    internal static string NormalizePathForCompare(string? raw)
+    {
+        var t = (raw ?? "").Trim();
+        if (t.Length == 0) return "";
+        try { return Path.GetFullPath(t).TrimEnd('\\', '/').ToLowerInvariant(); }
+        catch { return t.ToLowerInvariant(); }
+    }
+
+    /// <summary>v1.3.2：两个源文件夹集合（去空、归一化后）是否相同（与顺序无关）。</summary>
+    internal static bool SameFolderSet(List<string>? a, List<string>? b)
+    {
+        var sa = (a ?? []).Where(s => !string.IsNullOrWhiteSpace(s)).Select(NormalizePathForCompare).ToHashSet(StringComparer.Ordinal);
+        var sb = (b ?? []).Where(s => !string.IsNullOrWhiteSpace(s)).Select(NormalizePathForCompare).ToHashSet(StringComparer.Ordinal);
+        return sa.SetEquals(sb);
+    }
+
+    /// <summary>
+    /// v1.3.2（反馈 #9）：按「指定库」校验一个待打开的候选路径：绝对路径、禁 UNC / file: / 非法字符、
+    /// 必须落在【该库】登记根内（源目录 / DataDir / Markdown 目录）、非符号链接 / 目录联接、
+    /// 文件存在且扩展名在白名单内。同名同路径跨库时，只有落在目标库登记根内的候选才会被放行。
+    /// </summary>
+    internal static (bool Ok, string Error) ValidateOpenCandidateForLibrary(
+        LibraryProfile profile, LibraryIndex index, string candidatePath, bool reveal)
+    {
+        if (string.IsNullOrWhiteSpace(candidatePath)) return (false, "路径为空");
+        var raw = candidatePath.Trim();
+        if (raw.StartsWith(@"\\") || raw.StartsWith("//")) return (false, "不支持网络共享路径");
+        if (raw.StartsWith("file:", StringComparison.OrdinalIgnoreCase)) return (false, "不支持 file: 协议");
+        if (raw.IndexOfAny(['"', '\'', '\r', '\n']) >= 0) return (false, "路径含有非法字符");
+        string full;
+        try { full = Path.GetFullPath(raw); } catch { return (false, "路径无效"); }
+        if (!Path.IsPathRooted(full)) return (false, "必须是绝对路径");
+
+        string? owningRoot = null;
+        foreach (var root in EnumerateLibraryRoots(profile, index))
+        {
+            if (IsUnderDirectory(full, root)) { owningRoot = root; break; }
+        }
+        if (owningRoot is null) return (false, "该文件不在这个知识库已登记的目录（源文件夹 / 数据目录 / Markdown 目录）内");
+        // 字符串上在库目录下还不够：中途任何一级是符号链接 / 目录联接，实际打开的就是别处
+        if (LibraryIndex.PathPassesThroughLink(owningRoot, full))
+            return (false, "路径经过符号链接或目录联接，不支持打开");
+
+        if (Directory.Exists(full))
+            return reveal ? (true, "") : (false, "不支持直接打开目录，请使用「在资源管理器中显示」");
+        if (!File.Exists(full)) return (false, "文件不存在");
+        var ext = Path.GetExtension(full);
+        if (!OpenableExtensions.Contains(ext)) return (false, $"不支持打开 {ext} 文件（仅限文档类型）");
+        return (true, "");
+    }
+
     private static bool IsUnderDirectory(string full, string root)
     {
         try
@@ -1302,7 +1354,10 @@ public static class LibraryServerBuilder
                     mountNote = x.Index.MountStatusNote,
                     primaryDbPath = x.Index.PrimaryDbPath,
                     markdownRootDir = x.Index.MarkdownRootDir,
-                    failures = detailed.Failures
+                    failures = detailed.Failures,
+                    // v1.3.2：已忽略（持久跳过直到显式恢复）的失败文档，前端展示可展开的「已忽略（N）」列表
+                    ignoredFailures = detailed.IgnoredFailures,
+                    ignoredFailedDocs = detailed.IgnoredFailed
                 };
             }).ToList();
 
@@ -1611,6 +1666,10 @@ public static class LibraryServerBuilder
             if (string.IsNullOrWhiteSpace(incoming.Id))
                 incoming.Id = Guid.NewGuid().ToString("N")[..8];
 
+            // v1.3.2（反馈 #3）：提前取出旧配置，保存后按「差异」精准调度，不再无脑全量扫描
+            var existingLib = host.Config.Libraries.FirstOrDefault(
+                l => l.Id.Equals(incoming.Id, StringComparison.OrdinalIgnoreCase));
+
             if (incoming.Mode == LibraryMode.SourceFolders)
             {
                 incoming.SourceFolders = incoming.SourceFolders
@@ -1647,32 +1706,69 @@ public static class LibraryServerBuilder
                     var (detMd, _, _, err) = LibraryIndex.InspectExistingIndexDb(dbPath);
                     if (err is not null)
                         return Results.Json(new { error = err }, statusCode: 400);
-                    // 重新探测的判定（复审第七轮 #5 + 第八轮 #2 + 第十轮 T10）：
-                    // 只有「换了数据库源 / 现 Markdown 目录不存在 / 请求显式 reprobe=true」才重新探测；
-                    // 只改库名、改范围等绝不换掉用户正在用的目录（探测还可能退回到数据库父目录）。
-                    var existing = host.Config.Libraries.FirstOrDefault(
-                        l => l.Id.Equals(incoming.Id, StringComparison.OrdinalIgnoreCase));
-                    var dbChanged = existing is null ||
-                        !string.Equals((existing.MountedIndexDbPath ?? "").Trim(),
-                                        (incoming.MountedIndexDbPath ?? "").Trim(),
+                    // 换了数据库源 / 现 Markdown 目录不存在 / 请求显式 reprobe=true 时才重新探测；
+                    // 只改库名、改范围等绝不换掉用户正在用的目录。
+                    var dbChanged = existingLib is null ||
+                        !string.Equals(NormalizePathForCompare(existingLib.MountedIndexDbPath),
+                                        NormalizePathForCompare(incoming.MountedIndexDbPath),
                                         StringComparison.OrdinalIgnoreCase);
                     var currentRoot = host.Coordinator.GetPrimaryOrById(incoming.Id)?.MarkdownRootDir ?? "";
                     bool rootUsable = !string.IsNullOrWhiteSpace(currentRoot) && Directory.Exists(currentRoot);
-                    var shouldProbe = reprobe || dbChanged || !rootUsable;
-                    if (shouldProbe)
+                    var userProvidedMd = !string.IsNullOrEmpty(mdDir);
+
+                    if (reprobe)
                     {
+                        // v1.3.2（反馈 #6）：显式「重新探测」是用户主动要求切回自动探测，探测结果优先。
                         if (!string.IsNullOrEmpty(detMd))
                         {
                             incoming.MountedMarkdownDir = detMd!;
                             incoming.MountedMarkdownDirSource = "Auto";   // 服务端探测填入
                         }
+                        else if (!userProvidedMd && !string.IsNullOrEmpty(currentRoot))
+                        {
+                            incoming.MountedMarkdownDir = currentRoot;
+                            incoming.MountedMarkdownDirSource = "Auto";
+                        }
                     }
-                    else if (string.IsNullOrEmpty(mdDir))
+                    else if (userProvidedMd && string.Equals(incoming.MountedMarkdownDirSource, "Manual", StringComparison.OrdinalIgnoreCase))
                     {
-                        // 沿用现目录（请求没带目录，且无需探测）
-                        incoming.MountedMarkdownDir = currentRoot;
-                        if (string.IsNullOrWhiteSpace(incoming.MountedMarkdownDirSource))
-                            incoming.MountedMarkdownDirSource = existing?.MountedMarkdownDirSource ?? "";
+                        // v1.3.2（反馈 #6）：用户手选的 Markdown 目录必须尊重，即使 DB 父目录也含 .md，
+                        // 也绝不静默替换成探测结果。校验失败直接 400 说清原因。
+                        string fullMd;
+                        try { fullMd = Path.GetFullPath(mdDir); }
+                        catch
+                        {
+                            return Results.Json(new { error = $"手选的 Markdown 目录路径无效：{mdDir}" }, statusCode: 400);
+                        }
+                        if (!Directory.Exists(fullMd))
+                            return Results.Json(new { error = $"手选的 Markdown 目录不存在，请确认路径：{mdDir}" }, statusCode: 400);
+                        incoming.MountedMarkdownDir = fullMd;
+                        incoming.MountedMarkdownDirSource = "Manual";
+                    }
+                    else if (userProvidedMd)
+                    {
+                        // 目录带着 Auto 标记被回传：只有「换了库 / 现目录失效」时才重新探测覆盖
+                        if ((dbChanged || !rootUsable) && !string.IsNullOrEmpty(detMd))
+                        {
+                            incoming.MountedMarkdownDir = detMd!;
+                            incoming.MountedMarkdownDirSource = "Auto";
+                        }
+                        // 否则保持请求里的目录不动（来源仍是 Auto）
+                    }
+                    else
+                    {
+                        // 请求没带目录：换了库 / 现目录失效时重新探测切回 Auto；否则沿用现目录
+                        if ((dbChanged || !rootUsable) && !string.IsNullOrEmpty(detMd))
+                        {
+                            incoming.MountedMarkdownDir = detMd!;
+                            incoming.MountedMarkdownDirSource = "Auto";
+                        }
+                        else
+                        {
+                            incoming.MountedMarkdownDir = currentRoot;
+                            if (string.IsNullOrWhiteSpace(incoming.MountedMarkdownDirSource))
+                                incoming.MountedMarkdownDirSource = existingLib?.MountedMarkdownDirSource ?? "";
+                        }
                     }
                 }
                 if (!string.IsNullOrEmpty(incoming.MountedMarkdownDir) && !Directory.Exists(incoming.MountedMarkdownDir))
@@ -1682,10 +1778,14 @@ public static class LibraryServerBuilder
             // P2-9 / P2-17：新建库未显式给范围时默认「仅本机自用」，不继承全局默认（可能是部门共享）；
             // 非管理员不允许自定义任意 DataDir（否则能借索引写入落在任意目录，绕过挂载库只读的承诺）。
             var idx = host.Config.Libraries.FindIndex(l => l.Id.Equals(incoming.Id, StringComparison.OrdinalIgnoreCase));
-            if (idx < 0 && !Enum.IsDefined(incoming.Scope))
+            bool isNewLibrary = idx < 0;
+            if (isNewLibrary && !Enum.IsDefined(incoming.Scope))
                 incoming.Scope = ShareScope.LocalOnly;
             if (!string.IsNullOrWhiteSpace(incoming.DataDir) && IsUnsafeLocalPath(incoming.DataDir))
                 return UnsafePathError(incoming.DataDir);
+            // v1.3.2（本机同名库防撞）：新建库的默认 DataDir 恒带 _{库Id}，两个同名库绝不落到同一数据目录。
+            if (isNewLibrary && string.IsNullOrWhiteSpace(incoming.DataDir))
+                incoming.DataDir = WorkspaceConfig.DefaultLibraryDir($"{incoming.Name}_{incoming.Id}");
             if (!host.IsCurrentUserAdmin)
                 incoming.DataDir = WorkspaceConfig.DefaultLibraryDir($"{incoming.Name}_{incoming.Id}");
 
@@ -1696,8 +1796,22 @@ public static class LibraryServerBuilder
 
             host.SaveConfig();
             host.Coordinator.ReloadLibraries();
+
+            // v1.3.2（反馈 #3）：按变更差异精准调度。旧实现在这里无条件 TriggerImmediateScanAll()——
+            // 保存任何一个库（哪怕只改了个名字）都会把所有自建库强制全量重扫、所有挂载库整库重读。
+            // 现在只有「新建自建库 / 源目录或数据目录变化」才排这一个库；
+            // 「新建挂载库 / 换 DB / 换 Markdown 目录」由 ReloadLibraries 重建索引时登记的 _mountNeedsFirstSync
+            // 自动排一次增量同步；只改名称 / 共享范围 / 授权名单则零扫描。
+            // TriggerImmediateScanAll() 只留给右上角显式的全局「立即扫描更新」。
             if (incoming.Mode == LibraryMode.SourceFolders)
-                host.Coordinator.TriggerImmediateScanAll();
+            {
+                bool sourceStructureChanged = isNewLibrary
+                    || !string.Equals(NormalizePathForCompare(existingLib?.DataDir), NormalizePathForCompare(incoming.DataDir), StringComparison.OrdinalIgnoreCase)
+                    || !SameFolderSet(existingLib?.SourceFolders, incoming.SourceFolders);
+                if (sourceStructureChanged)
+                    host.Coordinator.ScanLibraryWithState(incoming.Id);   // 只排这一个库，不牵连其它库
+            }
+            // 挂载库：mountChanged 时 ReloadLibraries 已重建索引并登记 _mountNeedsFirstSync，这里无需再触发。
             _ = host.Federation.SendHeartbeatOnceAsync();
 
             return Results.Json(new { ok = true, library = incoming });
@@ -1726,8 +1840,10 @@ public static class LibraryServerBuilder
             // 否则前端点了一张已经被删掉的卡片的「立即更新」，实际扫的是另一个库。
             var target = ResolveTargetLibrary(host, libId);
             if (target is null) return Results.Json(new { ok = false, error = "没有这个知识库" }, statusCode: 404);
-            host.Coordinator.ScanLibrary(target.Profile.Id);
-            return Results.Json(new { ok = true });
+            // v1.3.2（反馈 #8）：返回受理状态——"running"（已开始）或 "queued"（已有其它库在转换，已加入队列）。
+            // 前端据此区分提示，并在卡片上展示「排队中」。
+            var (taskId, state) = host.Coordinator.ScanLibraryWithState(target.Profile.Id);
+            return Results.Json(new { ok = true, taskId, state });
         });
 
         app.MapPost("/api/v2/admin/libraries/scan", async (HttpContext ctx) =>
@@ -1780,6 +1896,18 @@ public static class LibraryServerBuilder
             {
                 target.SetFailureIgnored(relPath!, true);
             }
+            else if (action == "unignore" && !string.IsNullOrEmpty(relPath))
+            {
+                // v1.3.2（反馈 #1）：保留记录但取消忽略标记（下次同版本仍会被 sameVer / attempts 规则挡住，
+                // 想真正重试同一版本请用 restore-retry）。
+                target.SetFailureIgnored(relPath!, false);
+            }
+            else if (action == "restore-retry" && !string.IsNullOrEmpty(relPath))
+            {
+                // v1.3.2（反馈 #1）：恢复并重试——删除该文件的失败记录与忽略标记（连同 size+mtime 指纹），
+                // 只把这一个库排进定向队列。其它库完全不受影响。
+                host.Coordinator.RestoreAndRetryFailure(target.Profile.Id, relPath!);
+            }
             else if (action == "retry-all")
             {
                 // 只排这个库：此前触发的是全局扫描，而全局扫描第一段就是挂载库、且带 force，
@@ -1804,36 +1932,107 @@ public static class LibraryServerBuilder
             var relPath = root.TryGetProperty("relPath", out var rp) ? rp.GetString() ?? "" : "";
             var libId = root.TryGetProperty("libId", out var id) ? id.GetString() ?? "" : "";
             var reveal = !root.TryGetProperty("reveal", out var rv) || rv.GetBoolean();
+            // v1.3.2（反馈 #9）：target = "auto"（默认，先原件后副本）/ "source"（只要原件）/ "markdown"（只要副本）
+            var target = (root.TryGetProperty("target", out var tg) ? tg.GetString() ?? "" : "").ToLowerInvariant();
+            if (target is not ("" or "auto" or "source" or "markdown"))
+                return Results.Json(new { ok = false, error = $"不支持的 target：{target}（可选 auto / source / markdown）" }, statusCode: 400);
+            // dryRun=true：只做校验与候选解析，不真的拉起资源管理器/默认程序（前端预检与测试用）
+            var dryRun = root.TryGetProperty("dryRun", out var drEl) && drEl.ValueKind == JsonValueKind.True;
 
-            if (string.IsNullOrWhiteSpace(fullPath) && !string.IsNullOrWhiteSpace(relPath))
+            IResult FinishOpen(string openedPath, string tgt)
             {
-                foreach (var (prof, idx, _) in host.Coordinator.GetAllLibraryStates())
-                {
-                    if (libId.Length != 0 && !prof.Id.Equals(libId, StringComparison.OrdinalIgnoreCase)) continue;
-                    var cand = libId.Length == 0 && relPath.StartsWith(prof.Name + "/", StringComparison.OrdinalIgnoreCase)
-                        ? relPath[(prof.Name.Length + 1)..]
-                        : relPath;
-                    var src = idx.GetOwnerSourcePath(cand);
-                    if (!File.Exists(src))
-                        src = idx.SafeResolveMarkdownFile(cand);
-                    if (File.Exists(src))
-                    {
-                        fullPath = src!;
-                        break;
-                    }
-                }
+                if (dryRun) return Results.Json(new { ok = true, fullPath = openedPath, target = tgt, dryRun = true });
+                bool opened = LanDocRuntimeHost.RevealOrOpenLocalPath(openedPath, reveal);
+                return Results.Json(new { ok = opened, fullPath = openedPath, target = tgt });
             }
 
-            // 两个分支走同一道校验（复审第十轮 T4 / B-4；2026-12-01 审查 H8）：
-            //   · 调用方直接给出的 fullPath，只能是已登记库目录内的文档；
-            //   · 按 relPath 解析出来的路径同样要校验——自建库的 source_path 是自己的，但挂载库是别人共享进来的，
-            //     里面登记什么路径我们管不了，不校验就等于对别人给的路径执行「打开」。
+            // 直传绝对路径：保持原有的全局登记根校验，安全边界绝不降级（复审第十轮 T4 / B-4；2026-12-01 审查 H8）。
+            if (!string.IsNullOrWhiteSpace(fullPath))
             {
                 var (allowed, err) = ValidateOpenLocalPath(host, fullPath, reveal);
                 if (!allowed) return Results.Json(new { ok = false, error = err }, statusCode: 400);
+                return FinishOpen(fullPath, "direct");
             }
-            bool ok = LanDocRuntimeHost.RevealOrOpenLocalPath(fullPath, reveal);
-            return Results.Json(new { ok, fullPath });
+
+            if (string.IsNullOrWhiteSpace(relPath))
+                return Results.Json(new { ok = false, error = "缺少 relPath 或 fullPath 参数" }, statusCode: 400);
+
+            var states = host.Coordinator.GetAllLibraryStates().ToList();
+            if (libId.Length != 0)
+            {
+                states = states.Where(s => s.Profile.Id.Equals(libId, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (states.Count == 0)
+                    return Results.Json(new { ok = false, error = "没有这个知识库" }, statusCode: 404);
+            }
+
+            string? lastError = null;
+            foreach (var (prof, idx, _) in states)
+            {
+                // 兼容旧前端把「库名/相对路径」整体传进来的写法（只在未指定 libId、遍历所有库时）
+                var cand = libId.Length == 0 && relPath.StartsWith(prof.Name + "/", StringComparison.OrdinalIgnoreCase)
+                    ? relPath[(prof.Name.Length + 1)..]
+                    : relPath;
+
+                string? sourceCand = null;
+                try { sourceCand = idx.GetOwnerSourcePath(cand); } catch { }
+                string? mdCand = null;
+                try { mdCand = idx.SafeResolveMarkdownFile(cand); } catch { }
+
+                if (target == "source")
+                {
+                    if (!string.IsNullOrWhiteSpace(sourceCand))
+                    {
+                        var (ok2, err2) = ValidateOpenCandidateForLibrary(prof, idx, sourceCand, reveal);
+                        if (ok2) return FinishOpen(sourceCand!, "source");
+                        lastError = $"本机找不到这份文档的原件（{err2}）";
+                    }
+                    else
+                    {
+                        lastError = "本机没有这份文档的原件（原件路径未登记或为空）";
+                    }
+                    continue;
+                }
+
+                if (target == "markdown")
+                {
+                    if (!string.IsNullOrWhiteSpace(mdCand) && File.Exists(mdCand))
+                    {
+                        var (ok2, err2) = ValidateOpenCandidateForLibrary(prof, idx, mdCand, reveal);
+                        if (ok2) return FinishOpen(mdCand!, "markdown");
+                        lastError = $"Markdown 副本无法打开（{err2}）";
+                    }
+                    else
+                    {
+                        lastError = "该库仅包含索引正文，本地无实体 Markdown 副本";
+                    }
+                    continue;
+                }
+
+                // target = auto：原件优先；原件不在时独立校验 Markdown 副本；两者都给出准确原因
+                if (!string.IsNullOrWhiteSpace(sourceCand))
+                {
+                    var (ok2, err2) = ValidateOpenCandidateForLibrary(prof, idx, sourceCand, reveal);
+                    if (ok2) return FinishOpen(sourceCand!, "auto");
+                    lastError = $"原件无法打开（{err2}）";
+                }
+                else
+                {
+                    lastError = "原件目录未登记，本机没有这份原件";
+                }
+
+                if (!string.IsNullOrWhiteSpace(mdCand) && File.Exists(mdCand))
+                {
+                    var (ok2, err2) = ValidateOpenCandidateForLibrary(prof, idx, mdCand, reveal);
+                    if (ok2) return FinishOpen(mdCand!, "auto");
+                    lastError += $"；Markdown 副本也无法打开（{err2}）";
+                }
+                else
+                {
+                    lastError += "；也没有本地 Markdown 副本（纯索引库）";
+                }
+            }
+
+            return Results.Json(new { ok = false, error = lastError ?? "本机找不到可打开的文件" }, statusCode: 400);
         });
 
         app.MapPost("/api/v2/admin/settings", async (HttpContext ctx) =>

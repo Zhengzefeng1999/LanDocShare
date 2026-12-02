@@ -482,7 +482,8 @@ public sealed class ScopeAndMacroTests : IDisposable
     {
         var src = ReadRepoFile(Path.Combine("src", "LanDocShare.Server", "LibraryServerBuilder.cs"));
         Assert.Contains("/api/v2/admin/libraries/scan-one", src);
-        Assert.Contains("Coordinator.ScanLibrary(", src);
+        // v1.3.2：scan-one 走带受理状态的 ScanLibraryWithState（返回 running/queued），不再是旧的无状态 ScanLibrary
+        Assert.Contains("Coordinator.ScanLibraryWithState(", src);
         // 全局扫描端点仍然保留（右上角「立即扫描更新」用它）
         Assert.Contains("/api/v2/admin/libraries/scan\"", src);
     }

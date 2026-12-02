@@ -6,6 +6,9 @@
     <UseSystemDrawing>true</UseSystemDrawing>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="LanDocShare.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\LanDocShare.Core\LanDocShare.Core.csproj" />
   </ItemGroup>
   <ItemGroup>

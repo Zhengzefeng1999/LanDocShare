@@ -391,11 +391,11 @@ export const SearchWorkspace: React.FC<Props> = ({
     await runSearchQuery();
   };
 
-  const revealLocalDoc = async (relPath: string, reveal: boolean, libId?: string) => {
+  const revealLocalDoc = async (relPath: string, reveal: boolean, libId?: string, target: 'auto' | 'source' | 'markdown' = 'auto') => {
     try {
       const res = await apiFetch<{ ok: boolean }>('/api/v2/admin/open-local', {
         method: 'POST',
-        body: JSON.stringify({ relPath, reveal, libId }),
+        body: JSON.stringify({ relPath, reveal, libId, target }),
       });
       if (!res.ok) onNotify?.('原文件不在本机或为纯挂载文本库');
     } catch (err: any) {
@@ -1087,21 +1087,34 @@ export const SearchWorkspace: React.FC<Props> = ({
                         )}
                         {isOwnerWorkbench && (
                           <>
+                            {/* v1.3.2（反馈 #9）：本机文档操作三件套——都显式携带 libId+relPath，
+                                同名同路径跨库时精确打开所选库文件；「打开原件」与「打开 Markdown 副本」
+                                分开，原件目录未登记时能明确回退副本或给出原因 */}
                             <button
                               type="button"
-                              onClick={() => revealLocalDoc(row.raw_path || row.path, true, row.lib_id)}
+                              onClick={() => revealLocalDoc(row.raw_path || row.path, false, row.lib_id, 'source')}
                               className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-300"
+                              title="用本机默认程序打开原始文档（Word/PPT/PDF 原件）"
                             >
-                              <FolderOpen className="h-3.5 w-3.5" />
-                              定位
+                              <FileText className="h-3.5 w-3.5" />
+                              打开原件
                             </button>
                             <button
                               type="button"
-                              onClick={() => revealLocalDoc(row.raw_path || row.path, false, row.lib_id)}
+                              onClick={() => revealLocalDoc(row.raw_path || row.path, false, row.lib_id, 'markdown')}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-300"
+                              title="打开该文档的 Markdown 副本（纯索引挂载库无本地副本时会明确提示）"
+                            >
+                              <Globe className="h-3.5 w-3.5" />
+                              打开 Markdown 副本
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => revealLocalDoc(row.raw_path || row.path, true, row.lib_id, 'auto')}
                               className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs text-slate-600 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-300"
                             >
-                              <ExternalLink className="h-3.5 w-3.5" />
-                              本机打开
+                              <FolderOpen className="h-3.5 w-3.5" />
+                              在资源管理器中定位
                             </button>
                           </>
                         )}

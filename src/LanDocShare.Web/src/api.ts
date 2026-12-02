@@ -159,10 +159,20 @@ export interface LibraryProgress {
   message: string;
   /** 这个库最近一次「一轮处理结束」的时刻（Unix 毫秒）。卡片「立即更新」点完后，界面等的就是它变新。 */
   scanDoneTick?: number;
-  /** 最近一次扫描/挂载同步的结果："ok" | "failed" | "cancelled"，空 = 还没跑过。 */
+  /** 最近一次扫描/挂载同步的结果："ok" | "failed" | "cancelled" | "partial"，空 = 还没跑过。 */
   lastScanOutcome?: string;
   /** 与 lastScanOutcome 配套的可读原因（失败时直接展示）。 */
   lastScanMessage?: string;
+  /** v1.3.2：已忽略（持久跳过直到显式恢复）的失败文档数 */
+  ignoredFailedDocs?: number;
+}
+
+/** v1.3.2：scan-one 的受理结果——"running"（已开始）或 "queued"（已在其它库后面排队） */
+export interface ScanOneResult {
+  ok: boolean;
+  taskId?: string;
+  state?: 'running' | 'queued';
+  error?: string;
 }
 
 export interface FailureRow {
@@ -181,6 +191,9 @@ export interface DashboardLibraryItem {
   primaryDbPath: string;
   markdownRootDir: string;
   failures: FailureRow[];
+  /** v1.3.2：已忽略（持久跳过直到显式恢复）的失败文档清单，与活跃失败分开 */
+  ignoredFailures?: FailureRow[];
+  ignoredFailedDocs?: number;
 }
 
 export interface AdminDashboard {

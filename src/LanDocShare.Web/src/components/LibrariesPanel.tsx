@@ -7,10 +7,21 @@ import {
   Trash2,
   AlertTriangle,
   CheckCircle2,
+  Clock,
+  EyeOff,
   FolderOpen,
   X
 } from 'lucide-react';
-import { AdminDashboard, apiFetch, DashboardLibraryItem, getEffectiveShareScope, LibraryProfile, pickNativePath } from '../api';
+import {
+  AdminDashboard,
+  apiFetch,
+  DashboardLibraryItem,
+  FailureRow,
+  getEffectiveShareScope,
+  LibraryProfile,
+  pickNativePath,
+  ScanOneResult
+} from '../api';
 
 interface Props {
   dashboard: AdminDashboard;
@@ -70,6 +81,10 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
   // 「停止扫描」后要等当前批次真正退出，期间按钮显示「正在停止…」并禁用（复审第五轮 #5）
   const [stoppingScan, setStoppingScan] = useState(false);
   const [expandedFailures, setExpandedFailures] = useState<Record<string, boolean>>({});
+  // v1.3.2：已忽略（持久跳过直到显式恢复）清单的展开状态
+  const [expandedIgnored, setExpandedIgnored] = useState<Record<string, boolean>>({});
+  // v1.3.2：编辑挂载库时点「重新探测」→ 保存请求带 reprobe=true，服务端切回自动探测
+  const [reprobeOnSave, setReprobeOnSave] = useState(false);
 
   const isAdmin = dashboard.account?.isAdmin ?? true;
   const anyBuilding = dashboard.libraries.some((l) => l.progress.phase === 'converting');
@@ -81,6 +96,8 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
   const openNewModal = (mode: 'SourceFolders' | 'MountedIndex') => {
     setDbInspect(null);
     setFolderInput('');
+    setReprobeOnSave(false);
+    autoFilledMdDirRef.current = '';
     // 默认先「仅本机自用」：让库主显式决定要不要向部门开放，
     // 避免新建库一落地就全员可查（复审第四轮 #4）。
     const defaultScope: 'Department' | 'LocalOnly' = 'LocalOnly';
@@ -226,6 +243,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     const picked = await pickNativePath('folder', '选择对应的 markdown 文件夹');
     if (picked && editing) {
       autoFilledMdDirRef.current = ''; // 用户手工指定，后续换库不再自动覆盖
+      setReprobeOnSave(false);         // 手选目录优先于「重新探测」
       setEditing({ ...editing, mountedMarkdownDir: picked, mountedMarkdownDirSource: 'Manual', mountedMarkdownDirAutoFilled: false });
     }
   };
@@ -237,14 +255,16 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     try {
       await apiFetch('/api/v2/admin/libraries/save', {
         method: 'POST',
-        body: JSON.stringify(editing),
+        // v1.3.2：点过「重新探测」时显式带 reprobe=true，服务端把 Markdown 目录切回自动探测
+        body: JSON.stringify(reprobeOnSave ? { ...editing, reprobe: true } : editing),
       });
       onNotify(
         editing.mode === 'MountedIndex'
-          ? '已保存挂载配置，索引进度可在知识库列表查看'
-          : '知识库保存成功，已启动增量扫描与实时监听'
+          ? '已保存挂载配置，索引进度可在知识库列表查看（只在新建或换库时做一次增量同步，不重扫其它库）'
+          : '知识库保存成功，只在新建或源目录变化时扫描这一个库'
       );
       setEditing(null);
+      setReprobeOnSave(false);
       onRefresh();
     } catch (err: any) {
       onNotify(err.message || '保存失败');
@@ -320,6 +340,8 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
 
   /**
    * 只更新这一个知识库。点完必须能看到「完成」，而且得是真做完了才报（见上面的 scanWatch）。
+   * v1.3.2：后端返回 state = running / queued。已有其它库在转换时，本次请求会排队，
+   * 提示语与卡片状态都相应区分。
    */
   const scanOne = async (item: { profile: LibraryProfile }, setId: (v: string | null) => void) => {
     const lib = dashboard.libraries.find((x) => x.profile.id === item.profile.id);
@@ -327,11 +349,15 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     const beforeVisible = lib?.progress?.visibleDocs ?? 0;
     setId(item.profile.id);
     try {
-      await apiFetch('/api/v2/admin/libraries/scan-one', {
+      const res = await apiFetch<ScanOneResult>('/api/v2/admin/libraries/scan-one', {
         method: 'POST',
         body: JSON.stringify({ libId: item.profile.id }),
       });
-      onNotify('已开始更新「' + item.profile.name + '」（只更新这个知识库）');
+      onNotify(
+        res.state === 'queued'
+          ? '「' + item.profile.name + '」已加入更新队列，将在当前转换完成后开始'
+          : '已开始更新「' + item.profile.name + '」（只更新这个知识库）'
+      );
       onRefresh();
       scanWatches.current.set(item.profile.id, {
         libId: item.profile.id, name: item.profile.name, startedAt: Date.now(), beforeDone, beforeVisible,
@@ -395,15 +421,26 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     }
   };
 
-  const handleFailureAction = async (libId: string, action: 'retry' | 'retry-all' | 'ignore', relPath?: string) => {
+  const handleFailureAction = async (
+    libId: string,
+    action: 'retry' | 'retry-all' | 'ignore' | 'unignore' | 'restore-retry',
+    relPath?: string
+  ) => {
     try {
       await apiFetch('/api/v2/admin/libraries/failures', {
         method: 'POST',
         body: JSON.stringify({ libId, action, relPath }),
       });
-      onNotify(action === 'ignore'
-        ? '已忽略该条异常文件'
-        : '已重新加入转换队列（只重试「' + (dashboard.libraries.find((x) => x.profile.id === libId)?.profile.name ?? '这个知识库') + '」，其它知识库不受影响）');
+      if (action === 'ignore') {
+        // v1.3.2：忽略是持久跳过直到显式恢复；撤销入口在「已忽略」列表里
+        onNotify('已忽略该文件：后续扫描将持续跳过，可在「已忽略」列表里恢复并重试');
+      } else if (action === 'restore-retry') {
+        onNotify('已恢复并重试该文件（只重试「' + (dashboard.libraries.find((x) => x.profile.id === libId)?.profile.name ?? '这个知识库') + '」这一个库）');
+      } else if (action === 'unignore') {
+        onNotify('已取消忽略（同一版本仍会按失败记录跳过，需要真正重试请点「恢复并重试」）');
+      } else {
+        onNotify('已重新加入转换队列（只重试「' + (dashboard.libraries.find((x) => x.profile.id === libId)?.profile.name ?? '这个知识库') + '」，其它知识库不受影响）');
+      }
       onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '操作失败');
@@ -477,9 +514,17 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
         {dashboard.libraries.map((item) => {
           const { profile, progress, failures } = item;
           const isBuilding = progress.phase === 'converting';
+          // v1.3.2：已受理「立即更新」但还在等其它库扫完 → 卡片标「排队中」
+          const isQueued = progress.phase === 'queued';
           const totalWork = progress.convertedThisRun + progress.pendingDocs;
           const pct = isBuilding && totalWork > 0 ? Math.min(98, Math.round((progress.convertedThisRun / totalWork) * 100)) : 100;
           const showFails = !!expandedFailures[profile.id];
+          // v1.3.2：已忽略（持久跳过直到显式恢复）的失败清单
+          const ignoredRows: FailureRow[] = item.ignoredFailures ?? [];
+          const showIgnored = !!expandedIgnored[profile.id];
+          const mdSourceLabel = (profile.mountedMarkdownDirSource || '').toLowerCase() === 'manual'
+            ? '手选'
+            : (profile.mountedMarkdownDirSource || '').toLowerCase() === 'auto' ? '自动探测' : '';
 
           return (
             <div
@@ -502,6 +547,12 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                     <span className="text-xs font-medium text-slate-500">
                       共 <strong className="text-slate-900 dark:text-zinc-100">{progress.visibleDocs}</strong> 篇可检索
                     </span>
+                    {isQueued && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-violet-50 px-2.5 py-0.5 text-[11px] font-semibold text-violet-700 dark:bg-violet-950/60 dark:text-violet-300">
+                        <Clock className="h-3 w-3" />
+                        排队中（等当前转换完成）
+                      </span>
+                    )}
                   </div>
                   <p className="mt-1 text-xs font-medium text-slate-700 dark:text-zinc-300">{lookupOwn(SCOPE_LABELS, getEffectiveShareScope(profile, dashboard), '仅本机自用')}</p>
                   <p className="mt-1 text-xs text-slate-500">{item.mountNote}</p>
@@ -519,18 +570,19 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                   )}
                   <button
                     type="button"
-                    disabled={scanningOne === profile.id}
+                    disabled={scanningOne === profile.id || isQueued}
                     onClick={() => scanOne(item, setScanningOne)}
                     className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                    title="只更新这个知识库，其它知识库不受影响"
+                    title="只更新这个知识库，其它知识库不受影响；当前有别的库在转换时会自动排队"
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${scanningOne === profile.id ? 'animate-spin' : ''}`} />
-                    {scanningOne === profile.id ? '更新中…' : '立即更新'}
+                    {isQueued ? '排队中…' : scanningOne === profile.id ? '更新中…' : '立即更新'}
                   </button>
                   <button
                     type="button"
                     onClick={() => {
                       setDbInspect(null);
+                      setReprobeOnSave(false);
                       syncAutoFilledFromProfile(profile);
                       setEditing({ ...profile });
                     }}
@@ -573,7 +625,21 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                 {profile.mode === 'MountedIndex' ? (
                   <div className="space-y-1 font-mono">
                     <div>索引文件：{profile.mountedIndexDbPath || '（直接由 Markdown 目录生成）'}</div>
-                    <div>Markdown 目录：{profile.mountedMarkdownDir || item.markdownRootDir || '—'}</div>
+                    <div>
+                      Markdown 目录：{item.markdownRootDir || profile.mountedMarkdownDir || '—'}
+                      {mdSourceLabel && (
+                        <span
+                          className={`ml-2 rounded px-1.5 py-0.5 font-sans text-[10px] font-semibold ${
+                            mdSourceLabel === '手选'
+                              ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
+                              : 'bg-slate-200/80 text-slate-600 dark:bg-zinc-800 dark:text-zinc-400'
+                          }`}
+                          title={mdSourceLabel === '手选' ? '用户自己选择的目录，换库/重扫都不会被自动探测覆盖' : '由系统探测 index.db 自动填入'}
+                        >
+                          {mdSourceLabel}
+                        </span>
+                      )}
+                    </div>
                   </div>
                 ) : (
                   <div className="space-y-1">
@@ -663,6 +729,58 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                   </div>
                 </div>
               )}
+
+              {/* v1.3.2：已忽略（持久跳过直到显式恢复）清单——点「忽略」后从这里找回、撤销 */}
+              {ignoredRows.length > 0 && (
+                <div className="mt-2">
+                  <button
+                    type="button"
+                    onClick={() => setExpandedIgnored((p) => ({ ...p, [profile.id]: !p[profile.id] }))}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:underline"
+                  >
+                    <EyeOff className="h-3.5 w-3.5" />
+                    已忽略（{ignoredRows.length}）（点击{showIgnored ? '收起' : '展开'}，可恢复并重试）
+                  </button>
+                  {showIgnored && (
+                    <div className="mt-2 overflow-hidden rounded-xl border border-slate-200/80 bg-slate-50/50 dark:border-zinc-800 dark:bg-zinc-900/40">
+                      <div className="border-b border-slate-200/60 px-4 py-2 text-xs text-slate-500 dark:border-zinc-800">
+                        这些文件已被持久跳过（普通增量、快速通道与「立即扫描更新」都不会再转换它们），直到你在这里显式恢复。
+                      </div>
+                      <div className="max-h-60 divide-y divide-slate-100 overflow-y-auto px-4 text-xs dark:divide-zinc-800">
+                        {ignoredRows.map((f, fi) => (
+                          <div key={fi} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate font-mono text-slate-700 dark:text-zinc-300">{f.relPath}</div>
+                              <div className="text-slate-500 dark:text-zinc-500">
+                                忽略原因：{describeFailureReason(f.reason)}（{f.lastTry}）
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              {f.sourcePath && (
+                                <button
+                                  type="button"
+                                  onClick={() => revealFailureSource(f.sourcePath)}
+                                  className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-slate-600 hover:bg-slate-50"
+                                >
+                                  <FolderOpen className="h-3 w-3" />
+                                  定位
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleFailureAction(profile.id, 'restore-retry', f.relPath)}
+                                className="rounded border border-emerald-200 bg-white px-2 py-1 text-emerald-700 hover:bg-emerald-50"
+                              >
+                                恢复并重试
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           );
         })}
@@ -705,6 +823,16 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                   onChange={(e) => setEditing({ ...editing, name: e.target.value })}
                   className="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-sm focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
                 />
+                {/* v1.3.2：本机同名库温和提示（琥珀色，不阻止保存；服务端默认 DataDir 已带 _{id} 防撞） */}
+                {editing.name.trim().length > 0 && dashboard.libraries.some(
+                  (l) => l.profile.id !== editing.id &&
+                    l.profile.name.trim().toLowerCase() === editing.name.trim().toLowerCase()
+                ) && (
+                  <p className="mt-1.5 flex items-center gap-1 rounded-lg bg-amber-50 px-2.5 py-1.5 text-xs text-amber-700 dark:bg-amber-950/40 dark:text-amber-300">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    已有同名知识库，建议起一个区分名称便于筛选
+                  </p>
+                )}
               </div>
 
               {editing.mode === 'MountedIndex' ? (
@@ -763,6 +891,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                         onChange={(e) => {
                           // 手工改写目录 → 立刻把来源标成 Manual，避免残留 Auto 标记导致换库被清空
                           autoFilledMdDirRef.current = '';
+                          setReprobeOnSave(false);   // v1.3.2：手改目录即取消「重新探测」意图
                           setEditing((prev) =>
                             prev
                               ? { ...prev, mountedMarkdownDir: e.target.value, mountedMarkdownDirSource: 'Manual', mountedMarkdownDirAutoFilled: false }
@@ -779,7 +908,35 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                       >
                         选择目录…
                       </button>
+                      {/* v1.3.2：显式切回自动探测——保存时带 reprobe=true，服务端重新探测并覆盖手选目录 */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReprobeOnSave(true);
+                          autoFilledMdDirRef.current = '';
+                          setEditing((prev) =>
+                            prev
+                              ? { ...prev, mountedMarkdownDir: '', mountedMarkdownDirSource: 'Auto', mountedMarkdownDirAutoFilled: true }
+                              : prev
+                          );
+                          const db = editing.mountedIndexDbPath.trim();
+                          if (db) inspectDbPath(db, db);
+                        }}
+                        className={`rounded-xl border px-3.5 py-2 text-xs font-medium hover:bg-slate-50 dark:border-zinc-700 ${
+                          reprobeOnSave
+                            ? 'border-blue-300 bg-blue-50 text-blue-700 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-300'
+                            : 'border-slate-200'
+                        }`}
+                        title="放弃手选目录，保存时重新探测 index.db 同级的 markdown 目录（自动探测）"
+                      >
+                        重新探测
+                      </button>
                     </div>
+                    {reprobeOnSave && (
+                      <p className="mt-1.5 text-xs text-blue-600 dark:text-blue-400">
+                        保存时将重新探测 Markdown 目录并切回「自动探测」；若不想改，请重新手选目录或取消。
+                      </p>
+                    )}
                   </div>
                 </>
               ) : (

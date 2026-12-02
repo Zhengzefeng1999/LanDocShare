@@ -1603,6 +1603,58 @@ public sealed class LibraryIndex : IDisposable
         }
     }
 
+    /// <summary>
+    /// 某篇失败文档是否被「忽略」（持久跳过直到显式恢复）。转换前与扫描 diff 前都要问它一次，
+    /// 否则监听快速通道会把刚忽略的明文文件又转回来。
+    /// </summary>
+    public bool IsFailureIgnored(string relPath)
+    {
+        if (IsReadOnlyDirectTrigramMount) return false;
+        using var conn = OpenPrimaryConnection(readOnly: true);
+        if (!HasTable(conn, "failures")) return false;
+        return Convert.ToInt32(ExecuteScalar(conn,
+            "SELECT COALESCE((SELECT ignored FROM failures WHERE rel_path = $r), 0)",
+            ("$r", NormalizeRelPath(relPath))) ?? 0) != 0;
+    }
+
+    /// <summary>已忽略（持久跳过）的失败文档清单，最新尝试的排前面。</summary>
+    public List<FailureRowDto> ReadIgnoredFailures(int limit = 200)
+    {
+        var rows = new List<FailureRowDto>();
+        if (IsReadOnlyDirectTrigramMount || !CanReadDocuments) return rows;
+        using var conn = OpenPrimaryConnection(readOnly: true);
+        if (!HasTable(conn, "failures")) return rows;
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT rel_path, COALESCE(source_path,''), reason, attempts, last_try, source_missing FROM failures WHERE ignored = 1 ORDER BY last_try DESC LIMIT $lim";
+        cmd.Parameters.AddWithValue("$lim", Math.Max(1, limit));
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            rows.Add(new FailureRowDto(
+                r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt32(3), r.GetString(4), r.GetInt32(5) != 0));
+        }
+        return rows;
+    }
+
+    /// <summary>
+    /// 「恢复并重试」：删除该文件的整条失败记录（连同 size+mtime 指纹与忽略标记）。
+    /// 只清 ignored=0 的话，同一版本会因 sameVer / attempts≥3 被继续跳过；删行后下一轮增量 diff
+    /// 必然把这篇重新排进待转队列。返回删除前是否存在记录（用于提示「没有这条记录」）。
+    /// </summary>
+    public bool RestoreFailureForRetry(string relPath)
+    {
+        if (IsReadOnlyDirectTrigramMount) return false;
+        var cleanRel = NormalizeRelPath(relPath);
+        lock (_writeLock)
+        {
+            using var conn = OpenPrimaryConnection(readOnly: false);
+            if (!HasTable(conn, "failures")) return false;
+            int affected = ExecuteNonQuery(conn, "DELETE FROM failures WHERE rel_path = $r", ("$r", cleanRel));
+            InvalidateShortCache();
+            return affected > 0;
+        }
+    }
+
     public string? GetOwnerSourcePath(string relPath)
     {
         if (!CanReadDocuments) return null;
@@ -1646,9 +1698,14 @@ public sealed class LibraryIndex : IDisposable
         return Convert.ToInt32(ExecuteScalar(conn, $"SELECT COUNT(*) FROM documents{where}") ?? 0);
     }
 
-    public (int Total, int Visible, int Withdrawn, int Gone, int Failed, List<FailureRowDto> Failures) DetailedCounts()
+    /// <summary>
+    /// 详细计数。<paramref name="ignoredFailures"/> 是「已忽略（持久跳过直到显式恢复）」的清单，
+    /// 与活跃失败分开返回，界面据此展示可展开的「已忽略（N）」列表。
+    /// </summary>
+    public (int Total, int Visible, int Withdrawn, int Gone, int Failed, int IgnoredFailed,
+        List<FailureRowDto> Failures, List<FailureRowDto> IgnoredFailures) DetailedCounts()
     {
-        if (!CanReadDocuments) return (0, 0, 0, 0, 0, []);
+        if (!CanReadDocuments) return (0, 0, 0, 0, 0, 0, [], []);
         using var conn = OpenPrimaryConnection(readOnly: true);
         var cols = GetColumns(conn, "documents");
         int total = Convert.ToInt32(ExecuteScalar(conn, "SELECT COUNT(*) FROM documents") ?? 0);
@@ -1671,7 +1728,21 @@ public sealed class LibraryIndex : IDisposable
                     r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt32(3), r.GetString(4), r.GetInt32(5) != 0));
             }
         }
-        return (total, visible, Math.Max(0, total - visible), gone, failRows.Count, failRows);
+        int ignoredFailed = 0;
+        var ignoredRows = new List<FailureRowDto>();
+        if (!IsReadOnlyDirectTrigramMount && HasTable(conn, "failures"))
+        {
+            ignoredFailed = Convert.ToInt32(ExecuteScalar(conn, "SELECT COUNT(*) FROM failures WHERE ignored = 1") ?? 0);
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT rel_path, COALESCE(source_path,''), reason, attempts, last_try, source_missing FROM failures WHERE ignored = 1 ORDER BY last_try DESC LIMIT 200";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                ignoredRows.Add(new FailureRowDto(
+                    r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt32(3), r.GetString(4), r.GetInt32(5) != 0));
+            }
+        }
+        return (total, visible, Math.Max(0, total - visible), gone, failRows.Count, ignoredFailed, failRows, ignoredRows);
     }
 
     public sealed record ParsedSearchQuery(IReadOnlyList<string> IncludeTerms, IReadOnlyList<string> ExcludeTerms);

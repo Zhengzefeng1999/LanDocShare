@@ -43,7 +43,7 @@ public class AuditPrivacyProbe
     }
 
     [Fact]
-    public void 普通用户_泛搜记录的访问人与查询词被清空()
+    public void 普通用户_无法展示详情的记录直接跳过_不再生成占位行()
     {
         var events = new List<AuditEventDto>
         {
@@ -57,18 +57,16 @@ public class AuditPrivacyProbe
         var dict = (Dictionary<string, object?>)payload!;
         var rows = (List<AuditEventDto>)dict["recentEvents"]!;
 
-        Assert.Equal(2, rows.Count);
+        // v1.3.1 P1-9a：无法展示详情的事件直接跳过（不再生成「已保护隐私」占位行）；
+        // 上层已把查询下推到 SQL（RequireOwnScope），列表与计数严格只含点名本机库的记录
+        Assert.Empty(rows);
         foreach (var r in rows)
         {
-            Assert.Equal("已保护隐私", r.Name);
-            Assert.Equal("", r.Ip);
-            Assert.Equal("", r.Query);
-            Assert.Equal("", r.Dir);
-            Assert.Equal("", r.Scope);
-            _out.WriteLine($"脱敏行: name={r.Name} query='{r.Query}' ip='{r.Ip}'");
+            Assert.NotEqual("已保护隐私", r.Name);
+            _out.WriteLine($"展示行: name={r.Name} query='{r.Query}' ip='{r.Ip}'");
         }
         Assert.Equal(2, (int)dict["maskedCount"]!);
-        _out.WriteLine("普通用户：泛搜记录全部脱敏，maskedCount=2");
+        _out.WriteLine("普通用户：无法展示详情的记录直接跳过，maskedCount=2，无占位行");
     }
 
     [Fact]

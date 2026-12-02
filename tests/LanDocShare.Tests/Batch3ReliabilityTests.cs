@@ -807,7 +807,12 @@ public sealed class Batch3ReliabilityTests : IDisposable
         // 只看真实代码：注释里提到旧写法是正常的（说明修复原因），不能当成违规
         var code = string.Join("\n", body.Split('\n').Where(l => !l.TrimStart().StartsWith("//")));
         Assert.DoesNotContain("_ = host.EnsureHubStateAsync", code);
-        Assert.Contains("await host.EnsureHubStateAsync(cfg.EnableHubServer, cfg.HubPort, CancellationToken.None)", body);
+        Assert.Contains("await host.EnsureHubStateAsync(applied.EnableHubServer, applied.HubPort, CancellationToken.None)", body);
+        // v1.3.1 P1-6：重启移出 SettingsLock —— WaitAsync 与 Release 之间（锁内）不得出现 EnsureHubStateAsync
+        var lockStart = body.IndexOf("SettingsLock.WaitAsync", StringComparison.Ordinal);
+        var lockEnd = body.IndexOf("SettingsLock.Release", StringComparison.Ordinal);
+        Assert.True(lockStart > 0 && lockEnd > lockStart, "settings 处理器应保留 SettingsLock 的 Wait/Release 结构");
+        Assert.DoesNotContain("EnsureHubStateAsync", body[lockStart..lockEnd]);
     }
 
     [Fact]

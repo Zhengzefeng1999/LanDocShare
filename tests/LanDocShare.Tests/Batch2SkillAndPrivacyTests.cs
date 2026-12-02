@@ -134,12 +134,14 @@ public sealed class Batch2SkillAndPrivacyTests : IDisposable
     [Fact]
     public void DocRef_Is_Stable_Opaque_And_Distinguishes_Same_File_Name_In_Different_Folders()
     {
-        var a = LibraryIndex.MakeDocRef("部门资料/规程.md");
-        var b = LibraryIndex.MakeDocRef("内部/2026/规程.md");
+        // v1.3.1 P1-3：doc_ref 改为每库独立密钥的 HMAC，构造实例来验证基础契约
+        using var idx = new LibraryIndex(new LibraryProfile { Id = "p1", Name = "P1库", DataDir = Path.Combine(_root, "dref_a") });
+        var a = idx.MakeDocRef("部门资料/规程.md");
+        var b = idx.MakeDocRef("内部/2026/规程.md");
         Assert.Equal(16, a.Length);
         Assert.Matches("^[0-9a-f]{16}$", a);
-        Assert.Equal(a, LibraryIndex.MakeDocRef("部门资料\\规程.md"));           // 分隔符归一
-        Assert.Equal(a, LibraryIndex.MakeDocRef("部门资料/规程.MD"));            // 大小写归一
+        Assert.Equal(a, idx.MakeDocRef("部门资料\\规程.md"));           // 分隔符归一
+        Assert.Equal(a, idx.MakeDocRef("部门资料/规程.MD"));            // 大小写归一
         Assert.NotEqual(a, b);                                                  // 同名不同目录必须能区分
 
         // 不泄露目录：句柄里不能出现目录名/路径分隔符的任何痕迹
@@ -159,7 +161,7 @@ public sealed class Batch2SkillAndPrivacyTests : IDisposable
         Assert.True(all.Count >= 2, "库内文档不足：[" + string.Join(" | ", all) + "]");
         var target = all.First(p => p.Contains("内部"));
         Assert.Contains("规程", target);
-        var docRef = LibraryIndex.MakeDocRef(target);
+        var docRef = index.MakeDocRef(target);
         Assert.Equal(target, index.ResolveDocRef(docRef));
         Assert.Null(index.ResolveDocRef("0000000000000000"));
         Assert.Null(index.ResolveDocRef("not-a-ref"));

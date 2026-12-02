@@ -623,12 +623,10 @@ public sealed class Batch5UpgradeCompatTests : IDisposable
         await using var h = await LibHarness.StartAsync(Path.Combine(_root, "b5_pure_dirs"), withDuplicateNames: false);
         h.AsMember("10.91.250.93");
 
-        // 成员带目录但目录写错：完整路径不命中，兜底仍只按「纯文件名」且要求唯一命中 —— 同样安全（响应里依旧只回纯文件名）
+        // v1.3.1 P2-3：成员带目录（哪怕目录写错）一律 403 —— 200/404 差异是目录名枚举预言机，直接封死
         var wrongDir = await h.Member.GetAsync("/api/tables?path=" + Uri.EscapeDataString("别的目录/规程.md"));
-        Assert.True(wrongDir.StatusCode == HttpStatusCode.OK,
+        Assert.True(wrongDir.StatusCode == HttpStatusCode.Forbidden,
             $"member wrong-dir → {(int)wrongDir.StatusCode}: {await wrongDir.Content.ReadAsStringAsync()}");
-        using var wDoc = JsonDocument.Parse(await wrongDir.Content.ReadAsStringAsync());
-        Assert.DoesNotContain("/", wDoc.RootElement.GetProperty("path").GetString()!);
 
         // 库主/管理员看得到目录：完整 rel_path 不存在就是 404，绝不静默改按文件名猜（否则会拿错文件）
         var ownerWrong = await h.Owner.GetAsync("/api/tables?path=" + Uri.EscapeDataString("别的目录/规程.md"));

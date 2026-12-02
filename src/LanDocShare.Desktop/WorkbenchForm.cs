@@ -32,6 +32,8 @@ public sealed class WorkbenchForm : Form
 
     private bool _allowExit;
     private bool _firstMinimizeTipShown;
+    private bool _allowInitialShow = false;
+    private bool _loadHandlerInvoked;
     private Icon? _currentTrayIcon;
 
     public WorkbenchForm(LanDocRuntimeHost runtime, EventWaitHandle activateSignal, bool startHiddenInTray)
@@ -44,6 +46,9 @@ public sealed class WorkbenchForm : Form
         MinimumSize = new Size(980, 640);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Color.FromArgb(248, 250, 252);
+        // P1-8：全程恒为 true。WinForms 运行期改 ShowInTaskbar 会触发 RecreateHandle()，
+        // 毁掉 WebView2 绑定并被 Win32 强制弹全屏白窗；托盘隐藏一律走 SetVisibleCore/Hide()。
+        ShowInTaskbar = true;
 
         var icoPath = Path.Combine(AppContext.BaseDirectory, "landoc.ico");
         if (File.Exists(icoPath))
@@ -125,12 +130,19 @@ public sealed class WorkbenchForm : Form
 
         if (startHiddenInTray)
         {
+            // P1-8：--autostart 保留最小化即可；隐藏交给 SetVisibleCore 门禁，
+            // 绝不在此改 ShowInTaskbar（RecreateHandle 会毁掉 WebView2 → 全屏白窗）。
             WindowState = FormWindowState.Minimized;
-            ShowInTaskbar = false;
+        }
+        else
+        {
+            _allowInitialShow = true;
         }
 
         Load += async (_, _) =>
         {
+            if (_loadHandlerInvoked) return; // SetVisibleCore 门禁可能已手动触发过一次 Load
+            _loadHandlerInvoked = true;
             try { RegisterHotKey(Handle, HotkeyIdSummon, ModAlt, VkSpace); } catch { }
             StartSecondInstanceWatcher();
             RefreshTrayUi();
@@ -221,13 +233,32 @@ public sealed class WorkbenchForm : Form
         }
     }
 
+    protected override void SetVisibleCore(bool value)
+    {
+        if (!_allowInitialShow && value)
+        {
+            // P1-8：--autostart 启动时隐藏到托盘，但绝不运行期改 ShowInTaskbar
+            // （RecreateHandle 会毁掉 WebView2 → 全屏白窗）。
+            if (!IsHandleCreated) CreateHandle();
+            base.SetVisibleCore(false);
+            // Load 只在首次可见时由 base.SetVisibleCore(true) 触发；托盘静默启动永不“可见”，
+            // 需手动触发一次，否则热键注册 / 第二实例监听 / WebView2 初始化 / 托盘状态刷新不会执行。
+            if (!_loadHandlerInvoked)
+            {
+                _loadHandlerInvoked = true;
+                OnLoad(EventArgs.Empty);
+            }
+            return;
+        }
+        base.SetVisibleCore(value);
+    }
+
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         if (!_allowExit && e.CloseReason == CloseReason.UserClosing)
         {
             e.Cancel = true;
             Hide();
-            ShowInTaskbar = false;
             if (!_firstMinimizeTipShown)
             {
                 _firstMinimizeTipShown = true;
@@ -250,7 +281,7 @@ public sealed class WorkbenchForm : Form
 
     public void PresentWindow()
     {
-        ShowInTaskbar = true;
+        _allowInitialShow = true;
         Show();
         if (WindowState == FormWindowState.Minimized)
             WindowState = FormWindowState.Normal;

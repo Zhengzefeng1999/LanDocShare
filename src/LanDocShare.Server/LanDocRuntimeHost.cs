@@ -105,6 +105,13 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
     /// </summary>
     public bool? CurrentUserAdminOverrideForTest { get; set; }
 
+    /// <summary>
+    /// v1.3.1 测试钩子：覆盖 v2 签名「目标 host:port」核对用的本机地址。
+    /// 生产路径不变（Fence.ActiveIp + ListeningPort）；测试里 Kestrel 应用由 BuildLibraryWebApp 单独起在临时端口、
+    /// 运行时自己的 StartAsync 未跑（ListeningPort=0），用此钩子指向真实绑定端口后才能测 v2 签名/中心委托链路。
+    /// </summary>
+    public Func<string>? SelfHostPortOverrideForTest { get; set; }
+
     public bool IsCurrentUserAdmin => CurrentUserAdminOverrideForTest ?? (CurrentUserRole is UserRole.Admin or UserRole.SuperAdmin);
     public bool IsCurrentUserSuperAdmin => IsCurrentUserAdmin;
 
@@ -257,7 +264,9 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             () => RequiresAccountLogin,
             GetDepartmentAuthorizedPeers,
             // 第十轮：v2 请求签名里「打给谁」要等于本机对外地址（拿不到就返回 null，跳过该项校验）
-            () => string.IsNullOrWhiteSpace(Fence.Current.ActiveIp) ? null : $"{Fence.Current.ActiveIp}:{ListeningPort}");
+            () => SelfHostPortOverrideForTest is not null
+                ? SelfHostPortOverrideForTest()
+                : (string.IsNullOrWhiteSpace(Fence.Current.ActiveIp) ? null : $"{Fence.Current.ActiveIp}:{ListeningPort}"));
         Coordinator = new LibraryIndexingCoordinator(() => Config);
         Federation = new DiscoveryAndFederationService(
             () => Config,
@@ -618,20 +627,21 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
     }
 
     /// <summary>
-    /// 启动就绪后往安装目录写一份 .landoc-ready（版本 + 实际监听地址）。
+    /// 启动就绪后写一份 .landoc-ready（版本 + 实际监听地址 + 进程号）。
     /// 一键更新脚本据此判断「新版本是否真的起来了」，不必再猜端口
     /// （复审第五轮 #1：固定候选端口会漏掉自定义端口）。
+    /// v1.3.1 P1-5a：两份写入各自独立 try/catch，且先写用户数据目录、再写安装目录 ——
+    /// 安装到只读 Program Files 时安装目录那份写不进去，也不能拖累/丢失本机就绪文件
+    /// （纯 Skill 通道靠 %LOCALAPPDATA% 那份拿真实回环端口，丢了会退回中心通道甚至报 0 条）。
     /// </summary>
     private void WriteReadyMarker()
     {
+        string json;
         try
         {
             var url = GetShareUrl();
             if (string.IsNullOrWhiteSpace(url)) return;
-            // 第二批 P1-9：优先写用户数据目录（纯 Skill 通道会去 %LOCALAPPDATA%\LanDocShare 读真实回环端口）；
-            // 安装目录那份保留，给更新脚本继续用（旧路径不变，避免破坏既有部署）。
-            var path = Path.Combine(AppContext.BaseDirectory, ".landoc-ready");
-            var json = System.Text.Json.JsonSerializer.Serialize(new
+            json = System.Text.Json.JsonSerializer.Serialize(new
             {
                 version = AppConstants.Version,
                 // 更新脚本据此确认「就绪提示确实来自本次启动的进程」（复审第七轮 #1）
@@ -645,13 +655,24 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                 hubUrl = ActiveHubPort is { } hp ? $"{(HubUsesHttps ? "https" : "http")}://127.0.0.1:{hp}" : "",
                 at = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
             });
-            File.WriteAllText(path, json, new System.Text.UTF8Encoding(false));
-            try
-            {
-                Directory.CreateDirectory(_appDataDir);
-                File.WriteAllText(Path.Combine(_appDataDir, ".landoc-ready"), json, new System.Text.UTF8Encoding(false));
-            }
-            catch { }
+        }
+        catch
+        {
+            return;
+        }
+
+        // P1-5a：先写用户数据目录（纯 Skill 通道读这份；旧路径不变，避免破坏既有部署），独立容错
+        try
+        {
+            Directory.CreateDirectory(_appDataDir);
+            File.WriteAllText(Path.Combine(_appDataDir, ".landoc-ready"), json, new System.Text.UTF8Encoding(false));
+        }
+        catch { }
+
+        // P1-5a：再写安装目录（更新脚本读这份；只读安装目录写失败不影响上一份），独立容错
+        try
+        {
+            File.WriteAllText(Path.Combine(AppContext.BaseDirectory, ".landoc-ready"), json, new System.Text.UTF8Encoding(false));
         }
         catch { }
     }

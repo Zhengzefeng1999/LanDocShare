@@ -1175,7 +1175,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
             {
                 var r = l.Index.Search(query, "", perLibLimit, isOwner, extFilter, strictAnd: strictAnd);
                 if (r.FellBack) localFallback = true;
-                return r.Results.Select(hit => (l.Profile, Hit: hit));
+                return r.Results.Select(hit => (l.Profile, l.Index, Hit: hit));
             }).OrderBy(x => x.Hit.Score).Take(perLibLimit).ToList();
             var bestScore = GetBestScore(rows.Select(x => x.Hit.Score));
             var localHits = rows.Select(x => new FederatedHitDto(
@@ -1183,7 +1183,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 showPrefix ? $"{x.Profile.Name}/{x.Hit.Path}" : x.Hit.Path, x.Hit.Ext, x.Hit.Snippet, x.Hit.Snippets,
                 x.Hit.TableCount, x.Hit.Score, NormalizeScore(x.Hit.Score, bestScore), [],
                 currentNode.Key, x.Profile.Id, pathIsolation ? null : x.Hit.Path, IsSelf: true,
-                DocRef: LibraryIndex.MakeDocRef(x.Hit.Path))).ToList();
+                // P1-3：doc_ref 用本库独立密钥的 HMAC（同路径跨库不再同句柄）
+                DocRef: x.Index.MakeDocRef(x.Hit.Path))).ToList();
             bag.Add((currentNode, true, localFallback, "", localHits));
         }
 
@@ -1203,7 +1204,12 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 var itemSw = Stopwatch.StartNew();
                 if (!TryGetRemoteOrigin(lib.Url, out var origin)) return;
                 var strictParam = strictAnd ? "&strict=1" : "";
-                var pathAndQuery = $"/api/search?q={Uri.EscapeDataString(query)}&limit={perLibLimit}&name={Uri.EscapeDataString(cfg.OwnerName ?? "")}&ext={Uri.EscapeDataString(extFilter ?? "")}{strictParam}";
+                // v1.3.1 P1-9b：工作台显式点名（filters 非空，如只选了某同事或某库）时，
+                // 向目标库 /api/search 传 &lib=<目标库能解析的选择器>（库主姓名；lib_key 目标库无法反解），
+                // 目标库据此按「点名我的库」落审计；泛搜（filters 空）不传，保持广播语义。
+                string libSelectorParam = filters.Count > 0 ? BaseOwner(lib.OwnerName) : "";
+                var pathAndQuery = $"/api/search?q={Uri.EscapeDataString(query)}&limit={perLibLimit}&name={Uri.EscapeDataString(cfg.OwnerName ?? "")}&ext={Uri.EscapeDataString(extFilter ?? "")}{strictParam}" +
+                                   (libSelectorParam.Length == 0 ? "" : $"&lib={Uri.EscapeDataString(libSelectorParam)}");
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
                 timeoutCts.CancelAfter(_latency.GetTimeoutFor(lib.Url));
 

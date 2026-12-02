@@ -246,7 +246,7 @@ public static class McpEndpointHandler
                     {
                         count++;
                         sbLocal.AppendLine($"{count}. [{prof.Name}] {h.Title} ({h.Ext}) | 表格:{h.TableCount} 张");
-                        sbLocal.AppendLine($"   lib_id: {prof.Id} | doc_ref: {LibraryIndex.MakeDocRef(h.Path)}" +
+                        sbLocal.AppendLine($"   lib_id: {prof.Id} | doc_ref: {idx.MakeDocRef(h.Path)}" +
                                           (fullPaths ? $" | path: {h.Path}" : $" | file: {PeerAuthService.PureFileName(h.Path)}"));
                         sbLocal.AppendLine($"   片段: {h.Snippet}");
                     }
@@ -305,12 +305,12 @@ public static class McpEndpointHandler
             List<TableBlockDto>? tables;
             if (!string.IsNullOrWhiteSpace(docRef))
             {
-                var resolved = LibraryServerBuilder.ResolveDocRefToPath(candidates, docRef, out var byIndex);
+                var (resolved, byIndex, _) = LibraryServerBuilder.ResolveDocRefToPath(candidates, docRef);
                 tables = resolved is null ? null : byIndex!.ExtractTables(resolved, includeWithdrawn: isOwner);
             }
             else
             {
-                (tables, _) = LibraryServerBuilder.FindTables(candidates, path, isOwner, legacyPath: libId.Length == 0);
+                (tables, _, _) = LibraryServerBuilder.FindTables(candidates, path, isOwner, isAdmin, legacyPath: libId.Length == 0);
             }
             Record(toolName, "", tables?.Count ?? 0, false, libId);
             if (tables is null) return $"未在可访问知识库中找到文档：{(string.IsNullOrWhiteSpace(docRef) ? path : docRef)}";

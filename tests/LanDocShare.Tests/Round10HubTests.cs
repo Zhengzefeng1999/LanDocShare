@@ -199,9 +199,11 @@ public sealed class Round10HubTests : IDisposable
         // 对照：陌生 IP 不报名字 → 两个都看不到
         Assert.Empty(store.GetVisibleLibraries("10.91.253.99", "", null, "GET", "/libraries", cidrs));
 
-        // Department 库：自报姓名仍可见（AI Skill 的 Wi-Fi 笔记本靠这个），但会记一条「未验证来源按姓名查询」审计
+        // Department 库：v1.3.1 P1-2 收紧 —— 未验身的自报姓名一律拿不到任何库（含 ip/port/url）。
+        // 旧版「AI Skill 的 Wi-Fi 笔记本靠自报姓名可见」会被任何人仿冒；现在必须固定 IP / 设备签名证明身份。
         var byName = store.GetVisibleLibraries("10.91.253.99", "丙", null, "GET", "/libraries", cidrs);
-        Assert.Contains(byName, x => (string)x["key"] == "10.91.249.9:8766");
+        Assert.Empty(byName);                                                                    // 未验身 ？name= 零泄露
+        Assert.DoesNotContain(byName, x => (string)x["key"] == "10.91.249.9:8766");     // Department 库不再认自报姓名
         Assert.DoesNotContain(byName, x => (string)x["key"] == "10.91.249.60:8766");     // 受限库不认自报姓名
         Assert.Contains(store.ReadAuditLines(), l => l.Contains("libraries.name-unverified"));
 

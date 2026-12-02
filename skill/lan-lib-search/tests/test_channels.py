@@ -102,6 +102,9 @@ class _TempHome(unittest.TestCase):
 
 class LocalChannelTests(_TempHome):
     def _fake_local(self, routes: dict[str, dict]) -> FakeService:
+        # v1.3.1 P1-5b：local_available 现在会对回环 /api/health 做无令牌探活，
+        # 假本机服务必须能应答它（service="landoc"），否则通道会正确地回退 hub
+        routes.setdefault("/api/health", {"status": "online", "service": "landoc", "pid": os.getpid()})
         svc = FakeService(routes)
         self.addCleanup(svc.close)
         (self.landoc / "node_identity.json").write_text(
@@ -139,15 +142,15 @@ class LocalChannelTests(_TempHome):
         # 请求都带本机管理令牌 → 证明走的是 _local_get_json 通道
         self.assertTrue(any(h.get(q.ADMIN_TOKEN_HEADER.lower()) == "tok-local" for _, h in svc.requests))
 
-    def test_scope_self_drops_colleague_rows(self):
-        self._fake_local({
-            "/api/v2/federated/search": {
-                "results": [
-                    {"libOwner": "张三", "libName": "我的库", "isSelf": True, "title": "我的报告",
-                     "path": "项目/我的报告.md", "docRef": "aaaaaaaaaaaaaaaa", "ext": "md", "snippet": "水安全"},
-                    {"libOwner": "李四", "libName": "李四的库", "isSelf": False, "title": "同事报告",
-                     "path": "报告.md", "docRef": "bbbbbbbbbbbbbbbb", "ext": "md", "snippet": "水安全"},
-                ]},
+    def test_scope_self_hits_local_search_and_never_federated(self):
+        # v1.3.1 P1-4 语义修正：--scope self 只打本机 /api/search（查询词绝不向同事库广播），
+        # 原语义是走 /api/v2/federated/search 广播全院再在客户端丢掉同事结果——已修正
+        svc = self._fake_local({
+            "/api/search": {"results": [
+                {"lib_name": "我的库", "lib_id": "kb1", "title": "我的报告",
+                 "path": "项目/我的报告.md", "raw_path": "项目/我的报告.md",
+                 "doc_ref": "aaaaaaaaaaaaaaaa", "ext": "md", "snippet": "水安全",
+                 "score": -1.0, "is_self": True}]},
             "/api/v2/admin/dashboard": {"libraries": [
                 {"profile": {"id": "kb1", "name": "我的库", "scope": "Department"}, "progress": {"visibleDocs": 10}}]},
         })
@@ -157,6 +160,8 @@ class LocalChannelTests(_TempHome):
         out = buf.getvalue()
         self.assertIn("我的报告", out)
         self.assertNotIn("同事报告", out)
+        self.assertIn("/api/search", svc.urls())
+        self.assertNotIn("/api/v2/federated/search", svc.urls())
 
     def test_dir_filter_goes_through_local_plain_search(self):
         svc = self._fake_local({

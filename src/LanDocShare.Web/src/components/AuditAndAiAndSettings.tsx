@@ -267,7 +267,9 @@ export const AuditPanel: React.FC<{
             applyFilters(1);
           }}
           className={`mb-4 grid grid-cols-1 gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 text-xs sm:grid-cols-2 ${
-            isAdmin ? 'lg:grid-cols-6' : 'lg:grid-cols-3'
+            // P1-9a：普通用户也开放「访问人」「查询词」筛选（后端对非管理员会自动限定为点名本机库的记录），
+            // 普通用户共 4 项：访问人 / 查询词 / 命中情况 / 操作按钮。
+            isAdmin ? 'lg:grid-cols-6' : 'lg:grid-cols-4'
           } dark:border-zinc-800 dark:bg-zinc-800/40`}
         >
           {range === 'custom' && (
@@ -290,22 +292,22 @@ export const AuditPanel: React.FC<{
             </div>
           )}
 
-          {isAdmin && (
-            <div>
-              <input
-                list="audit-visitors-list"
-                value={visitorFilter}
-                onChange={(e) => setVisitorFilter(e.target.value)}
-                placeholder="按访问人筛选…"
-                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-zinc-700 dark:bg-zinc-900"
-              />
-              <datalist id="audit-visitors-list">
-                {data.distinctVisitors.map((v) => (
-                  <option key={v} value={v} />
-                ))}
-              </datalist>
-            </div>
-          )}
+          {/* P1-9a：访问人筛选对所有用户开放。管理员可看全员 distinctVisitors 联想；
+              普通用户输入后由后端限定为「点名我库」的记录（P2-8 探针下推），联想列表为空不报错。 */}
+          <div>
+            <input
+              list="audit-visitors-list"
+              value={visitorFilter}
+              onChange={(e) => setVisitorFilter(e.target.value)}
+              placeholder="按访问人筛选…"
+              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-zinc-700 dark:bg-zinc-900"
+            />
+            <datalist id="audit-visitors-list">
+              {data.distinctVisitors.map((v) => (
+                <option key={v} value={v} />
+              ))}
+            </datalist>
+          </div>
 
           {isAdmin && (
             <input
@@ -317,15 +319,14 @@ export const AuditPanel: React.FC<{
             />
           )}
 
-          {isAdmin && (
-            <input
-              type="search"
-              value={queryFilter}
-              onChange={(e) => setQueryFilter(e.target.value)}
-              placeholder="按查询词 / 接口筛选…"
-              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-zinc-700 dark:bg-zinc-900"
-            />
-          )}
+          {/* P1-9a：查询词筛选对所有用户开放（来源 IP 与状态筛选仍仅管理员可见） */}
+          <input
+            type="search"
+            value={queryFilter}
+            onChange={(e) => setQueryFilter(e.target.value)}
+            placeholder="按查询词 / 接口筛选…"
+            className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-zinc-700 dark:bg-zinc-900"
+          />
 
           <select
             aria-label="按命中数筛选"
@@ -401,24 +402,18 @@ export const AuditPanel: React.FC<{
               {data.recentEvents.map((ev) => {
                 // 服务端 BuildAuditPayload 对普通用户的泛搜记录返回 name="已保护隐私" 且 query/dir/ip 为空；
                 // 点名只搜本机某个库的记录保留 name/query/dir（这是产品允许展示的）。
+                // P1-9a：脱敏占位行不再渲染灰色「（已隐藏）」占位，直接整行跳过，列表只保留有信息量的记录。
                 const rowHidden = !isAdmin && (!ev.name || ev.name === '已保护隐私');
+                if (rowHidden) return null;
                 return (
                 <tr key={ev.id}>
                   <td className="py-2 pr-3 font-mono whitespace-nowrap text-slate-400">{ev.ts}</td>
                   <td className="px-3 py-2 font-medium text-slate-800 dark:text-zinc-200">
-                    {rowHidden ? (
-                      <span className="font-normal text-slate-400" title="泛搜记录不向库主展示访问人">
-                        （已隐藏）
-                      </span>
-                    ) : (
-                      ev.name || '—'
-                    )}
+                    {ev.name || '—'}
                   </td>
                   {isAdmin && <td className="px-3 py-2 font-mono text-slate-500">{ev.ip}</td>}
                   <td className="px-3 py-2">
-                    {rowHidden ? (
-                      <span className="text-slate-400">（已隐藏）</span>
-                    ) : ev.query ? (
+                    {ev.query ? (
                       isAdmin ? (
                         <span>
                           搜 <strong className="text-blue-600 dark:text-blue-400">“{ev.query}”</strong>

@@ -184,27 +184,22 @@ public sealed class AccountAndRoleTests : IDisposable
         Assert.Equal(0, root.GetProperty("zeroHitTerms").GetArrayLength());
 
         var rows = root.GetProperty("recentEvents").EnumerateArray().ToList();
-        Assert.NotEmpty(rows);
 
-        var masked = rows.Where(r => r.GetProperty("query").GetString() == "").ToList();
-        var visible = rows.Where(r => r.GetProperty("query").GetString() != "").ToList();
-
-        // 泛搜那条必须脱敏
-        Assert.Contains(masked, r => r.GetProperty("name").GetString() == "已保护隐私");
-        foreach (var r in masked)
-        {
-            Assert.Equal("已保护隐私", r.GetProperty("name").GetString());
-            Assert.Equal("", r.GetProperty("ip").GetString());
-            Assert.Equal("", r.GetProperty("dir").GetString());
-        }
+        // v1.3.1 P1-9a：普通用户审计无条件 SQL 级过滤到「点名我的库」——
+        // 泛搜行（scope 空）直接不可见，不再有「已保护隐私」占位行；
+        // 列表与 totalCount 严格只统计别人点名只搜我的库的记录
+        Assert.DoesNotContain(rows, r => r.GetProperty("name").GetString() == "已保护隐私");
+        Assert.All(rows, r => Assert.NotEqual("", r.GetProperty("scope").GetString()));
+        Assert.Equal(1, root.GetProperty("totalCount").GetInt32());
+        Assert.Equal(0, root.GetProperty("maskedCount").GetInt32());
 
         // 别人点名只搜我的库 → 保留访问人与查询词
-        Assert.Contains(visible, r =>
+        Assert.Contains(rows, r =>
             r.GetProperty("name").GetString() == "李四" &&
             r.GetProperty("query").GetString() == "潦河防洪");
 
         // 来源 IP 仍不下发给非管理员（沿用既有策略：连「谁」都只说姓名，不给定位信息）
-        foreach (var r in visible) Assert.Equal("", r.GetProperty("ip").GetString());
+        foreach (var r in rows) Assert.Equal("", r.GetProperty("ip").GetString());
     }
 
     [Fact]

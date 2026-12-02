@@ -78,6 +78,57 @@ public sealed class RegistryHubStore
     private long _peerRosterFloor;
     private (string CacheKey, ReleaseManifestDto Manifest, string Flavor)? _releaseCache;
 
+    // P2-4：老库（搜索结果不含 doc_ref）的「合成句柄 → 库内路径」短期映射。
+    // 中心自造 doc_ref 时把 (entryKey, docRef) → relPath 记在这里（15 分钟 TTL、上限 5000 条，纯内存不落盘），
+    // 老库对 ?doc_ref= 返回 400/404 时，代取表自动改走 ?path=<relPath>。relPath 绝不下发给客户端，只用于中心内部代取。
+    private sealed record SyntheticDocRefEntry(string RelPath, double ExpiresAtUnix);
+    private readonly ConcurrentDictionary<string, SyntheticDocRefEntry> _syntheticDocRefs = new(StringComparer.Ordinal);
+    private const int SyntheticDocRefCapacity = 5000;
+    private const double SyntheticDocRefTtlSeconds = 900;
+
+    public void RememberSyntheticDocRef(string entryKey, string docRef, string relPath)
+    {
+        var key = SyntheticDocRefCacheKey(entryKey, docRef);
+        if (key.Length == 0 || string.IsNullOrWhiteSpace(relPath)) return;
+        PruneSyntheticDocRefs();
+        _syntheticDocRefs[key] = new SyntheticDocRefEntry(relPath, DateTimeOffset.UtcNow.ToUnixTimeSeconds() + SyntheticDocRefTtlSeconds);
+    }
+
+    public bool TryResolveSyntheticDocRef(string entryKey, string docRef, out string relPath)
+    {
+        relPath = "";
+        var key = SyntheticDocRefCacheKey(entryKey, docRef);
+        if (key.Length == 0) return false;
+        if (!_syntheticDocRefs.TryGetValue(key, out var hit)) return false;
+        if (hit.ExpiresAtUnix < DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+        {
+            _syntheticDocRefs.TryRemove(key, out _);
+            return false;
+        }
+        relPath = hit.RelPath;
+        return true;
+    }
+
+    private static string SyntheticDocRefCacheKey(string entryKey, string docRef)
+        => $"{(entryKey ?? "").Trim().ToLowerInvariant()}|{(docRef ?? "").Trim().ToLowerInvariant()}";
+
+    private void PruneSyntheticDocRefs()
+    {
+        if (_syntheticDocRefs.Count < SyntheticDocRefCapacity) return;
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        foreach (var kv in _syntheticDocRefs)
+            if (kv.Value.ExpiresAtUnix < now) _syntheticDocRefs.TryRemove(kv.Key, out _);
+        while (_syntheticDocRefs.Count >= SyntheticDocRefCapacity)
+        {
+            // 仍超限：按到期时间逐出最旧一条（有界保证；O(n) 扫描只在触限时发生）
+            SyntheticDocRefEntry? oldest = null;
+            string? oldestKey = null;
+            foreach (var kv in _syntheticDocRefs)
+                if (oldest is null || kv.Value.ExpiresAtUnix < oldest.ExpiresAtUnix) { oldest = kv.Value; oldestKey = kv.Key; }
+            if (oldestKey is null || !_syntheticDocRefs.TryRemove(oldestKey, out _)) break;
+        }
+    }
+
     private static readonly JsonSerializerOptions HubJsonOpts = new()
     {
         WriteIndented = true,
@@ -503,7 +554,8 @@ public sealed class RegistryHubStore
         // 协同中心/兼容旧中心桥接过来的在线库（复审 A-2）：allow_cidrs 为空时不再对所有人无条件放行，
         // 只给花名册成员（签名/固定 IP 证明）或中心允许内网网段内的来源；带 allow_cidrs 的按普通条目规则判定。
         if (entry.BridgedFromPeer && (entry.AllowCidrs is null || entry.AllowCidrs.Count == 0))
-            return viewerInRoster || NetworkUtils.IpMatchesCidrs(viewerIp, allowedViewerCidrs);
+            // P1-2：桥接无 CIDR 条目同样要「已验身的花名册成员」才可见；仅凭未验身的 ？name= 不再下发同事 ip/port/url
+            return (viewerInRoster && viewerProven) || NetworkUtils.IpMatchesCidrs(viewerIp, allowedViewerCidrs);
         if (entry.AllowCidrs is null || entry.AllowCidrs.Count == 0)
             return false;
         if (entry.DenyCidrs is { Count: > 0 } && NetworkUtils.IpMatchesCidrs(viewerIp, entry.DenyCidrs))
@@ -512,7 +564,10 @@ public sealed class RegistryHubStore
             return false;
 
         if (entry.Scope.Equals("Department", StringComparison.OrdinalIgnoreCase))
-            return viewerInRoster;
+            // P1-2：部门共享库必须「viewerProven」——严格回环+本机令牌、登记的固定 IP 或已绑定设备有效签名；
+            // 未验身的 ？name=<同事名> 一律拿不到库列表（此前 viewerInRoster 仅凭自报姓名就置 true，
+            // 等于把同事库的 ip/port/url 泄给任何一个能打开网页的人）。
+            return viewerInRoster && viewerProven;
 
         if (entry.AllowPeople is { Count: > 0 })
         {
@@ -1510,9 +1565,9 @@ public sealed class RegistryHubStore
             else
             {
                 Audit("login", normIp, user.Username, deviceId, "ip-mismatch", "");
-                var regSummary = user.StaticIps.Count > 0 ? string.Join(" / ", user.StaticIps) : "未登记固定 IP";
+                // P1-2：不再回显登记的具体固定 IP（那是账号的敏感信息，任何人输错密码都不该看到别人的 IP）
                 return (false, true,
-                    $"当前设备 IP（{normIp}）与「{user.Username}」登记的固定办公 IP（{regSummary}）不一致。若使用办公 Wi-Fi 笔记本，请向管理员获取 6 位设备激活码完成首次绑定。",
+                    $"当前设备 IP（{normIp}）与「{user.Username}」登记的固定办公 IP 不一致。若使用办公 Wi-Fi 笔记本，请向管理员获取 6 位设备激活码完成首次绑定。",
                     null);
             }
 
@@ -2685,12 +2740,17 @@ public static class RegistryHubServerHost
             if (!ok)
                 return Results.Json(new { ok = false, needsActivationCode = needsCode, currentIp = ip, error = msg }, statusCode: 401);
 
+            // P1-2：通讯录（全院姓名/IP 拓扑）只下发给管理员/超管；普通成员一律空数组，
+            // 不再让每个登录用户都能拿全院花名册去逐个 ？name= 探测（配合 /libraries 验身收紧）。
+            var addressBook = session is { Role: UserRole.Admin or UserRole.SuperAdmin }
+                ? store.GetAddressBookEntries()
+                : [];
             return Results.Json(new
             {
                 ok = true,
                 message = msg,
                 session,
-                addressBook = store.GetAddressBookEntries()
+                addressBook
             });
         });
 
@@ -3095,7 +3155,8 @@ public static class RegistryHubServerHost
                 }
                 try
                 {
-                    var hits = await ProxyPeerSearchAsync(store, e, query, extFilter, limit, cts.Token).ConfigureAwait(false);
+                    var hits = await ProxyPeerSearchAsync(store, e, query, extFilter, limit, cts.Token,
+                        libSelector.Length > 0 ? libSelector : null, id.Name).ConfigureAwait(false);
                     return ((RegisteredLibraryEntry?)e, hits);
                 }
                 catch (OperationCanceledException)
@@ -3150,7 +3211,16 @@ public static class RegistryHubServerHost
             if (entry is null)
                 return Results.Json(new { ok = false, error = "未找到该知识库（可能已下线）" }, statusCode: 404);
 
-            var payload = await ProxyPeerTablesAsync(store, ip, entry, docRef, path, ctx.RequestAborted).ConfigureAwait(false);
+            // P2-3：纯 Skill 中心代理一律普通成员 → 拒绝含路径分隔符的 path=（防目录名枚举预言机），
+            // 不再原样转发给同事库；精确取表请用 doc_ref。
+            if (path.Length > 0 && (path.Contains('/') || path.Contains('\\')))
+                return Results.Json(new { ok = false, error = "path 仅支持纯文件名；目录取表请改用 doc_ref（搜索结果里有）" }, statusCode: 403);
+
+            // P1-9b：透传目标库能解析的库选择器（lib_key 是 ip:port 哈希目标库无法反解 → 回退库主姓名），
+            // 目标库据此把审计按「点名我的库」记录。P1-1：附带中心委托头，同事库审计记录真实查询人。
+            var libParam = (libSelector.Equals(entry.Name, StringComparison.OrdinalIgnoreCase) ||
+                            libSelector.Equals(entry.LibName, StringComparison.OrdinalIgnoreCase)) ? libSelector : entry.Name;
+            var payload = await ProxyPeerTablesAsync(store, ip, entry, docRef, path, libParam, ctx.RequestAborted, id.Name).ConfigureAwait(false);
             if (payload is null)
                 return Results.Json(new { ok = false, error = "未能从目标知识库获取表格（路径不存在或无权限）" }, statusCode: 404);
             store.Audit("skill.tables", ip, id.Name, "", "ok", $"lib={entry.Name} doc_ref={docRef}");
@@ -3282,22 +3352,55 @@ public static class RegistryHubServerHost
     /// 返回给客户端的每条结果只保留「库主人 + 纯文件名 + doc_ref + lib_key」，绝不带 ip/url/目录。
     /// 失败时返回 null（该库记入 unreachable）。
     /// </summary>
+    /// <summary>
+    /// P1-1：给中心代理请求附加委托头。委托身份 JSON（{"user":…,"role":"Member"}）的 Base64
+    /// 放 X-LanDoc-On-Behalf-Of，中心私钥对 landoc-delegation|device|ts|nonce|target|onBehalfB64 的
+    /// 独立绑定签名放 X-LanDoc-On-Behalf-Sig。纯 Skill 中心代理一律 role=Member：
+    /// 同事库严格按普通成员对待（隐藏目录路径），但审计记录的是真实查询人。
+    /// </summary>
+    private static void AddHubDelegationHeaders(
+        RegistryHubStore store, HttpRequestMessage req, Dictionary<string, string> signed, string onBehalfUser)
+    {
+        var onBehalfJson = System.Text.Json.JsonSerializer.Serialize(new { user = onBehalfUser, role = "Member" });
+        var onBehalfB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(onBehalfJson));
+        signed.TryGetValue("X-LanDoc-Device", out var dev);
+        signed.TryGetValue("X-LanDoc-Ts", out var ts);
+        signed.TryGetValue("X-LanDoc-Nonce", out var nonce);
+        signed.TryGetValue("X-LanDoc-Target", out var target);
+        foreach (var (hk, hv) in store.Identity.SignDelegationHeaders(dev ?? "", ts ?? "", nonce ?? "", target ?? "", onBehalfB64))
+            req.Headers.TryAddWithoutValidation(hk, hv);
+    }
+
     private static async Task<List<Dictionary<string, object>>?> ProxyPeerSearchAsync(
         RegistryHubStore store, RegisteredLibraryEntry entry,
-        string query, string extFilter, int limit, CancellationToken ct)
+        string query, string extFilter, int limit, CancellationToken ct,
+        string? libSelector = null, string? onBehalfUser = null)
     {
         if (!RegistryHubStore.SkillVisibleLibrary(entry)) return null;
         var scheme = entry.Https ? "https" : "http";
         var baseUri = new UriBuilder(scheme, entry.Ip, entry.Port).Uri;
+        // P1-9b：纯 Skill 点名 --lib 时把目标库能解析的选择器透传（lib_key 无法反解 → 回退库主姓名），
+        // 目标库据此按「点名我的库」落审计，审计里能看到真实查询人（P1-1 委托）。
+        string libParam = "";
+        if (!string.IsNullOrWhiteSpace(libSelector))
+            libParam = (libSelector.Trim().Equals(entry.Name, StringComparison.OrdinalIgnoreCase) ||
+                        libSelector.Trim().Equals(entry.LibName, StringComparison.OrdinalIgnoreCase))
+                ? libSelector.Trim()
+                : entry.Name;
         var pathAndQuery = $"/api/search?q={Uri.EscapeDataString(query)}&limit={limit}" +
-                           (string.IsNullOrWhiteSpace(extFilter) ? "" : $"&ext={Uri.EscapeDataString(extFilter)}");
+                           (string.IsNullOrWhiteSpace(extFilter) ? "" : $"&ext={Uri.EscapeDataString(extFilter)}") +
+                           (libParam.Length == 0 ? "" : $"&lib={Uri.EscapeDataString(libParam)}");
         try
         {
             using var http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(3), maxConnectionsPerServer: 4, allowAutoRedirect: false);
             using var req = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, pathAndQuery));
             var target = $"{baseUri.Host}:{baseUri.Port}".ToLowerInvariant();
-            foreach (var (hk, hv) in store.Identity.SignOutboundHeaders("GET", pathAndQuery, store.SelfOwnerName, target, null))
+            var signed = store.Identity.SignOutboundHeaders("GET", pathAndQuery, store.SelfOwnerName, target, null);
+            foreach (var (hk, hv) in signed)
                 req.Headers.TryAddWithoutValidation(hk, hv);
+            // P1-1：中心代理委托 —— 同事库（≥v1.3.1）据此把审计姓名覆盖成真实查询人，且严格按普通成员对待
+            if (!string.IsNullOrWhiteSpace(onBehalfUser))
+                AddHubDelegationHeaders(store, req, signed, onBehalfUser);
             using var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode) return null;
             var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
@@ -3311,10 +3414,18 @@ public static class RegistryHubServerHost
                     ? rp.GetString() ?? ""
                     : (row.TryGetProperty("path", out var pp) && pp.ValueKind == JsonValueKind.String ? pp.GetString() ?? "" : "");
                 var docRef = row.TryGetProperty("doc_ref", out var dr) && dr.ValueKind == JsonValueKind.String ? (dr.GetString() ?? "") : "";
-                if (docRef.Length == 0) docRef = PeerAuthService.MakePublicDocRef(entry.Key, relPath);
+                if (docRef.Length == 0)
+                {
+                    docRef = PeerAuthService.MakePublicDocRef(entry.Key, relPath);
+                    // P2-4：老库（v1.2.36）不回 doc_ref，中心自造句柄时记下 (entryKey, docRef)→relPath 映射，
+                    // 取表阶段老库对 ？doc_ref= 返回 400/404 时自动转 ？path= 代取（仅中心内部使用）。
+                    store.RememberSyntheticDocRef(entry.Key, docRef, relPath);
+                }
                 outRows.Add(new Dictionary<string, object>
                 {
                     ["lib_key"] = PeerAuthService.MakePublicLibKey(entry.Key),
+                    // P2-1：透传目标库自己标的 lib_id，取表时据此带 &lib= 消除多库歧义
+                    ["lib_id"] = row.TryGetProperty("lib_id", out var libIdP) && libIdP.ValueKind == JsonValueKind.String ? libIdP.GetString() ?? "" : "",
                     ["lib_owner"] = entry.Name,
                     ["lib_name"] = entry.LibName,
                     ["doc_ref"] = docRef,
@@ -3338,23 +3449,47 @@ public static class RegistryHubServerHost
     /// <summary>
     /// 第二批 P1-9：中心代取表格。优先按 doc_ref（同事库自己反查路径），
     /// 老库不认识 doc_ref 时退回 path（纯文件名无法定位时由超时/404 失败，绝不猜目录）。
+    /// v1.3.1：P1-1 附带中心委托头；P2-1 透传 &lib=；P2-4 老库拒绝 doc_ref 时按短期映射转 ？path= 代取。
     /// </summary>
     private static async Task<(string File, int Count, JsonElement Tables)?> ProxyPeerTablesAsync(
         RegistryHubStore store, string clientIp, RegisteredLibraryEntry entry,
-        string docRef, string path, CancellationToken ct)
+        string docRef, string path, string? libParam, CancellationToken ct, string? onBehalfUser = null)
     {
         var scheme = entry.Https ? "https" : "http";
         var baseUri = new UriBuilder(scheme, entry.Ip, entry.Port).Uri;
+        // P2-4：搜索阶段记录的合成句柄映射（仅中心内部使用，绝不回传客户端）
+        string? mappedPath = store.TryResolveSyntheticDocRef(entry.Key, docRef, out var mp) ? mp : null;
+
+        var payload = await FetchPeerTablesOnceAsync(store, baseUri, entry, docRef, path, libParam, ct, onBehalfUser).ConfigureAwait(false);
+        if (payload is null && docRef.Length > 0 && !string.IsNullOrWhiteSpace(mappedPath))
+        {
+            // P2-4：老库对 ？doc_ref= 返回 400/404（不认识这个字段）→ 中心内部自动转 ？path=<relPath> 代取。
+            // 响应仍只向客户端返回纯文件名。
+            payload = await FetchPeerTablesOnceAsync(store, baseUri, entry, "", mappedPath, libParam, ct, onBehalfUser).ConfigureAwait(false);
+        }
+        return payload;
+    }
+
+    private static async Task<(string File, int Count, JsonElement Tables)?> FetchPeerTablesOnceAsync(
+        RegistryHubStore store, Uri baseUri, RegisteredLibraryEntry entry,
+        string docRef, string path, string? libParam, CancellationToken ct, string? onBehalfUser)
+    {
         var pathAndQuery = docRef.Length > 0
             ? $"/api/tables?doc_ref={Uri.EscapeDataString(docRef)}"
             : $"/api/tables?path={Uri.EscapeDataString(path)}";
+        // P2-1：带 lib_id 时透传给目标库，多库同句柄歧义时目标库能精确定位
+        if (!string.IsNullOrWhiteSpace(libParam))
+            pathAndQuery += $"&lib={Uri.EscapeDataString(libParam)}";
         try
         {
             using var http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(4), maxConnectionsPerServer: 4, allowAutoRedirect: false);
             using var req = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, pathAndQuery));
             var target = $"{baseUri.Host}:{baseUri.Port}".ToLowerInvariant();
-            foreach (var (hk, hv) in store.Identity.SignOutboundHeaders("GET", pathAndQuery, store.SelfOwnerName, target, null))
+            var signed = store.Identity.SignOutboundHeaders("GET", pathAndQuery, store.SelfOwnerName, target, null);
+            foreach (var (hk, hv) in signed)
                 req.Headers.TryAddWithoutValidation(hk, hv);
+            if (!string.IsNullOrWhiteSpace(onBehalfUser))
+                AddHubDelegationHeaders(store, req, signed, onBehalfUser);
             using var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode) return null;
             var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);

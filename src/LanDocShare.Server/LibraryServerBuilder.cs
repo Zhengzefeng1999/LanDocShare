@@ -132,20 +132,24 @@ public static class LibraryServerBuilder
 
             // 复审第十轮 T1：回环来源要当 Owner 必须带本机管理令牌（PeerAuthService 据此判定）；非回环一律传 null
             var localAdminToken = GetLocalAdminToken(ctx);
-            AuthDecision Authorize(LibraryProfile? profile) => host.Auth.Authorize(
+            AuthDecision Authorize(LibraryProfile? profile, bool replayGuard = true) => host.Auth.Authorize(
                 clientIp, ctx.Request.Method, pathAndQuery, claimedName,
-                NetworkUtils.IsLoopback(clientIp) ? localAdminToken : null, hdrDict, cookieToken, profile);
+                NetworkUtils.IsLoopback(clientIp) ? localAdminToken : null, hdrDict, cookieToken, profile, replayGuard);
 
             (AuthDecision Decision, List<(LibraryProfile Profile, LibraryIndex Index)> Libraries) EvaluateAll()
             {
                 var baseDec = Authorize(null);
+                // v1.3.1 P1-1：基座已用消耗型鉴权（v2 设备签名 / 中心委托）证明身份 → 每库复授权不再重复消耗
+                // (设备, nonce)，否则多库节点只见第一座库、中心委托直接误判重放。签名验证每次都完整执行；
+                // 换一条请求的重放仍被基座调用拦住。
+                bool identityEstablished = baseDec.Allowed && baseDec.AuthMethod is "DeptDeviceKey" or "HubDelegated";
                 AuthDecision? libraryDenial = null;
                 var libs = new List<(LibraryProfile Profile, LibraryIndex Index)>();
                 var isAdminOwner = host.IsCurrentUserAdmin;
                 var sessionMissing = host.RequiresAccountLogin;
                 foreach (var (profile, index, _) in host.Coordinator.GetAllLibraryStates())
                 {
-                    var libraryDecision = baseDec.IsOwner ? baseDec : Authorize(profile);
+                    var libraryDecision = baseDec.IsOwner ? baseDec : Authorize(profile, replayGuard: !identityEstablished);
                     if (!libraryDecision.Allowed)
                     {
                         if (profile.Enabled && PeerAuthService.GetEffectiveScope(host.Config, profile, isAdminOwner, isAdminOwner, sessionMissing) != ShareScope.LocalOnly)
@@ -206,7 +210,14 @@ public static class LibraryServerBuilder
             if (string.IsNullOrWhiteSpace(requestedLibId)) return libraries;
             var exact = libraries.FirstOrDefault(l => l.Profile.Id.Equals(requestedLibId, StringComparison.OrdinalIgnoreCase));
             if (exact.Index is not null) return [exact];
-            return libraries.Where(l => l.Profile.Name.Equals(requestedLibId, StringComparison.OrdinalIgnoreCase)).ToList();
+            // P1-9b：跨端点名「库主姓名」→ 返回本机全部已授权共享库。
+            // 以前库名 ≠ 库主名（如「部门资料库」）时，同事拿库主姓名点名会得到空集合，
+            // 检索静默落空、审计也记不上「点名我的库」。
+            var wanted = requestedLibId.Trim();
+            if (!string.IsNullOrWhiteSpace(host.Config.OwnerName) &&
+                host.Config.OwnerName.Trim().Equals(wanted, StringComparison.OrdinalIgnoreCase))
+                return libraries;
+            return libraries.Where(l => l.Profile.Name.Equals(wanted, StringComparison.OrdinalIgnoreCase)).ToList();
         }
 
         DiscoveredLibraryDto GetCurrentNode(HttpContext ctx, bool isOwner)
@@ -353,7 +364,8 @@ public static class LibraryServerBuilder
                 foreach (var r in rows)
                 {
                     var outPath = multiLibPrefix ? $"{prof.Name}/{r.Path}" : r.Path;
-                    var docRef = LibraryIndex.MakeDocRef(r.Path);
+                    // P1-3：doc_ref 用本库独立密钥的 HMAC 计算 —— 同一节点上多座库里的同路径文档不再拿到同一个句柄
+                    var docRef = idx.MakeDocRef(r.Path);
                     if (!fullPaths)
                     {
                         // 普通成员：不暴露任何子目录名，同名文件靠 doc_ref 区分
@@ -537,12 +549,18 @@ public static class LibraryServerBuilder
 
             if (!string.IsNullOrEmpty(docRef))
             {
-                // 句柄优先：只有本库能反查，反查不到不计入命中
-                var resolved = ResolveDocRefToPath(libs, docRef, out var byIndex);
+                // 句柄优先：只有本库能反查，反查不到不计入命中；P1-3 后多库同句柄歧义几乎不可能（每库独立密钥），
+                // 但万一发生（HMAC 前缀碰撞/旧数据残留）绝不静默返回第一座库的表格，而是明确 409 让调用方带 &lib= 消歧。
+                var (resolved, byIndex, refMatches) = ResolveDocRefToPath(libs, docRef);
                 if (resolved is null)
                 {
                     libs.FirstOrDefault().Index?.RecordAudit(ip, dec.AuditName, "/api/tables", 404);
                     return Results.Json(new { error = "document not in this library" }, statusCode: 404);
+                }
+                if (refMatches > 1 && string.IsNullOrEmpty(libFilter))
+                {
+                    libs.FirstOrDefault().Index?.RecordAudit(ip, dec.AuditName, "/api/tables", 409);
+                    return Results.Json(new { error = "doc_ref 在多座库同时命中（歧义）：请带 &lib=<库 id 或库名> 指定库" }, statusCode: 409);
                 }
                 var foundRef = byIndex!.ExtractTables(resolved, includeWithdrawn: dec.IsOwner);
                 if (foundRef is null)
@@ -567,7 +585,14 @@ public static class LibraryServerBuilder
                 });
             }
 
-            var (found, hitIdx) = FindTables(libs, reqPath, dec.IsOwner, legacyPath: libFilter.Length == 0);
+            // P2-3：普通成员禁止含路径分隔符的 path= —— 同事目录名的 200/404 差异是目录名枚举预言机，直接 403。
+            if (!fullPaths && (reqPath.Contains('/') || reqPath.Contains('\\')))
+            {
+                libs.FirstOrDefault().Index?.RecordAudit(ip, dec.AuditName, "/api/tables", 403);
+                return Results.Json(new { error = "普通成员仅支持纯文件名或 doc_ref 取表，不开放目录路径" }, statusCode: 403);
+            }
+
+            var (found, hitIdx, resolvedRel) = FindTables(libs, reqPath, dec.IsOwner, dec.IsAdmin, legacyPath: libFilter.Length == 0);
 
             if (found is null)
             {
@@ -578,9 +603,11 @@ public static class LibraryServerBuilder
             hitIdx?.RecordAudit(ip, dec.AuditName, "/api/tables", 200, count: found.Count);
             return Results.Json(new
             {
-                // 普通成员按 path 取表（旧客户端兼容）时也只回纯文件名与句柄
-                doc_ref = LibraryIndex.MakeDocRef(reqPath),
-                path = fullPaths ? reqPath : PeerAuthService.PureFileName(reqPath),
+                // P2-3：doc_ref 用实际命中库的独立密钥按「解析出的真实库内路径」计算，
+                // 不再拿入参纯文件名算假句柄（同一节点多库同名时假句柄会取错库）。
+                // path 回显保持旧契约：普通成员只回他请求的纯文件名（老客户端兼容），本人/管理员回解析出的完整路径
+                doc_ref = hitIdx is not null && !string.IsNullOrEmpty(resolvedRel) ? hitIdx.MakeDocRef(resolvedRel) : "",
+                path = fullPaths ? (resolvedRel ?? reqPath) : PeerAuthService.PureFileName(reqPath),
                 count = found.Count,
                 tables = found.Select(t => new
                 {
@@ -762,7 +789,13 @@ public static class LibraryServerBuilder
                 var localLibs = GetAuthorizedLocalLibraries(ctx, libraryId);
                 if (docRef.Length > 0)
                 {
-                    var resolvedLocal = ResolveDocRefToPath(localLibs, docRef, out var refIndex);
+                    var (resolvedLocal, refIndex, refMatches) = ResolveDocRefToPath(localLibs, docRef);
+                    // P2-1：未带 &lib= 且多库同时命中同一句柄 → 明确 409 歧义，绝不静默拿第一座库的表
+                    if (refMatches > 1 && string.IsNullOrEmpty(libraryId))
+                    {
+                        RecordTablesAudit(0);
+                        return Results.Json(new { error = "doc_ref 在多座库同时命中（歧义）：请带 &lib=<库 id 或库名> 指定库" }, statusCode: 409);
+                    }
                     var refTables = resolvedLocal is null ? null : refIndex!.ExtractTables(resolvedLocal, includeWithdrawn: dec.IsOwner);
                     RecordTablesAudit(refTables?.Count ?? 0);
                     return refTables is null
@@ -775,14 +808,21 @@ public static class LibraryServerBuilder
                             tables = refTables
                         });
                 }
-                var (tables, _) = FindTables(localLibs, docPath, dec.IsOwner, legacyPath: libraryId.Length == 0);
+                // P2-3：普通成员同样禁止含路径分隔符的 path=（与 /api/tables 同口径）
+                if (!fullPaths && (docPath.Contains('/') || docPath.Contains('\\')))
+                {
+                    RecordTablesAudit(0);
+                    return Results.Json(new { error = "普通成员仅支持纯文件名或 doc_ref 取表，不开放目录路径" }, statusCode: 403);
+                }
+                var (tables, tablesIdx, resolvedRel) = FindTables(localLibs, docPath, dec.IsOwner, dec.IsAdmin, legacyPath: libraryId.Length == 0);
                 RecordTablesAudit(tables?.Count ?? 0);
                 return tables is null
                     ? Results.Json(new { error = "document not in this library" }, statusCode: 404)
                     : Results.Json(new
                     {
-                        doc_ref = LibraryIndex.MakeDocRef(docPath),
-                        path = fullPaths ? docPath : PeerAuthService.PureFileName(docPath),
+                        // P2-3：doc_ref 用实际命中库的独立密钥按解析出的真实路径算；path 回显保持旧契约
+                        doc_ref = tablesIdx is not null && !string.IsNullOrEmpty(resolvedRel) ? tablesIdx.MakeDocRef(resolvedRel) : "",
+                        path = fullPaths ? (resolvedRel ?? docPath) : PeerAuthService.PureFileName(docPath),
                         count = tables.Count,
                         tables
                     });
@@ -1017,9 +1057,9 @@ public static class LibraryServerBuilder
         selector.Equals(node.Key, StringComparison.OrdinalIgnoreCase) ||
         selector.TrimEnd('/').Equals(node.Url.TrimEnd('/'), StringComparison.OrdinalIgnoreCase);
 
-    internal static (List<TableBlockDto>? Tables, LibraryIndex? Index) FindTables(
+    internal static (List<TableBlockDto>? Tables, LibraryIndex? Index, string? ResolvedRelPath) FindTables(
         IReadOnlyList<(LibraryProfile Profile, LibraryIndex Index)> libraries,
-        string documentPath, bool isOwner, bool legacyPath)
+        string documentPath, bool isOwner, bool isAdmin, bool legacyPath)
     {
         foreach (var (profile, index) in libraries)
         {
@@ -1027,21 +1067,24 @@ public static class LibraryServerBuilder
             if (legacyPath && candidate.StartsWith(profile.Name + "/", StringComparison.OrdinalIgnoreCase))
                 candidate = candidate[(profile.Name.Length + 1)..];
             var tables = index.ExtractTables(candidate, includeWithdrawn: isOwner);
-            if (tables is not null) return (tables, index);
+            if (tables is not null) return (tables, index, candidate);
         }
 
-        // 【第五批·灰度兼容】混跑期兜底：新版库对普通成员的 /api/search 只回纯文件名 + doc_ref，
-        // 还没升级的老桌面端 / 老 query.py 拿不到 doc_ref，只能拿纯文件名来 /api/tables?path=<纯文件名>。
-        // 仅当：①按完整 rel_path 一律没命中（上面循环已全失败）；②reqPath 不含任何路径分隔符；
-        // ③调用方是普通成员（库主/管理员看得到目录，按完整路径取表，静默改按文件名猜反而会拿错文件）。
-        // 命中要求全部已授权库内只有 1 篇同名文档，多目录同名歧义一律不猜（保持 404，引导用 doc_ref）。
-        if (isOwner) return (null, null);
+        // 【第五批·灰度兼容 → v1.3.1 P2-3 收紧】混跑期兜底：老桌面端 / 老 query.py 拿不到 doc_ref，
+        // 只能拿纯文件名来 /api/tables?path=<纯文件名>。启用条件收紧为「普通成员（!isOwner && !isAdmin）」——
+        // 库主/管理员看得到目录，按完整路径取表，静默改按文件名猜反而会拿错文件。
+        // 且在调 PureFileName 之前先检查原始 documentPath 不含任何路径分隔符：带目录的探测一律不猜。
+        // 命中要求全部已授权库内只有 1 篇同名文档，多目录同名歧义一律不猜（保持 404，引导用 doc_ref），
+        // 命中时同时返回实际命中的 resolvedRelPath，让上层用命中库的独立密钥算真 doc_ref。
+        if (isOwner || isAdmin) return (null, null, null);
+        if (documentPath.Contains('/') || documentPath.Contains('\\')) return (null, null, null);
         var pureName = PeerAuthService.PureFileName(documentPath);
-        if (pureName.Length == 0) return (null, null);
-        if (pureName.Contains('/') || pureName.Contains('\\')) return (null, null);
+        if (pureName.Length == 0) return (null, null, null);
+        if (pureName.Contains('/') || pureName.Contains('\\')) return (null, null, null);
 
         List<TableBlockDto>? uniqueTables = null;
         LibraryIndex? uniqueIndex = null;
+        string? uniqueRelPath = null;
         int matches = 0;
         foreach (var (_, index) in libraries)
         {
@@ -1050,12 +1093,13 @@ public static class LibraryServerBuilder
                 var tables = index.ExtractTables(rel, includeWithdrawn: isOwner);
                 if (tables is null) continue;
                 matches++;
-                if (matches > 1) return (null, null);   // 同名歧义：不猜，交给 doc_ref
+                if (matches > 1) return (null, null, null);   // 同名歧义：不猜，交给 doc_ref
                 uniqueTables = tables;
                 uniqueIndex = index;
+                uniqueRelPath = rel;
             }
         }
-        return matches == 1 ? (uniqueTables, uniqueIndex) : (null, null);
+        return matches == 1 ? (uniqueTables, uniqueIndex, uniqueRelPath) : (null, null, null);
     }
 
     /// <summary>
@@ -1121,25 +1165,30 @@ public static class LibraryServerBuilder
     /// <summary>
     /// 第二批 P1-9：把不透明 doc_ref 反查成库内相对路径。只在本机库内反查（句柄里没有任何目录信息，
     /// 由哈希匹配出来），绝不拿调用方给的文件名去拼接目录猜路径。
+    /// v1.3.1 P2-1：同时返回命中库数 Matches —— 未带 &lib= 且多库同时命中时上层必须 409 明确歧义，
+    /// 绝不静默返回第一座库的表格。
     /// </summary>
-    internal static string? ResolveDocRefToPath(
+    internal static (string? RelPath, LibraryIndex? HitIndex, int Matches) ResolveDocRefToPath(
         IReadOnlyList<(LibraryProfile Profile, LibraryIndex Index)> libraries,
-        string docRef,
-        out LibraryIndex? hitIndex)
+        string docRef)
     {
-        hitIndex = null;
         var wanted = (docRef ?? "").Trim().ToLowerInvariant();
-        if (wanted.Length == 0) return null;
+        if (wanted.Length == 0) return (null, null, 0);
+        string? firstRel = null;
+        LibraryIndex? firstIndex = null;
+        int matches = 0;
         foreach (var (_, index) in libraries)
         {
             var rel = index.ResolveDocRef(wanted);
-            if (rel is not null)
+            if (rel is null) continue;
+            matches++;
+            if (firstRel is null)
             {
-                hitIndex = index;
-                return rel;
+                firstRel = rel;
+                firstIndex = index;
             }
         }
-        return null;
+        return matches > 0 ? (firstRel, firstIndex, matches) : (null, null, 0);
     }
 
     /// <summary>
@@ -1169,13 +1218,14 @@ public static class LibraryServerBuilder
         var safeEvents = new List<AuditEventDto>(events.Count);
         foreach (var ev in events)
         {
-            if (canShowDetail(ev))
+            // v1.3.1 P1-9a：普通用户视角下无法展示详情的事件直接跳过，
+            // 不再生成 Name = "已保护隐私" 的脱敏占位行（列表/计数已由 SQL 级 RequireOwnScope 严格限定）。
+            if (!canShowDetail(ev))
             {
-                safeEvents.Add(ev);
+                masked++;
                 continue;
             }
-            masked++;
-            safeEvents.Add(ev with { Name = "已保护隐私", Ip = "", Query = "", Dir = "", Scope = "" });
+            safeEvents.Add(ev);
         }
 
         var payload = new Dictionary<string, object?>
@@ -1197,11 +1247,13 @@ public static class LibraryServerBuilder
         return payload;
     }
 
-    /// <summary>scope 是否点名了本机的某个库（= 调用方明确只搜这个库）。</summary>
+    /// <summary>scope 是否点名了本机的某个库（= 调用方明确只搜这个库）。v1.3.1 P1-9b：库主姓名同样算点名。</summary>
     private static bool IsScopeTargetingMyLibrary(LanDocRuntimeHost host, string? scope)
     {
         var s = (scope ?? "").Trim();
         if (s.Length == 0) return false;
+        if (!string.IsNullOrWhiteSpace(host.Config.OwnerName) &&
+            host.Config.OwnerName.Trim().Equals(s, StringComparison.OrdinalIgnoreCase)) return true;
         foreach (var (profile, _, _) in host.Coordinator.GetAllLibraryStates())
         {
             if (profile.Id.Equals(s, StringComparison.OrdinalIgnoreCase)) return true;
@@ -1794,6 +1846,9 @@ public static class LibraryServerBuilder
 
             if (patch is null) return Results.Json(new { error = "设置为空。" }, statusCode: 400);
 
+            List<string> warnings;
+            WorkspaceConfig applied;
+            bool restartHub;
             await host.SettingsLock.WaitAsync(ctx.RequestAborted);
             try
             {
@@ -1833,7 +1888,7 @@ public static class LibraryServerBuilder
                     return Results.Json(new { error = "工作区设置无法写入，请检查配置目录的权限与可用空间。" }, statusCode: 500);
                 }
 
-                var warnings = new List<string>();
+                warnings = new List<string>();
                 if (patch.Autostart is { } autostart && host.SetAutostartEnabled is { } setAutostart)
                 {
                     try
@@ -1847,23 +1902,26 @@ public static class LibraryServerBuilder
 
                 host.Fence.RefreshNow();
                 host.Coordinator.ReloadLibraries();
-                // P1-17：中心监听的（重）启动必须在这一处【同步等待】完成。
-                // 此前有个 fire-and-forget 的 `_ = host.EnsureHubStateAsync(..., ctx.RequestAborted)`，
-                // 而下面只在「改了开关/端口」时才 await——只更正证书路径/口令时，
-                // 请求早就返回了、重启还在后台跑，host.HubError 永远是空的，前端于是拿到「保存成功、无警告」，
-                // 而中心其实没起来。同时用 CancellationToken.None：客户端断开不该把重启做一半。
-                if (cfg.EnableHubServer || patch.EnableHubServer.HasValue || patch.HubPort.HasValue ||
-                    patch.HubCertPath is not null || patch.HubCertPassword is not null)
-                    await host.EnsureHubStateAsync(cfg.EnableHubServer, cfg.HubPort, CancellationToken.None);
-                if (!string.IsNullOrWhiteSpace(host.HubError)) warnings.Add(host.HubError);
-                _ = host.Federation.SendHeartbeatOnceAsync();
-
-                return Results.Json(new { ok = true, fence = host.Fence.Current, warnings });
+                // P1-17：是否需要（重）启中心在本处只做判定；真正同步等待收敛移到 SettingsLock 之外（下方）。
+                restartHub = cfg.EnableHubServer || patch.EnableHubServer.HasValue || patch.HubPort.HasValue ||
+                             patch.HubCertPath is not null || patch.HubCertPassword is not null;
+                applied = cfg;
             }
             finally
             {
                 host.SettingsLock.Release();
             }
+
+            // v1.3.1 P1-6：中心监听的（重）启动必须在 SettingsLock 之外同步等待。
+            // 此前 EnsureHubStateAsync（停旧监听、起新监听，最坏 10～20 秒）在锁内 await：
+            // 同链路上任何再入设置的调用都会被自锁，还形成 SettingsLock ↔ _hubLock 锁序反转。
+            // 配置已落盘、库已重载，这里锁外等中心状态收敛；客户端断开也不该把重启做一半（CancellationToken.None）。
+            if (restartHub)
+                await host.EnsureHubStateAsync(applied.EnableHubServer, applied.HubPort, CancellationToken.None);
+            if (!string.IsNullOrWhiteSpace(host.HubError)) warnings.Add(host.HubError);
+            _ = host.Federation.SendHeartbeatOnceAsync();
+
+            return Results.Json(new { ok = true, fence = host.Fence.Current, warnings });
         });
 
         // ---------------- 已废弃：手动指定同事授权接口（统一收敛为中心花名册「部门共享」） ----------------
@@ -2007,14 +2065,19 @@ public static class LibraryServerBuilder
                 });
             }
 
-            // P2-8：非管理员（普通成员）**带 visitor / q 条件查询时**，把「只匹配点名我自己库」这层限制
+            // P2-8：非管理员（普通成员）带 visitor / q 条件查询时，把「只匹配点名我自己库」这层限制
             // 下推到 SQL。以前是「先泛搜、再把越权行脱敏」，但 totalCount 仍然反映了带条件的命中数 ——
             // 拿 visitor / q 当探针逐字节试（张三搜过…？张三搜过四…？），就能靠计数的变化反推出别人搜了什么。
-            // 不带这两个条件时保持原有行为（泛搜行照旧脱敏后展示，库主仍能看到「有人来过」）。
-            var probeQuery = !includeDenied &&
-                (!string.IsNullOrWhiteSpace(filter.Visitor) || !string.IsNullOrWhiteSpace(filter.QueryText));
+            // v1.3.1 P1-9a：这层 SQL 过滤对普通成员改为【无条件】（不再以带 visitor/q 为前提）。
+            // 此前不带条件时仍按泛搜取数、再在出口把泛搜行脱敏成「已保护隐私」占位行（totalCount 依然反映泛搜命中）；
+            // 现在普通成员看到的列表与 totalCount/recordedTotal 严格只含明确指定查自己库的记录，占位行彻底消失。
+            // OwnScopeTokens = 库 Id + 库名 + 库主姓名（多库聚合时 OwnerName 只归属第一座库：
+            // 联合审计行固定落在 GetAuthorizedLocalLibraries 的第一座库里，否则会重复计数）。
+            bool ownScopeOnly = !includeDenied;
             AuditQueryFilter ScopedFilter(string libId, string libName)
-                => probeQuery ? filter with { RequireOwnScope = true, OwnScopeTokens = [libId, libName] } : filter;
+                => ownScopeOnly
+                    ? filter with { RequireOwnScope = true, OwnScopeTokens = [libId, libName, host.Config.OwnerName ?? ""] }
+                    : filter;
 
             if (allStates.Count == 1)
             {
@@ -2043,9 +2106,12 @@ public static class LibraryServerBuilder
 
             foreach (var (profile, idx, _) in allStates)
             {
-                // P2-8：带 visitor / q 探针时，每库只统计/只返回点名这个库的记录（普通成员）
-                var libFilter = probeQuery
-                    ? perLibFilter with { RequireOwnScope = true, OwnScopeTokens = [profile.Id, profile.Name] }
+                // v1.3.1 P1-9a：每库都无条件 SQL 过滤到「点名这个库」的记录（普通成员）；
+                // OwnerName 令牌只给第一座库（联合审计行固定落在第一座库，避免多库重复计数）。
+                var ownTokens = new List<string> { profile.Id, profile.Name };
+                if (!string.IsNullOrWhiteSpace(host.Config.OwnerName)) ownTokens.Add(host.Config.OwnerName);
+                var libFilter = ownScopeOnly
+                    ? perLibFilter with { RequireOwnScope = true, OwnScopeTokens = ReferenceEquals(profile, allStates[0].Profile) ? ownTokens : [profile.Id, profile.Name] }
                     : perLibFilter;
                 AuditQueryResult? first = null;
                 int taken = 0;

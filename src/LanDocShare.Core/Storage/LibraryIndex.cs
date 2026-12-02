@@ -2893,20 +2893,54 @@ public sealed class LibraryIndex : IDisposable
     }
 
     // =====================================================================
-    // 不透明文档句柄 doc_ref（第二批 P1-9 / 目录分层）
+    // 不透明文档句柄 doc_ref（第二批 P1-9 / 目录分层；v1.3.1 P1-3 改为每库独立密钥的 HMAC）
     // 背景：普通成员查同事库时不许看到目录结构，但「同名文件在不同目录」靠纯文件名区分不了，
-    // 取表也必须有稳定的定位。所以对外只给 doc_ref = SHA256("docref|" + rel_path 小写)[..16]，
-    // 反查在本机完成：绝不把目录名、绝对路径回传给调用方。
+    // 取表也必须有稳定的定位。
+    // P1-3：旧实现 SHA256("docref|"+path) 是全局同构的 —— 同一节点上多座库里的同路径文档
+    // 会得到同一个 doc_ref，句柄会串库。现在改为 HMAC-SHA256(每库独立密钥, "docref|"+path)：
+    // 密钥持久化在每库自己的 landoc_meta.db（meta 表 doc_ref_secret），重启稳定、不同库天然不同。
     // =====================================================================
 
     public const string DocRefPrefix = "docref|";
     public const int DocRefLength = 16;
 
-    /// <summary>由库内相对路径推导不透明句柄（稳定、不可逆、不含目录信息）。</summary>
-    public static string MakeDocRef(string relPath)
+    private const string DocRefSecretMetaKey = "doc_ref_secret";
+    private string? _docRefSecret;
+    private readonly object _docRefSecretLock = new();
+
+    /// <summary>
+    /// 本库专属的 doc_ref 密钥（64 位十六进制 = 32 字节）。首次使用时生成并写入本库
+    /// landoc_meta.db 的 meta 表；已存在则直接复用 —— 重启稳定，且不同库天然不同、
+    /// 不可离线词典枚举。只读直连挂载写不进 meta 时退化为进程内易失密钥（doc_ref 随重启变化，功能可用）。
+    /// </summary>
+    internal string DocRefSecret
     {
-        var key = DocRefPrefix + (relPath ?? "").Replace('\\', '/').Trim().ToLowerInvariant();
-        return NodeIdentityStore.Sha256Hex(key)[..DocRefLength];
+        get
+        {
+            if (_docRefSecret is not null) return _docRefSecret;
+            lock (_docRefSecretLock)
+            {
+                if (_docRefSecret is not null) return _docRefSecret;
+                string stored = "";
+                try { stored = GetMeta(DocRefSecretMetaKey, "").Trim(); } catch { }
+                if (stored.Length != 64 || !stored.All(Uri.IsHexDigit))
+                {
+                    stored = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+                    try { SetMeta(DocRefSecretMetaKey, stored); } catch { }
+                }
+                _docRefSecret = stored;
+                return _docRefSecret;
+            }
+        }
+    }
+
+    /// <summary>由库内相对路径推导不透明句柄（稳定、不可逆、不含目录信息；每库独立密钥）。</summary>
+    public string MakeDocRef(string relPath)
+    {
+        var key = DocRefPrefix + NormalizeRelPath(relPath).ToLowerInvariant();
+        using var hmac = new System.Security.Cryptography.HMACSHA256(Encoding.UTF8.GetBytes(DocRefSecret));
+        var mac = hmac.ComputeHash(Encoding.UTF8.GetBytes(key));
+        return Convert.ToHexString(mac, 0, 8).ToLowerInvariant();   // 前 8 字节 = 16 位小写十六进制
     }
 
     private readonly object _docRefCacheLock = new();

@@ -97,6 +97,51 @@ public sealed class NodeIdentityStore
         return headers;
     }
 
+    /// <summary>
+    /// P1-1（v1.3.1）：中心代理委托签名。中心代 Skill 用户查同事库时，在主请求签名（v2，含 device/ts/nonce/target）
+    /// 之外，再用自身私钥对 <c>landoc-delegation|{device}|{ts}|{nonce}|{target}|{onBehalfB64}</c> 追加一道独立绑定签名。
+    /// 委托身份与主请求的 device/ts/nonce/target 绑死：中间人无法把委托头拆下来搬到别的请求重放，
+    /// 也无法只改委托 JSON 不改签名。
+    /// </summary>
+    /// <param name="device">主请求签名里的 X-LanDoc-Device。</param>
+    /// <param name="ts">主请求签名里的 X-LanDoc-Ts。</param>
+    /// <param name="nonce">主请求签名里的 X-LanDoc-Nonce（必须非空，委托只认 v2 请求）。</param>
+    /// <param name="target">主请求签名里的 X-LanDoc-Target（host:port）。</param>
+    /// <param name="onBehalfBase64">委托身份 JSON（{"user":"张三","role":"Member"}）的 Base64。</param>
+    public Dictionary<string, string> SignDelegationHeaders(
+        string device, string ts, string nonce, string target, string onBehalfBase64)
+    {
+        var canonical = $"landoc-delegation|{(device ?? "").Trim()}|{(ts ?? "").Trim()}|{(nonce ?? "").Trim()}|{(target ?? "").Trim().ToLowerInvariant()}|{onBehalfBase64}";
+        using var ecdsa = ECDsa.Create();
+        ecdsa.ImportFromPem(PrivateKeyPem);
+        var sig = ecdsa.SignData(Encoding.UTF8.GetBytes(canonical), HashAlgorithmName.SHA256);
+        return new Dictionary<string, string>
+        {
+            ["X-LanDoc-On-Behalf-Of"] = onBehalfBase64,
+            ["X-LanDoc-On-Behalf-Sig"] = Convert.ToBase64String(sig)
+        };
+    }
+
+    /// <summary>P1-1：库端校验中心委托签名（与 <see cref="SignDelegationHeaders"/> 配对）。</summary>
+    public static bool VerifyDelegationSignature(
+        string publicKeyPem, string? device, string? ts, string? nonce, string? target,
+        string onBehalfBase64, string? signatureBase64)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(signatureBase64) || signatureBase64.Any(char.IsWhiteSpace)) return false;
+            if (string.IsNullOrWhiteSpace(nonce)) return false;   // 委托只认 v2 主签名
+            var canonical = $"landoc-delegation|{(device ?? "").Trim()}|{(ts ?? "").Trim()}|{nonce.Trim()}|{(target ?? "").Trim().ToLowerInvariant()}|{onBehalfBase64}";
+            using var ecdsa = ECDsa.Create();
+            ecdsa.ImportFromPem(publicKeyPem);
+            return ecdsa.VerifyData(Encoding.UTF8.GetBytes(canonical), Convert.FromBase64String(signatureBase64), HashAlgorithmName.SHA256);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static readonly ConcurrentDictionary<string, long> _seenRequests = new();
 
     /// <summary>
@@ -1114,6 +1159,9 @@ public sealed class PeerAuthService
         return (true, $"已成功将当前设备绑定至「{peer.Name}」，在单位内网有线/办公 Wi-Fi 下均可直接访问", browserToken);
     }
 
+    /// <param name="replayGuard">false = 同一身份已在本请求基座鉴权中消耗过 (设备, nonce)，
+    /// 每库复授权时只重新完整验签、不再重复消耗（v1.3.1 P1-1：多库节点/中心委托链路必修）；
+    /// 跨请求的重放仍被基座调用拦住。</param>
     public AuthDecision Authorize(
         string remoteIp,
         string httpMethod,
@@ -1122,7 +1170,8 @@ public sealed class PeerAuthService
         string? localAdminHeader,
         IReadOnlyDictionary<string, string>? headers,
         string? browserCookieToken,
-        LibraryProfile? targetLibrary = null)
+        LibraryProfile? targetLibrary = null,
+        bool replayGuard = true)
     {
         var cfg = _getConfig();
         var ip = NetworkUtils.NormalizeIp(remoteIp);
@@ -1165,6 +1214,16 @@ public sealed class PeerAuthService
         // 3) 来源 IP 必须落在单位允许的内网有线/办公 Wi-Fi 网段内
         if (!NetworkUtils.IpMatchesCidrs(ip, cfg.Fence.AllowedIntranetCidrs))
             return Deny(403, "cidr not allowed");
+
+        // P1-1（v1.3.1）：中心代理委托。中心代 Skill 用户查本库时带 X-LanDoc-On-Behalf-Of / -Sig。
+        // 仅当「请求签名者公钥 ∈ 本机受信中心公钥 ∧ 委托签名验签通过」才按委托人覆盖审计姓名：
+        // 同事库严格按普通成员对待（IsOwner=false；IsAdmin 仅当委托角色为管理员），
+        // 点名查询的审计记录真实查询人，而不是中心自己的身份。验不过 → 返回 null 回落原有分支。
+        if (headers is not null &&
+            headers.TryGetValue("X-LanDoc-On-Behalf-Of", out var onBehalfB64) &&
+            !string.IsNullOrWhiteSpace(onBehalfB64) &&
+            TryAuthorizeHubDelegation(httpMethod, pathAndQuery, headers, onBehalfB64, cfg, replayGuard) is { } delegated)
+            return delegated;
 
         // 4) 部门共享（中心花名册全员，含各下属专业所）：严格按中心签名花名册放行，未在名单内的 IP 一律拦截
         var peers = _getDepartmentPeers() ?? [];
@@ -1213,8 +1272,9 @@ public sealed class PeerAuthService
                     if (!string.IsNullOrWhiteSpace(nonce) && !IsSignatureTargetSelf(declaredTarget))
                         return Deny(401, "signature target mismatch");
 
+                    // v1.3.1 P1-1：签名验证永远完整执行；只有基座调用（replayGuard=true）才消耗重放缓存。
                     // 重放保护：v2 请求按 (设备, nonce) 去重；旧格式按低 S 规范化签名去重（P0-2）
-                    if (!NodeIdentityStore.TryConsumeSeenRequest(devId, sig, nonce: nonce))
+                    if (replayGuard && !NodeIdentityStore.TryConsumeSeenRequest(devId, sig, nonce: nonce))
                         return Deny(401, "replay detected");
 
                     bound.LastIp = ip;
@@ -1254,6 +1314,79 @@ public sealed class PeerAuthService
         }
 
         return Deny(401, "ip not registered");
+    }
+
+    /// <summary>
+    /// P1-1：校验中心代理委托头。全部验证通过才返回按委托人覆盖的 AuthDecision
+    /// （AuditName=委托人、IsOwner=false、IsAdmin 按委托角色），否则返回 null ——
+    /// 由中心设备自己既有的固定 IP / 设备签名等身份走原有判定，委托头绝不放大权限。
+    /// </summary>
+    private AuthDecision? TryAuthorizeHubDelegation(
+        string httpMethod,
+        string pathAndQuery,
+        IReadOnlyDictionary<string, string> headers,
+        string onBehalfB64,
+        WorkspaceConfig cfg,
+        bool replayGuard)
+    {
+        // 本机受信中心公钥集合：钉死的中心公钥 + 显式登记的可信对端中心公钥
+        var trusted = new List<string>();
+        if (!string.IsNullOrWhiteSpace(cfg.Fence.PinnedHubPublicKeyPem))
+            trusted.Add(cfg.Fence.PinnedHubPublicKeyPem.Trim());
+        if (cfg.TrustedPeerHubPublicKeys is { Count: > 0 })
+            trusted.AddRange(cfg.TrustedPeerHubPublicKeys.Where(k => !string.IsNullOrWhiteSpace(k)).Select(k => k.Trim()));
+        if (trusted.Count == 0) return null;
+
+        headers.TryGetValue("X-LanDoc-Device", out var devId);
+        headers.TryGetValue("X-LanDoc-Ts", out var ts);
+        headers.TryGetValue("X-LanDoc-Sig", out var sig);
+        headers.TryGetValue("X-LanDoc-Nonce", out var nonce);
+        headers.TryGetValue("X-LanDoc-Target", out var declaredTarget);
+        headers.TryGetValue("X-LanDoc-PubKey", out var pubKeyB64);
+        headers.TryGetValue("X-LanDoc-On-Behalf-Sig", out var delegSig);
+        if (string.IsNullOrWhiteSpace(devId) || string.IsNullOrWhiteSpace(ts) || string.IsNullOrWhiteSpace(sig) ||
+            string.IsNullOrWhiteSpace(nonce) || string.IsNullOrWhiteSpace(pubKeyB64) || string.IsNullOrWhiteSpace(delegSig))
+            return null;
+
+        string pubKeyPem;
+        try { pubKeyPem = Encoding.UTF8.GetString(Convert.FromBase64String(pubKeyB64.Trim())).Trim(); }
+        catch { return null; }
+        // 请求签名者公钥必须就是本机受信的中心公钥（否则随便谁都能伪造委托）
+        if (!trusted.Any(k => k.Equals(pubKeyPem, StringComparison.Ordinal))) return null;
+
+        // 主请求签名必须以该公钥验签通过，且目标绑定本机
+        if (!NodeIdentityStore.VerifyRequestSignature(pubKeyPem, httpMethod, pathAndQuery, devId, ts, sig,
+                nonce: nonce, targetHost: declaredTarget))
+            return null;
+        if (!IsSignatureTargetSelf(declaredTarget)) return null;
+        // 委托绑定签名：与主请求的 device/ts/nonce/target 绑死，防中间人篡改委托 JSON
+        if (!NodeIdentityStore.VerifyDelegationSignature(pubKeyPem, devId, ts, nonce, declaredTarget, onBehalfB64.Trim(), delegSig))
+            return null;
+
+        // 委托身份 JSON：{"user":"张三","role":"Member"}（纯 Skill 中心代理一律 Member）
+        string delegatedUser;
+        var delegatedRole = UserRole.Member;
+        try
+        {
+            var json = Encoding.UTF8.GetString(Convert.FromBase64String(onBehalfB64.Trim()));
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            delegatedUser = ((doc.RootElement.TryGetProperty("user", out var u) ? u.GetString() : null) ?? "").Trim();
+            if (doc.RootElement.TryGetProperty("role", out var r) &&
+                Enum.TryParse<UserRole>(r.GetString(), ignoreCase: true, out var parsed))
+                delegatedRole = parsed;
+        }
+        catch
+        {
+            return null;
+        }
+        if (delegatedUser.Length == 0 || delegatedUser.Length > 80) return null;
+
+        // v1.3.1 P1-1：签名验证永远完整执行；只有基座调用（replayGuard=true）才消耗重放缓存
+        if (replayGuard && !NodeIdentityStore.TryConsumeSeenRequest(devId, sig, nonce: nonce))
+            return new AuthDecision(false, 401, "replay detected", delegatedUser, false, "Denied");
+
+        return new AuthDecision(true, 200, "", delegatedUser, false, "HubDelegated",
+            IsAdmin: delegatedRole is UserRole.Admin or UserRole.SuperAdmin);
     }
 
     /// <summary>

@@ -114,12 +114,31 @@ def save_config_patch(patch: dict) -> Path:
     return path
 
 
+def _registry_url_problem(url: str) -> str:
+    """P2-6：登记中心地址白名单（http/https + 主机非空）。返回空串表示没问题。"""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "登记中心地址无法解析"
+    if parts.scheme not in ("http", "https"):
+        return "登记中心地址协议只允许 http/https（当前：%s）" % (parts.scheme or "空")
+    if not (parts.hostname or "").strip():
+        return "登记中心地址缺少主机"
+    return ""
+
+
 def registry_url(cfg: dict | None = None) -> str:
     cfg = cfg if cfg is not None else load_config()
     value = os.environ.get("LANLIB_REGISTRY") or cfg.get("registry") or DEFAULT_REGISTRY
     value = str(value).rstrip("/")
     if not value:
         return ""
+    # P2-6：中心地址只接受 http/https 且主机非空。ftp://、「host:port 忘写 scheme」之类的
+    # 配置直接报错退出——绝不带着一个会被拼出意外请求的地址去发查询词与姓名。
+    problem = _registry_url_problem(value)
+    if problem:
+        print(f"{problem}（LANLIB_REGISTRY / config.json 的 registry）：{value}", file=sys.stderr)
+        raise SystemExit(2)
     # 复审第十轮 E-4：中心已是 HTTPS（v1.2.0 起），仍配明文 http:// 时查询词与姓名在网内裸奔——只警告，不替用户改配置
     if value.lower().startswith("http://") and not _PLAIN_HTTP_WARNED:
         _PLAIN_HTTP_WARNED.append(True)
@@ -149,9 +168,14 @@ def _ssl_context(url: str = ""):
     # 各知识库节点按自身地址访问，走系统默认校验——以前把中心指纹套在每个 https 请求上，
     # 用独立证书的知识库永远连不上。老 config.json 没有这个字段，同样按 hub 处理（这才是原意）。
     if (cfg.get("pin_scope") or "hub").strip().lower() == "hub":
-        hub_host = (urllib.parse.urlsplit(registry_url(cfg)).hostname or "").lower()
-        url_host = (urllib.parse.urlsplit(url).hostname or "").lower()
-        if url_host and hub_host and url_host != hub_host:
+        # P2-6：按 (hostname, port) 比对，不再只比主机名——同一主机的其它端口可能是
+        # 另一个服务（比如各知识库节点），不该套用中心的证书指纹。
+        try:
+            hub_hp = _host_port(registry_url(cfg))
+            url_hp = _host_port(url)
+        except (ValueError, TypeError):
+            hub_hp = url_hp = ("", 0)
+        if url_hp[0] and hub_hp[0] and url_hp != hub_hp:
             return None
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
@@ -183,15 +207,37 @@ def _ssl_context(url: str = ""):
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024   # 一个检索响应远用不到 4 MB；对端无限吐数据时不能把内存吃光
 
 
+def _host_port(url: str) -> tuple[str, int]:
+    """P2-6：取 (主机名小写, 有效端口)——端口缺省时按 scheme 默认值（http=80 / https=443）补齐。
+
+    端口写法非法时 urlsplit.port 会抛 ValueError，由调用方负责捕获。
+    """
+    parts = urllib.parse.urlsplit(str(url or ""))
+    host = (parts.hostname or "").strip().lower().strip("[]")
+    port = parts.port
+    if port is None:
+        port = 443 if parts.scheme == "https" else 80
+    return host, int(port)
+
+
 class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
-    """复审第十轮 E-4：只允许同主机、同协议（或 http→https）的重定向——中心/库把请求引到别的主机时，查询词与姓名会被带过去。"""
+    """复审第十轮 E-4 / P2-6：重定向只允许同 (主机, 端口)、同协议（或 http→https）升级；
+    带 X-LanDoc-Admin / X-LanDoc-Skill-Token 的请求**一律不跟随** 3xx——令牌跟着重定向走会被带到别处。"""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, D401
+        # P2-6：带令牌头的请求禁止自动重定向。返回 None 时 urllib 会把该 3xx 响应原样
+        # 以 HTTPError 抛给调用方（不发起对新地址的请求），所有调用方都已按 HTTP 错误处理。
+        sent = {k.lower() for k in {**getattr(req, "unredirected_hdrs", {}), **getattr(req, "headers", {})}}
+        if ADMIN_TOKEN_HEADER.lower() in sent or SKILL_TOKEN_HEADER.lower() in sent:
+            return None
         old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
-        same_host = (old.hostname or "").lower() == (new.hostname or "").lower()
+        try:
+            same_origin = _host_port(req.full_url) == _host_port(newurl)
+        except (ValueError, TypeError):
+            raise urllib.error.URLError("重定向地址无法解析：" + newurl)
         scheme_ok = new.scheme in ("http", "https") and (new.scheme == "https" or new.scheme == old.scheme)
-        if not same_host or not scheme_ok:
-            raise urllib.error.URLError("拒绝跨主机/降级重定向：" + newurl)
+        if not same_origin or not scheme_ok:
+            raise urllib.error.URLError("拒绝跨主机/跨端口/降级重定向：" + newurl)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -206,6 +252,25 @@ def _make_opener(ctx=None) -> urllib.request.OpenerDirector:
     if ctx is not None:
         handlers.append(urllib.request.HTTPSHandler(context=ctx))
     return urllib.request.build_opener(*handlers)
+
+
+def _abort_on_ssl_error(exc: BaseException) -> None:
+    """P2-6：识别「SSL 证书校验失败」并立即报错退出（非 0），绝不静默降级。
+
+    要拦两类：裸 ssl.SSLError，以及 reason 为 ssl.SSLError 的 urllib.error.URLError。
+    证书对不上往往意味着有人在中间冒充中心/库；此时把查询词与姓名发往「降级后的
+    24h 缓存名单或旧直连地址」等于把身份送给冒充者，所以宁可终止也不降级。
+    调用方必须把本函数放在 except 的**最前面**（在任何「失败降级到缓存」之前）。
+    """
+    reason = getattr(exc, "reason", None)
+    if not (isinstance(exc, ssl.SSLError) or isinstance(reason, ssl.SSLError)):
+        return
+    print(
+        f"与登记中心/库的 HTTPS 连接证书校验失败（{_clean(str(reason or exc), 160)}）。"
+        "为防中间人窃听查询词与姓名，本次拒绝降级到缓存/旧直连模式，直接终止。",
+        file=sys.stderr,
+    )
+    raise SystemExit(5)
 
 
 def _get_json(url: str, timeout: float = TIMEOUT, headers: dict | None = None) -> dict:
@@ -268,8 +333,13 @@ def fetch_libraries(name: str = "") -> tuple[list[dict], str]:
         payload["_fetched_at"] = time.time()
         cache_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         return libraries, "registry"
-    except (OSError, ValueError, urllib.error.URLError):
-        pass  # 中心不可达 → 用缓存
+    except Exception as exc:  # noqa: BLE001
+        # P2-6：证书类失败要在任何「失败降级到缓存」逻辑之前拦截——
+        # 静默落回 24h 缓存等于把查询词导向一份可能被投毒的名单。
+        _abort_on_ssl_error(exc)
+        if not isinstance(exc, (OSError, ValueError, urllib.error.URLError)):
+            raise
+        pass  # 中心不可达 → 用缓存（原行为不变）
     try:
         cached = json.loads(cache_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -344,6 +414,14 @@ def _read_json_file(path: Path) -> dict:
         return {}
 
 
+def _int_or_zero(value) -> int:
+    """宽松转 int；转不了给 0（P1-5b 的 pid 核对用，0 表示「没有/不可信」）。"""
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return 0
+
+
 def _port_from_url(value) -> int:
     try:
         parsed = urllib.parse.urlsplit(str(value or ""))
@@ -400,8 +478,43 @@ def local_node(with_secret: bool = True) -> dict:
     return node
 
 
-def local_available() -> bool:
-    return bool(local_node(with_secret=True))
+def _local_installed() -> bool:
+    """本机装过 LanDocShare 吗？身份文件或就绪标记任一存在即算。
+
+    P1-5b 用它区分「装了但没在跑」（--scope self 要硬报错）与「压根没装」（纯 Skill，软提示）。
+    """
+    home = _lan_share_home()
+    return (home / "node_identity.json").exists() or (home / ".landoc-ready").exists()
+
+
+def local_available(timeout: float = 0.3) -> bool:
+    """本机桌面端是否**真的**在跑（P1-5b）。探活超时可注入（默认 0.3 秒），便于测试。
+
+    以前只看 `.landoc-ready` 文件在不在——那是上次启动留下的，程序崩了它照样在，
+    检索会打到死端口上静默失败。现在要求：
+      1) 本机身份齐全（node_identity.json → 管理令牌；端口来自 .landoc-ready / workspace.json）；
+      2) 对 http://127.0.0.1:<localPort>/api/health 做**无令牌** GET 探活（绝不带管理令牌出去），
+         返回 JSON 的 service 必须等于 "landoc"；
+      3) 就绪文件带 pid 且探活响应也带 pid 时两者必须一致（端口被别的进程占用时能识破）；
+         探活响应不带 pid（老版本桌面端）时无从核对，以「探活成功 + service==landoc」为准。
+    连接拒绝 / 超时 / 非 200 / JSON 解析失败 / service 不符 → False，调用方自动回退 hub 通道。
+    所有异常统一吞掉，探活绝不把整个脚本带崩。
+    """
+    node = local_node(with_secret=True)
+    if not node:
+        return False
+    try:
+        health = _get_json(f"http://127.0.0.1:{node['port']}/api/health", timeout=timeout)
+    except Exception:  # noqa: BLE001  URLError/TimeoutError/OSError/ValueError 一律按「不在跑」处理
+        return False
+    if not isinstance(health, dict) or str(health.get("service") or "") != "landoc":
+        return False
+    ready = _read_json_file(_lan_share_home() / ".landoc-ready")
+    ready_pid = _int_or_zero(ready.get("pid"))
+    health_pid = _int_or_zero(health.get("pid"))
+    if ready_pid and health_pid and ready_pid != health_pid:
+        return False
+    return True
 
 
 def local_libraries() -> list:
@@ -465,45 +578,66 @@ _SKILL_TOKEN_FILE = "skill_token.json"
 
 
 def _dpapi_protect(text: str) -> str | None:
-    """Windows 上用 DPAPI 加密（绑当前用户）。失败返回 None，由调用方退回明文文件。"""
-    if os.name != "nt":
-        return None
-    script = (
-        "Add-Type -AssemblyName System.Security;"
-        "$t=[Console]::In.ReadToEnd();"
-        "$b=[Text.Encoding]::UTF8.GetBytes($t);"
-        "$p=[Security.Cryptography.ProtectedData]::Protect($b,$null,'CurrentUser');"
-        "[Console]::Out.Write([Convert]::ToBase64String($p))"
-    )
-    try:
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            input=text, capture_output=True, text=True, timeout=15,
-        )
-        out = (proc.stdout or "").strip()
-        return out or None
-    except (OSError, subprocess.SubprocessError):
-        return None
+    """Windows 上用 DPAPI 加密（绑当前用户）。失败返回 None，由调用方退回明文文件。
 
-
-def _dpapi_unprotect(b64: str) -> str | None:
+    P2-5：中文原文（姓名「张三丰」等）直接过 stdin，会在 cp1252/GBK 控制台编码下崩
+    UnicodeEncodeError/UnicodeDecodeError。现在两侧只传**纯 ASCII 的 Base64**：
+    Python 编 UTF-8 → Base64 → stdin；PowerShell 解 Base64 → bytes → UTF8 解码 →
+    ProtectedData.Protect → 结果 bytes → Base64 → stdout（纯 ASCII）；Python 收后直接存。
+    脚本作为单个 argv 元素传给 powershell（不经 shell），单引号无需再转义。
+    """
     if os.name != "nt":
         return None
     script = (
         "Add-Type -AssemblyName System.Security;"
         "$t=[Console]::In.ReadToEnd().Trim();"
         "$b=[Convert]::FromBase64String($t);"
-        "$p=[Security.Cryptography.ProtectedData]::Unprotect($b,$null,'CurrentUser');"
-        "[Console]::Out.Write([Text.Encoding]::UTF8.GetString($p))"
+        "$s=[Text.Encoding]::UTF8.GetString($b);"
+        "$p=[Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($s),$null,'CurrentUser');"
+        "[Console]::Out.Write([Convert]::ToBase64String($p))"
     )
     try:
         proc = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            input=b64, capture_output=True, text=True, timeout=15,
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-Command", script],
+            input=base64.b64encode(text.encode("utf-8")).decode("ascii"),
+            capture_output=True, text=True, encoding="ascii", errors="strict", timeout=15,
         )
+        if proc.returncode != 0:
+            return None
         out = (proc.stdout or "").strip()
-        return out or None
-    except (OSError, subprocess.SubprocessError):
+        if not out or not out.isascii():  # P2-5：输出混进非 ASCII 一律视为失败，绝不外抛
+            return None
+        return out
+    except Exception:  # noqa: BLE001  P2-5：OSError/SubprocessError/UnicodeError 统一吞掉，绝不外抛
+        return None
+
+
+def _dpapi_unprotect(b64: str) -> str | None:
+    """读回 DPAPI 凭据（P2-5：与 _dpapi_protect 对称，全程纯 ASCII Base64）。"""
+    if os.name != "nt":
+        return None
+    script = (
+        "Add-Type -AssemblyName System.Security;"
+        "$t=[Console]::In.ReadToEnd().Trim();"
+        "$p=[Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($t),$null,'CurrentUser');"
+        "$s=[Text.Encoding]::UTF8.GetString($p);"
+        "[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($s)))"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-Command", script],
+            input=str(b64 or ""),
+            capture_output=True, text=True, encoding="ascii", errors="strict", timeout=15,
+        )
+        if proc.returncode != 0:
+            return None
+        out = (proc.stdout or "").strip()
+        if not out or not out.isascii():  # P2-5：输出混进非 ASCII 一律视为失败
+            return None
+        return base64.b64decode(out).decode("utf-8")
+    except Exception:  # noqa: BLE001  P2-5：统一吞掉（含 UnicodeError/BinasciiError）
         return None
 
 
@@ -512,18 +646,36 @@ def save_skill_token(token: str, username: str = "", department: str = "") -> Pa
     path = data_dir() / _SKILL_TOKEN_FILE
     payload = {"token": token.strip(), "username": username, "department": department,
                "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}
-    protected = _dpapi_protect(json.dumps(payload, ensure_ascii=False))
+    try:
+        protected = _dpapi_protect(json.dumps(payload, ensure_ascii=False))
+    except Exception:  # noqa: BLE001  P2-5：任何编码/子进程异常都不外抛
+        protected = None
     if protected:
         record = {"dpapi": protected}
     else:
         record = payload
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+        # P2-5：DPAPI 不可用（多半是控制台编码环境不兼容）时退回明文文件，要讲清楚后果
+        if os.name == "nt":
+            print(
+                "提示：DPAPI 凭据加密不可用（可能是编码环境不兼容），"
+                "本次以仅当前用户可读的明文文件兜底保存；重新 bind 重试将消耗一次性激活码。",
+                file=sys.stderr,
+            )
     try:
-        os.chmod(path, 0o600)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
     except OSError:
-        pass
+        # P2-5：整个保存都失败也不能崩——本次以未保存状态继续，重试要再花一枚激活码
+        print(
+            "凭据保存失败（磁盘不可写或编码环境不兼容），本次将以未保存状态继续；"
+            "重新 bind 重试将消耗一次性激活码。",
+            file=sys.stderr,
+        )
     return path
 
 
@@ -577,7 +729,10 @@ def hub_skill_available() -> bool:
     except urllib.error.HTTPError as exc:
         # 401 = 端点存在但本次身份没认出来（正常情况：还没 bind，或不在固定 IP 上）
         return exc.code in (200, 400, 401, 409, 429)
-    except (OSError, ValueError, urllib.error.URLError):
+    except Exception as exc:  # noqa: BLE001
+        _abort_on_ssl_error(exc)  # P2-6：证书失败绝不静默当「中心不支持新端点」
+        if not isinstance(exc, (OSError, ValueError, urllib.error.URLError)):
+            raise
         return False
 
 
@@ -598,7 +753,10 @@ def skill_whoami() -> dict | None:
             body.setdefault("_status", exc.code)
             return body
         return {"ok": False, "_status": exc.code}
-    except (OSError, ValueError, urllib.error.URLError):
+    except Exception as exc:  # noqa: BLE001
+        _abort_on_ssl_error(exc)  # P2-6：证书失败绝不静默降级 legacy 直连
+        if not isinstance(exc, (OSError, ValueError, urllib.error.URLError)):
+            raise
         return None
 
 
@@ -608,7 +766,10 @@ def hub_skill_libraries() -> list[dict]:
         return []
     try:
         payload = _get_json(url, timeout=5.0, headers=_skill_headers())
-    except (OSError, ValueError, urllib.error.URLError):
+    except Exception as exc:  # noqa: BLE001
+        _abort_on_ssl_error(exc)  # P2-6：证书失败立即报错退出，绝不静默变空名单
+        if not isinstance(exc, (OSError, ValueError, urllib.error.URLError)):
+            raise
         return []
     out = []
     for item in payload.get("libraries") or []:
@@ -636,7 +797,10 @@ def hub_skill_search(query: str, lib: str = "", ext: str = "", limit: int = PER_
         return []
     try:
         payload = _get_json(url, timeout=10.0, headers=_skill_headers())
-    except (OSError, ValueError, urllib.error.URLError):
+    except Exception as exc:  # noqa: BLE001
+        _abort_on_ssl_error(exc)  # P2-6：证书失败立即报错退出，绝不静默变 0 条
+        if not isinstance(exc, (OSError, ValueError, urllib.error.URLError)):
+            raise
         return []
     rows = []
     for item in payload.get("results") or []:
@@ -667,7 +831,10 @@ def hub_skill_tables(lib: str, doc_ref: str = "", path: str = "") -> dict:
     try:
         payload = _get_json(url, timeout=12.0, headers=_skill_headers())
         return payload if isinstance(payload, dict) else {}
-    except (OSError, ValueError, urllib.error.URLError):
+    except Exception as exc:  # noqa: BLE001
+        _abort_on_ssl_error(exc)  # P2-6：证书失败立即报错退出
+        if not isinstance(exc, (OSError, ValueError, urllib.error.URLError)):
+            raise
         return {}
 
 
@@ -764,13 +931,20 @@ class LatencyBook:
 
 
 # ---------------------------------------------------------------- 检索：本机回环通道
-def _local_federated_search(query: str, ext: str = "", strict: bool = False, limit: int = TAKE) -> dict:
-    """通过本机回环的 /api/v2/federated/search 检索（自动带本机身份与私有库）。"""
+def _local_federated_search(query: str, ext: str = "", strict: bool = False, limit: int = TAKE,
+                            owners: str = "") -> dict:
+    """通过本机回环的 /api/v2/federated/search 检索（自动带本机身份与私有库）。
+
+    P1-4：owners=（库主人名单，逗号分隔）由本机服务端做定向过滤——带 --lib 时
+    只向目标库转发查询词，不再「先广播全院、再在客户端丢弃别人的结果」。
+    """
     params = {
         "q": query,
         "ext": ext,
         "strict": "1" if strict else "0",
     }
+    if owners:
+        params["owners"] = owners
     try:
         payload = _local_get_json("/api/v2/federated/search?" + urllib.parse.urlencode(params), timeout=12.0)
     except (OSError, ValueError, urllib.error.URLError):
@@ -778,9 +952,15 @@ def _local_federated_search(query: str, ext: str = "", strict: bool = False, lim
     return payload if isinstance(payload, dict) else {}
 
 
-def _local_dir_search(query: str, sub_dir: str, ext: str = "", strict: bool = False, limit: int = TAKE) -> list[dict]:
-    """本机私有库的目录过滤检索（--dir 只对「我自己的库」生效，同事库不开放目录）。"""
-    params = {"q": query, "dir": sub_dir, "ext": ext, "limit": str(limit), "strict": "1" if strict else "0"}
+def _local_dir_search(query: str, sub_dir: str = "", ext: str = "", strict: bool = False,
+                      limit: int = TAKE, lib: str = "") -> list[dict]:
+    """本机私有库检索（--dir 子目录过滤；P1-4 起 --scope self 也只走这里，绝不 federated）。"""
+    params = {"q": query, "ext": ext, "limit": str(limit), "strict": "1" if strict else "0"}
+    if sub_dir:
+        params["dir"] = sub_dir
+    if lib:
+        # P1-4：点名时把目标作为 lib= 传给本机服务精准过滤（「精准查本机库」）
+        params["lib"] = lib
     try:
         payload = _local_get_json("/api/search?" + urllib.parse.urlencode(params), timeout=12.0)
     except (OSError, ValueError, urllib.error.URLError):
@@ -1302,12 +1482,18 @@ def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, 
         want_self = scope in ("all", "self")
         want_others = scope in ("all", "others")
 
-        if want_self and sub_dir:
-            rows = _local_dir_search(query, sub_dir, ext=ext, strict=strict, limit=per_lib * 2)
+        # P1-4：--scope self（无论是否带 --dir）只打本机 /api/search——
+        # 绝不走 /api/v2/federated/search：那会把查询词向全院同事的库广播，
+        # 「只看自己有没有」不值得付这个隐私代价。带 --lib 时按 lib= 精准过滤本机库。
+        if want_self and (scope == "self" or sub_dir):
+            rows = _local_dir_search(query, sub_dir, ext=ext, strict=strict, limit=per_lib * 2,
+                                     lib=lib_filter)
             found.append({"lib": {"name": local[0]["name"] if local else "本机", "local": True},
                           "ok": True, "error": "", "results": rows, "elapsed_ms": 0.0})
         elif want_self or want_others:
-            payload = _local_federated_search(query, ext=ext, strict=strict)
+            # P1-4：带 --lib 时把目标作为 owners= 传给本机服务，由它只向目标库转发查询词，
+            # 不再「先广播全院、再在客户端把别人的结果丢掉」（客户端过滤保留作兜底）。
+            payload = _local_federated_search(query, ext=ext, strict=strict, owners=lib_filter)
             all_rows = []
             for item in (payload.get("results") or []):
                 if not isinstance(item, dict):
@@ -1353,7 +1539,11 @@ def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, 
                      self_priority=load_config().get("self_priority"), group_self_first=True), found, source, libraries
 
     if channel == "hub":
-        if scope == "others":
+        # P1-4：原来条件写反了（if scope == "others" 直接空返回，--scope self 反而去查全院）。
+        # 纯 Skill 没有本机桌面端：--scope self 无本机库可查 → 打印提示后返回空结果集，
+        # 且**不向中心发任何查询请求**；--scope others 正常代理查全部同事共享库。
+        if scope == "self":
+            print("本机未检测到 LanDocShare 桌面端，--scope self 无本机库可查", file=sys.stderr)
             return [], [], source, []
         meta = skill_whoami() or {}
         libs = hub_skill_libraries()
@@ -1378,6 +1568,8 @@ def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, 
 
     # legacy：老中心 / 没有本机也没有新中心
     if scope == "self":
+        # P1-4：legacy 同样没有「本机库」概念，与 hub 通道一致：软提示 + 空结果
+        print("本机未检测到 LanDocShare 桌面端，--scope self 无本机库可查", file=sys.stderr)
         return [], [], "none", []
     libs, source = fetch_libraries(name)
     libraries = libs
@@ -1441,6 +1633,13 @@ def cmd_search(args) -> int:
     if sub_dir and channel != "local":
         print("--dir 需要本机 LanDocShare 在运行（本机私有库才看得到目录）。", file=sys.stderr)
         return 2
+    # P1-5b / P1-4：--scope self 的分通道语义——
+    #   本机在跑（channel==local）→ 只查本机 /api/search；
+    #   本机装了但探活不通 → **硬报错**退出（不再静默装作 0 条）；
+    #   压根没装（纯 Skill）→ hub/legacy 软提示 + 空结果（见 _collect_rows）。
+    if scope == "self" and channel != "local" and _local_installed():
+        print("本机 LanDocShare 桌面端未运行，请先启动桌面端", file=sys.stderr)
+        return 3
     if args.lib and not args.json and not getattr(args, "quiet_notice", False):
         print(
             "（点名查询：库主会看到是你的姓名和这次查询词；不带 --lib 的泛搜库主看不到查询人）",
@@ -1570,7 +1769,15 @@ def cmd_tables(args) -> int:
             payload = _tables_via_local("" if not lib_name or not is_own_lib else lib_name,
                                         doc_ref, doc_path, lib_key=lib_key)
         if not payload.get("tables") and channel == "hub":
-            payload = hub_skill_tables(lib_name, doc_ref=doc_ref, path=doc_path)
+            # P1-4：hub 通道把解析出的目标库 lib_id（lib_key）透传给 /api/v2/hub/skill/tables
+            # 的 lib= 参数——比按姓名匹配更精准；解析不到再退回按姓名（老中心兼容）。
+            lib_id = ""
+            for lib in hub_skill_libraries():
+                if lib_name and lib_name in (lib.get("name") or "", lib.get("lib_name") or "",
+                                             lib.get("lib_key") or ""):
+                    lib_id = str(lib.get("lib_key") or "")
+                    break
+            payload = hub_skill_tables(lib_id or lib_name, doc_ref=doc_ref, path=doc_path)
             label = f"{lib_name or '中心代理'}"
     else:
         libs, _ = fetch_libraries(personal_name())
@@ -1634,7 +1841,11 @@ def cmd_bind(args) -> int:
             pass
         print(f"绑定失败（HTTP {exc.code}）：{detail or '请向管理员确认激活码是否有效'}", file=sys.stderr)
         return 4
-    except (OSError, ValueError, urllib.error.URLError) as exc:
+    except Exception as exc:  # noqa: BLE001
+        # P2-6：证书类失败在通用网络失败之前拦截，立即非 0 报错退出
+        _abort_on_ssl_error(exc)
+        if not isinstance(exc, (OSError, ValueError, urllib.error.URLError)):
+            raise
         print(f"绑定失败：{exc.__class__.__name__}", file=sys.stderr)
         return 4
     token = str(payload.get("skillToken") or "").strip()
@@ -1664,8 +1875,11 @@ def cmd_whoami(args) -> int:
     print(f"当前身份：{current or '（未登记，查询时匿名）'}")
     print(f"文件：{path}")
     node = local_node(with_secret=False)
-    if node:
-        print(f"本机 LanDocShare：运行中（回环端口 {node['port']}）→ 检索走本机通道，可查本机私有库")
+    if local_available():
+        # P1-5b：whoami 也按「探活 + pid 核对」口径汇报，就绪文件残留不再谎报「运行中」
+        print(f"本机 LanDocShare：运行中（回环端口 {node['port'] if node else '?'}）→ 检索走本机通道，可查本机私有库")
+    elif _local_installed():
+        print("本机 LanDocShare：已安装但未在运行 → 检索走中心单跳代理（--scope self 会硬报错）")
     else:
         print("本机 LanDocShare：未检测到 → 检索走中心单跳代理（或老直连）")
     token = load_skill_token()

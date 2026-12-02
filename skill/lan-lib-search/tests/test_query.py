@@ -266,7 +266,11 @@ class ChannelSelectionTests(_TempHome):
 
     def test_local_channel_wins_when_lanocshare_is_running(self):
         self._write_local_identity()
-        with mock.patch.object(q, "skill_whoami", lambda: {"ok": True}):
+        # v1.3.1 P1-5b：local_available 现在还会探活回环 /api/health（原来只看文件）。
+        # 这里只测通道优先级，把探活 mock 成通过；探活本身由 test_v131_fixes.py 专测。
+        # （不 mock 的话会撞上本机真实桌面端：端口 8766 恰好是生产服务的端口）
+        with mock.patch.object(q, "local_available", lambda *a, **k: True), \
+                mock.patch.object(q, "skill_whoami", lambda: {"ok": True}):
             self.assertEqual("local", q.choose_channel())
 
     def test_hub_channel_when_cental_recognises_the_caller(self):

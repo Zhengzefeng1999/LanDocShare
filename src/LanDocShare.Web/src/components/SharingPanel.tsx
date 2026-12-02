@@ -1,11 +1,17 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Users,
   UserCog,
   Download,
   Globe,
   RefreshCw,
-  ShieldCheck
+  ShieldCheck,
+  BarChart3,
+  ChevronDown,
+  ChevronUp,
+  ArrowUpDown,
+  ArrowDown,
+  ArrowUp
 } from 'lucide-react';
 import { AdminDashboard, apiFetch, DiscoveredLib } from '../api';
 import { OrgUsersPanel } from './OrgUsersPanel';
@@ -18,7 +24,8 @@ interface Props {
 }
 
 export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, onJumpToSearchLib }) => {
-  const isAdmin = dashboard.account?.isAdmin ?? true;
+  // P2-15 同一口径（fail-closed）：isAdmin 字段缺失一律按「非管理员」处理，绝不缺省 true。
+  const isAdmin = dashboard.account?.isAdmin === true;
   const isSuperAdmin = dashboard.account?.isSuperAdmin ?? false;
 
   const [subTab, setSubTab] = useState<'members' | 'myshare' | 'inbound'>(isAdmin ? 'members' : 'myshare');
@@ -35,6 +42,97 @@ export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, 
   const deptLibCount = dashboard.libraries.filter((x) => x.profile.enabled && x.profile.scope === 'Department').length;
   const localLibCount = dashboard.libraries.filter((x) => x.profile.enabled && x.profile.scope === 'LocalOnly').length;
   const hasDeptShared = !cfg.paused && deptLibCount > 0;
+
+  // 口径修正（fail-closed）：本机「有效共享篇数」统一按 dashboard 逐库计算求和 ——
+  // 暂停共享 / 库未启用 / 非 Department(LocalOnly) 一律记 0，绝不把私有库篇数混入对外口径。
+  // 不再信任联邦发现列表里 isSelf 行的 docCount（它可能包含 LocalOnly 私有库）。
+  const selfSharedDocs = useMemo(
+    () =>
+      dashboard.libraries.reduce(
+        (sum, item) =>
+          sum + (cfg.paused ? 0 : item.profile.enabled && item.profile.scope === 'Department' ? item.progress.visibleDocs : 0),
+        0,
+      ),
+    [dashboard.libraries, cfg.paused],
+  );
+  // 每行参与排序/展示的「有效共享篇数」：本机行用上面算出的值，远端行用发现列表的 docCount。
+  const effectiveDocs = (lib: DiscoveredLib) => (lib.isSelf ? selfSharedDocs : Math.max(0, lib.docCount || 0));
+
+  // 「文档篇数」三态排序：default → desc → asc → default。
+  // 排序生效时严格按有效共享篇数全局排序，不再把本机行（isSelf）钉在第一行；
+  // 同篇数按在线状态（在线优先）→ 姓名 localeCompare 决出先后。
+  const [docSort, setDocSort] = useState<'default' | 'desc' | 'asc'>('default');
+  const sortedDiscovered = useMemo(() => {
+    if (docSort === 'default') return discovered;
+    const arr = [...discovered];
+    arr.sort((a, b) => {
+      const diff = effectiveDocs(a) - effectiveDocs(b);
+      const primary = docSort === 'desc' ? -diff : diff;
+      if (primary !== 0) return primary;
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return a.ownerName.localeCompare(b.ownerName, 'zh-Hans-CN');
+    });
+    return arr;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [discovered, docSort, selfSharedDocs]);
+
+  // —— 管理员专属共享贡献图表数据：按个人 / 按专业所聚合（篇数 > 0 才参与榜）——
+  // 本机篇数同样使用 selfSharedDocs；本机无 Department 共享库时自然不入榜。
+  const [chartOpen, setChartOpen] = useState(true);
+  const [chartGroupBy, setChartGroupBy] = useState<'person' | 'dept'>('person');
+  const [chartScale, setChartScale] = useState<'linear' | 'log'>('linear');
+  const [chartShowAll, setChartShowAll] = useState(false);
+  const chartRows = useMemo(() => {
+    const byPerson = new Map<string, { label: string; online: boolean; docs: number }>();
+    const byDept = new Map<string, { label: string; online: boolean; docs: number }>();
+    for (const lib of discovered) {
+      const docs = effectiveDocs(lib);
+      if (docs <= 0) continue;
+      const online = !!lib.online;
+      const person = (lib.ownerName || '').trim() || '未知';
+      const dept = (lib.department || '').trim() || '未知';
+      const p = byPerson.get(person) ?? { label: person, online: false, docs: 0 };
+      p.docs += docs;
+      p.online = p.online || online;
+      byPerson.set(person, p);
+      const d = byDept.get(dept) ?? { label: dept, online: false, docs: 0 };
+      d.docs += docs;
+      d.online = d.online || online;
+      byDept.set(dept, d);
+    }
+    const toSorted = (m: Map<string, { label: string; online: boolean; docs: number }>) =>
+      [...m.values()].sort((a, b) => {
+        if (b.docs !== a.docs) return b.docs - a.docs;
+        if (a.online !== b.online) return a.online ? -1 : 1;
+        return a.label.localeCompare(b.label, 'zh-Hans-CN');
+      });
+    return { person: toSorted(byPerson), dept: toSorted(byDept) };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [discovered, selfSharedDocs]);
+  const activeChartRows = chartRows[chartGroupBy];
+  const chartTotalDocs = activeChartRows.reduce((s, r) => s + r.docs, 0);
+  const chartMaxDocs = activeChartRows[0]?.docs ?? 0;
+  const chartVisibleRows = chartShowAll ? activeChartRows : activeChartRows.slice(0, 10);
+  // 指标卡：全院共享总篇数 / 参与共享人数 / 覆盖专业所数 / 当前在线库数（均只统计有效共享 > 0 的条目）
+  const chartMetrics = [
+    { label: '全院共享总篇数', value: activeChartRows.reduce((s, r) => s + r.docs, 0) },
+    { label: '参与共享人数', value: chartRows.person.length },
+    { label: '覆盖专业所数', value: chartRows.dept.length },
+    {
+      label: '当前在线库数',
+      value: discovered.filter((l) => l.online && effectiveDocs(l) > 0).length,
+    },
+  ];
+  const chartBarWidth = (docs: number) => {
+    if (docs <= 0 || chartMaxDocs <= 0) return '0%';
+    const ratio =
+      chartScale === 'log'
+        ? Math.log10(docs + 1) / Math.log10(chartMaxDocs + 1)
+        : docs / chartMaxDocs;
+    return `${Math.min(100, Math.max(0, ratio) * 100)}%`;
+  };
+  const chartPercent = (docs: number) =>
+    chartTotalDocs > 0 ? ((docs / chartTotalDocs) * 100).toFixed(1) : '0.0';
   const memberCount = dashboard.departmentSync?.memberCount ?? 0;
   const rosterVersion = dashboard.departmentSync?.rosterVersion ?? 0;
   const syncedAt = dashboard.departmentSync?.syncedAt || '';
@@ -242,6 +340,158 @@ export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, 
             </button>
           </div>
 
+          {/* 管理员专属：共享贡献图表（可折叠，默认展开；普通用户完全不渲染） */}
+          {isAdmin && (
+            <div className="mb-4 rounded-xl border border-slate-200/80 bg-slate-50/60 dark:border-zinc-800 dark:bg-zinc-800/30">
+              <button
+                type="button"
+                onClick={() => setChartOpen((o) => !o)}
+                aria-expanded={chartOpen}
+                className="flex w-full items-center justify-between gap-2 px-4 py-3 text-left"
+              >
+                <span className="inline-flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-zinc-100">
+                  <BarChart3 className="h-4 w-4 text-blue-600" />
+                  共享贡献图表
+                </span>
+                <span className="text-slate-400">
+                  {chartOpen ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+                </span>
+              </button>
+
+              {chartOpen && (
+                <div className="space-y-3 px-4 pb-4">
+                  {/* 顶部 4 项指标卡 */}
+                  <div className="grid grid-cols-2 gap-2.5 md:grid-cols-4">
+                    {chartMetrics.map((m) => (
+                      <div
+                        key={m.label}
+                        className="rounded-lg border border-slate-200/80 bg-white px-3 py-2 dark:border-zinc-700 dark:bg-zinc-900"
+                      >
+                        <div className="text-[11px] text-slate-500 dark:text-zinc-400">{m.label}</div>
+                        <div className="mt-0.5 text-lg font-bold tabular-nums text-slate-900 dark:text-zinc-100">
+                          {m.value.toLocaleString('zh-CN')}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* 右上两组切换：聚合维度 + 比例尺 */}
+                  <div className="flex flex-wrap items-center justify-end gap-2 text-xs">
+                    <div className="inline-flex rounded-lg bg-slate-100 p-0.5 dark:bg-zinc-800">
+                      {(
+                        [
+                          ['person', '按个人贡献'],
+                          ['dept', '按专业所贡献'],
+                        ] as const
+                      ).map(([k, label]) => (
+                        <button
+                          key={k}
+                          type="button"
+                          onClick={() => {
+                            setChartGroupBy(k);
+                            setChartShowAll(false);
+                          }}
+                          className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                            chartGroupBy === k
+                              ? 'bg-white text-blue-600 shadow-xs dark:bg-zinc-900 dark:text-blue-400'
+                              : 'text-slate-500 hover:text-slate-700 dark:text-zinc-400'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="inline-flex rounded-lg bg-slate-100 p-0.5 dark:bg-zinc-800">
+                      {(
+                        [
+                          ['linear', '线性'],
+                          ['log', '对数 (log10)'],
+                        ] as const
+                      ).map(([k, label]) => (
+                        <button
+                          key={k}
+                          type="button"
+                          onClick={() => setChartScale(k)}
+                          title={k === 'log' ? '条形宽度按 log10(篇数+1) / log10(最大+1) 计算' : '条形宽度按篇数 / 最大篇数 计算'}
+                          className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                            chartScale === k
+                              ? 'bg-white text-blue-600 shadow-xs dark:bg-zinc-900 dark:text-blue-400'
+                              : 'text-slate-500 hover:text-slate-700 dark:text-zinc-400'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* 水平条形图（原生 div，无第三方图表库） */}
+                  <div className="space-y-1">
+                    {chartVisibleRows.length === 0 && (
+                      <div className="py-6 text-center text-xs text-slate-400">暂无共享贡献数据</div>
+                    )}
+                    {chartVisibleRows.map((row, idx) => {
+                      const isPerson = chartGroupBy === 'person';
+                      return (
+                        <div
+                          key={row.label}
+                          title={`${row.label}：共享 ${row.docs.toLocaleString('zh-CN')} 篇，占全院 ${chartPercent(row.docs)}%${
+                            isPerson ? '（点击检索其资料）' : ''
+                          }`}
+                          onClick={isPerson ? () => onJumpToSearchLib(row.label) : undefined}
+                          className={`flex items-center gap-2 rounded-lg px-2 py-1 text-xs ${
+                            isPerson
+                              ? 'cursor-pointer hover:bg-slate-100/80 dark:hover:bg-zinc-800/60'
+                              : ''
+                          }`}
+                        >
+                          <span className="w-6 shrink-0 text-right tabular-nums text-slate-400">{idx + 1}</span>
+                          <span
+                            className={`h-2 w-2 shrink-0 rounded-full ${row.online ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-zinc-600'}`}
+                            title={row.online ? '在线' : '离线'}
+                          />
+                          <span
+                            className={`w-24 shrink-0 truncate rounded-md border px-1.5 py-0.5 font-semibold ${
+                              isPerson
+                                ? 'border-slate-200 bg-white text-slate-800 shadow-xs dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100'
+                                : 'border-indigo-200 bg-indigo-50 text-indigo-700 dark:border-indigo-900 dark:bg-indigo-950/50 dark:text-indigo-300'
+                            }`}
+                          >
+                            {row.label}
+                          </span>
+                          <div className="h-4 min-w-0 flex-1 overflow-hidden rounded bg-slate-200/70 dark:bg-zinc-800">
+                            <div
+                              className={`h-full rounded ${
+                                isPerson ? 'bg-blue-500' : 'bg-indigo-500'
+                              }`}
+                              style={{ width: chartBarWidth(row.docs), minWidth: row.docs > 0 ? '6px' : 0 }}
+                            />
+                          </div>
+                          <span className="w-16 shrink-0 text-right font-mono tabular-nums text-slate-800 dark:text-zinc-100">
+                            {row.docs.toLocaleString('zh-CN')}
+                          </span>
+                          <span className="w-14 shrink-0 text-right tabular-nums text-slate-400">
+                            {chartPercent(row.docs)}%
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {activeChartRows.length > 10 && (
+                    <button
+                      type="button"
+                      onClick={() => setChartShowAll((s) => !s)}
+                      className="w-full rounded-lg border border-slate-200 bg-white py-1.5 text-xs font-semibold text-blue-600 hover:bg-blue-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-blue-400"
+                    >
+                      {chartShowAll ? `仅看前 10（共 ${activeChartRows.length} 项）` : `展开全部（共 ${activeChartRows.length} 项）`}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="overflow-x-auto">
             <table className="w-full border-collapse text-left text-xs">
               <thead>
@@ -250,7 +500,22 @@ export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, 
                   <th className="px-4 py-2.5 font-semibold">同事姓名</th>
                   <th className="px-4 py-2.5 font-semibold">专业所</th>
                   <th className="px-4 py-2.5 font-semibold">知识库名称</th>
-                  <th className="px-4 py-2.5 font-semibold">文档篇数</th>
+                  <th
+                    className="px-4 py-2.5 font-semibold"
+                    aria-sort={docSort === 'desc' ? 'descending' : docSort === 'asc' ? 'ascending' : 'none'}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setDocSort((c) => (c === 'default' ? 'desc' : c === 'desc' ? 'asc' : 'default'))}
+                      title="按文档篇数排序（默认 → 降序 → 升序）"
+                      className="inline-flex items-center gap-1 rounded transition hover:text-blue-600"
+                    >
+                      文档篇数
+                      {docSort === 'default' && <ArrowUpDown className="h-3 w-3" />}
+                      {docSort === 'desc' && <ArrowDown className="h-3 w-3 text-blue-600" />}
+                      {docSort === 'asc' && <ArrowUp className="h-3 w-3 text-blue-600" />}
+                    </button>
+                  </th>
                   {isAdmin && <th className="px-4 py-2.5 font-semibold">节点地址</th>}
                   <th className="py-2.5 pl-4 text-right font-semibold">操作</th>
                 </tr>
@@ -278,7 +543,8 @@ export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, 
                     </td>
                   </tr>
                 )}
-                {discovered.map((lib) => (
+                {sortedDiscovered.map((lib) => {
+                  return (
                   <tr key={lib.key} className="hover:bg-slate-50/70 dark:hover:bg-zinc-800/40">
                     <td className="py-3 pr-4">
                       <span
@@ -295,7 +561,20 @@ export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, 
                     </td>
                     <td className="px-4 py-3 text-slate-500">{lib.department || '—'}</td>
                     <td className="px-4 py-3 text-slate-700 dark:text-zinc-300">{lib.libName}</td>
-                    <td className="px-4 py-3 font-mono">{lib.docCount > 0 ? `${lib.docCount} 篇` : '—'}</td>
+                    <td className="px-4 py-3 font-mono tabular-nums">
+                      {effectiveDocs(lib) > 0 ? (
+                        `${effectiveDocs(lib).toLocaleString('zh-CN')} 篇`
+                      ) : lib.isSelf && !hasDeptShared ? (
+                        <span
+                          className="inline-flex items-center rounded bg-amber-50 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-amber-700 dark:bg-amber-950/50 dark:text-amber-300"
+                          title="本机未开放部门共享（库未启用 / 仅本机自用 / 已暂停），篇数不计入部门口径"
+                        >
+                          未开放部门共享
+                        </span>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
                     {isAdmin && <td className="px-4 py-3 font-mono text-slate-500">{lib.url}</td>}
                     <td className="py-3 pl-4 text-right">
                       {lib.online && (
@@ -309,7 +588,8 @@ export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, 
                       )}
                     </td>
                   </tr>
-                ))}
+                );
+                })}
               </tbody>
             </table>
           </div>

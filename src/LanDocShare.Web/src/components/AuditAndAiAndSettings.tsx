@@ -638,6 +638,9 @@ export const SettingsAndFencePanel: React.FC<{
       });
       setSaveWarnings(result.warnings ?? []);
       if (certChanged) {
+        // P3-9：口令不能被无限期留在组件内存里。保存成功后立刻清空输入框里的明文；
+        // 服务端已存下（DPAPI 加密），下次回写走「留空 = 不修改」的语义。
+        setHubCertPassword('');
         onNotify('证书设置已保存，登记中心正在按新配置重启；如未生效请稍候查看状态');
       } else if (!result.warnings?.length) {
         onNotify('设置已保存');

@@ -107,7 +107,7 @@ public sealed class FederationMergeTests : IDisposable
     }
 
     [Fact]
-    public void PeerHttp_Can_Be_Obtained_Repeatedly_After_Use()
+    public async Task PeerHttp_Can_Be_Obtained_Repeatedly_After_Use()
     {
         var cfg = new WorkspaceConfig
         {
@@ -127,7 +127,7 @@ public sealed class FederationMergeTests : IDisposable
 
         var first = (HttpClient)m.Invoke(svc, null)!;
         // 模拟「已经用它发过一次请求」
-        try { _ = first.GetAsync("http://127.0.0.1:1/x").GetAwaiter().GetResult(); } catch { }
+        try { _ = await first.GetAsync("http://127.0.0.1:1/x"); } catch { }
 
         // 第二次获取不能再设置属性（否则 InvalidOperationException）
         var second = Record.Exception(() => (HttpClient)m.Invoke(svc, null)!);

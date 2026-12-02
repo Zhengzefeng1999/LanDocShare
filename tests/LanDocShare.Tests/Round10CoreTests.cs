@@ -312,7 +312,7 @@ public sealed class Round10CoreTests : IDisposable
         Assert.Equal(1, f.Fed.UdpPeerCount);
 
         var libs = await f.Fed.GetAccessibleLibrariesAsync(includeSelf: false);
-        var udp = Assert.Single(libs.Where(l => l.Source == "lan-udp"));
+        var udp = Assert.Single(libs, l => l.Source == "lan-udp");
         Assert.False(udp.Verified);
         Assert.False(f.Fed.IsSearchTarget(udp));
 
@@ -327,23 +327,25 @@ public sealed class Round10CoreTests : IDisposable
     }
 
     [Fact]
-    public void Forged_Beacon_With_Bogus_Signature_Is_Not_Verified()
+    public async Task Forged_Beacon_With_Bogus_Signature_Is_Not_Verified()
     {
         var f = NewFed();
         var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
         Assert.True(f.Fed.TryHandleBeacon(Beacon("同事戊", "198.51.100.8", 8766, f.Identity.DeviceId, ts, Convert.ToBase64String(new byte[64])), "198.51.100.8"));
-        var lib = Assert.Single(f.Fed.GetAccessibleLibrariesAsync(includeSelf: false).GetAwaiter().GetResult().Where(l => l.Source == "lan-udp"));
+        var gotLibs = await f.Fed.GetAccessibleLibrariesAsync(includeSelf: false);
+        var lib = Assert.Single(gotLibs, l => l.Source == "lan-udp");
         Assert.False(lib.Verified);
     }
 
     [Fact]
-    public void Signed_Beacon_From_Trusted_Device_Is_Verified_And_Searched()
+    public async Task Signed_Beacon_From_Trusted_Device_Is_Verified_And_Searched()
     {
         var f = NewFed();
         var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
         var sig = SignBeacon(f.Identity, "同事戊", "198.51.100.8", 8766, ts);
         Assert.True(f.Fed.TryHandleBeacon(Beacon("同事戊", "198.51.100.8", 8766, f.Identity.DeviceId, ts, sig), "198.51.100.8"));
-        var lib = Assert.Single(f.Fed.GetAccessibleLibrariesAsync(includeSelf: false).GetAwaiter().GetResult().Where(l => l.Source == "lan-udp"));
+        var gotLibs = await f.Fed.GetAccessibleLibrariesAsync(includeSelf: false);
+        var lib = Assert.Single(gotLibs, l => l.Source == "lan-udp");
         Assert.True(lib.Verified);
         Assert.True(f.Fed.IsSearchTarget(lib));
         Assert.Equal("同事戊", lib.OwnerName);
@@ -353,7 +355,7 @@ public sealed class Round10CoreTests : IDisposable
     [InlineData("同事己", null, 0)]        // owner 不是该设备所属账号
     [InlineData("同事戊", "-400", 0)]      // ts 过期（>300 s）
     [InlineData("同事戊", null, 1)]        // 签名里的 ip 不是 UDP 源地址
-    public void Signed_Beacon_Fails_When_Owner_Timestamp_Or_SourceIp_Mismatch(string owner, string? tsOffset, int ipMode)
+    public async Task Signed_Beacon_Fails_When_Owner_Timestamp_Or_SourceIp_Mismatch(string owner, string? tsOffset, int ipMode)
     {
         var f = NewFed();
         var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -362,12 +364,13 @@ public sealed class Round10CoreTests : IDisposable
         var senderIp = ipMode == 0 ? "198.51.100.8" : "198.51.100.9";
         var sig = SignBeacon(f.Identity, owner, signedIp, 8766, tsText);
         Assert.True(f.Fed.TryHandleBeacon(Beacon(owner, senderIp, 8766, f.Identity.DeviceId, tsText, sig), senderIp));
-        var lib = Assert.Single(f.Fed.GetAccessibleLibrariesAsync(includeSelf: false).GetAwaiter().GetResult().Where(l => l.Source == "lan-udp"));
+        var gotLibs = await f.Fed.GetAccessibleLibrariesAsync(includeSelf: false);
+        var lib = Assert.Single(gotLibs, l => l.Source == "lan-udp");
         Assert.False(lib.Verified);
     }
 
     [Fact]
-    public void Registry_Entry_Wins_Over_Udp_Entry_With_Same_Key()
+    public async Task Registry_Entry_Wins_Over_Udp_Entry_With_Same_Key()
     {
         var f = NewFed();
         Assert.True(f.Fed.TryHandleBeacon(Beacon("冒名", "198.51.100.8", 8766, lib: "UDP 冒名库"), "198.51.100.8"));
@@ -380,7 +383,7 @@ public sealed class Round10CoreTests : IDisposable
         Assert.Equal("中心登记库", Assert.Single(merged.Values).LibName);
 
         // 与 GetAccessibleLibrariesAsync 相同的合并规则：花名册已有的 key 不被 UDP 覆盖，新 key 才补
-        DiscoveryAndFederationService.ApplyUdpEntries(merged, f.Fed.GetAccessibleLibrariesAsync(includeSelf: false).GetAwaiter().GetResult().Where(l => l.Source == "lan-udp"));
+        DiscoveryAndFederationService.ApplyUdpEntries(merged, (await f.Fed.GetAccessibleLibrariesAsync(includeSelf: false)).Where(l => l.Source == "lan-udp"));
         Assert.Equal(2, merged.Count);
         Assert.Equal("中心登记库", merged["198.51.100.8:8766"].LibName);
         Assert.Equal("registry", merged["198.51.100.8:8766"].Source);
@@ -388,7 +391,7 @@ public sealed class Round10CoreTests : IDisposable
     }
 
     [Fact]
-    public void Stale_Udp_Peers_Are_Pruned()
+    public async Task Stale_Udp_Peers_Are_Pruned()
     {
         var f = NewFed();
         Assert.True(f.Fed.TryHandleBeacon(Beacon("甲", "198.51.100.10", 8766), "198.51.100.10"));
@@ -400,7 +403,7 @@ public sealed class Round10CoreTests : IDisposable
         dict["198.51.100.10:8766"] = old;
         Assert.Equal(1, f.Fed.PruneStaleUdpPeers());
         Assert.Equal(0, f.Fed.UdpPeerCount);
-        Assert.Empty(f.Fed.GetAccessibleLibrariesAsync(includeSelf: false).GetAwaiter().GetResult().Where(l => l.Source == "lan-udp"));
+        Assert.DoesNotContain(await f.Fed.GetAccessibleLibrariesAsync(includeSelf: false), l => l.Source == "lan-udp");
     }
 
     [Fact]
@@ -516,13 +519,13 @@ public sealed class Round10CoreTests : IDisposable
 
         // 没传 policy 的调用方保持旧行为（指纹或系统信任），sender 认不出目标也按旧逻辑
         var legacy = NetworkUtils.CreatePinnedCertificateCallback(wrongPin, null);
-        Assert.True(legacy(null, cert, null, System.Net.Security.SslPolicyErrors.None));
-        Assert.False(legacy(null, null, null, System.Net.Security.SslPolicyErrors.None));
+        Assert.True(legacy(null!, cert!, null!, System.Net.Security.SslPolicyErrors.None));
+        Assert.False(legacy(null!, null!, null!, System.Net.Security.SslPolicyErrors.None));
 
         // P2-9：policy 生效的调用方在「认不出目标 Uri」时必须 fail-closed（不再静默回落系统信任链，
         // 否则固定策略在它应该最严的场景反而最松）
         var scoped = NetworkUtils.CreatePinnedCertificateCallback(wrongPin, u => true);
-        Assert.False(scoped(null, cert, null, System.Net.Security.SslPolicyErrors.None));
+        Assert.False(scoped(null!, cert!, null!, System.Net.Security.SslPolicyErrors.None));
 
 
         // 真实 TLS 回调里 sender 是 SslStream：回调按 TargetHostName 判定是不是中心（用本机回环握手模拟两种目标主机名）

@@ -52,12 +52,31 @@ public enum LibraryMode
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum ShareScope
 {
+    // P3-10：保留两个已废弃成员仅用于反序列化旧 workspace.json。
+    // 消费侧统一用 IsLegacyScope() 判定，不再直接写 ShareScope.People / ShareScope.Lan
+    // （否则每个引用点都会被 CS0618 扑上，真正的新告警反而被淹）。
     [Obsolete("已移除「仅指定同事共享」，仅保留反序列化旧 workspace.json 兼容；运行时统一收敛为 Department / LocalOnly")]
     People,
     Department,
     [Obsolete("已移除「单位内网全员开放」，仅保留反序列化旧 workspace.json 兼容；运行时统一收敛为 Department / LocalOnly")]
     Lan,
     LocalOnly
+}
+
+public static class ShareScopeCompat
+{
+    private static readonly ShareScope PeopleValue = (ShareScope)0;
+    private static readonly ShareScope LanValue = (ShareScope)2;
+
+    /// <summary>旧语义「仅指定同事」的反序列化值（仅供旧配置兼容判定用）。</summary>
+    public static ShareScope LegacyPeople => PeopleValue;
+
+    /// <summary>旧语义「单位内网全员」的反序列化值（仅供旧配置兼容判定用）。</summary>
+    public static ShareScope LegacyLan => LanValue;
+
+    /// <summary>这个值是不是需要被收敛的老语义（旧仅指定同事 / 旧内网全员）。</summary>
+    public static bool IsLegacyScope(this ShareScope scope)
+        => scope == PeopleValue || scope == LanValue;
 }
 
 public sealed class DepartmentMemberAuth
@@ -199,11 +218,22 @@ public sealed class DepartmentRosterSnapshot
     /// <summary>
     /// 【第五批】MemberRoles 的规范 JSON：按用户名（OrdinalIgnoreCase）排序后再序列化，
     /// 保证同样的角色集合永远得到同样的字节，签名才可比对。
+    /// P3-9：先去重再去排序——直接 OrderBy+ToDictionary（带 OrdinalIgnoreCase 比较器）在字典里
+    /// 同时存在“Zhang”和“zhang”时会抛 ArgumentException（an item with the same key has already been added），
+    /// 而那个异常发生在签名/花名册同步路径上，会直接让整个花名册保存失败。
+    /// 去重规则：大小写不敏感按名分组，组内取 OrdinalIgnoreCase 排序最靠前的那一对（确定性、与顺序无关）。
     /// </summary>
-    public string CanonicalMemberRolesJson() => JsonSerializer.Serialize(
-        MemberRoles.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
-                  .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase),
-        CanonicalOpts);
+    public string CanonicalMemberRolesJson()
+    {
+        var deduped = (MemberRoles ?? [])
+            .GroupBy(kv => kv.Key ?? "", StringComparer.OrdinalIgnoreCase)
+            .Where(g => g.Key.Length > 0)
+            .Select(g => g.OrderBy(kv => kv.Key, StringComparer.Ordinal).First())
+            .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(kv => kv.Key, StringComparer.Ordinal)
+            .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
+        return JsonSerializer.Serialize(deduped, CanonicalOpts);
+    }
 
     public static DepartmentRosterSnapshot LoadOrEmpty(string? appDataDir = null)
     {
@@ -355,7 +385,8 @@ public sealed class HubUserAccount
 public sealed record PendingActivationCode(
     string Code,
     string Username,
-    DateTime ExpiresAt);
+    DateTime ExpiresAt,
+    int FailedAttempts = 0);
 
 public sealed class BoundDevice
 {
@@ -452,7 +483,19 @@ public sealed class IntranetFenceConfig
     /// </summary>
     public string PinnedHubCertSha256 { get; set; } = "";
 
-    internal IntranetFenceConfig Copy() => (IntranetFenceConfig)MemberwiseClone();
+    /// <summary>
+    /// P3-9：MemberwiseClone 是浅拷贝，AllowedIntranetCidrs / DeniedCidrs / IntranetProbeTargets
+    /// 这几个 List 会与新拷贝共享实例——设置页在拷本上改网段，改的其实是全局配置（或与正在读它的
+    /// 请求线程抢同一个 List 而抛 Collection was modified）。这里把集合一并深拷。
+    /// </summary>
+    internal IntranetFenceConfig Copy()
+    {
+        var copy = (IntranetFenceConfig)MemberwiseClone();
+        copy.AllowedIntranetCidrs = [.. AllowedIntranetCidrs];
+        copy.DeniedCidrs = [.. DeniedCidrs];
+        copy.IntranetProbeTargets = [.. IntranetProbeTargets];
+        return copy;
+    }
 }
 
 public sealed class LibraryProfile
@@ -611,8 +654,78 @@ public sealed class WorkspaceConfig
     {
         var copy = (WorkspaceConfig)MemberwiseClone();
         copy.Fence = Fence.Copy();
+        // P3-9：MemberwiseClone 是浅拷贝——上面那些 List / Dictionary 属性会与新拷贝共享同一个实例。
+        // 设置页拿到的是拷贝、在拷贝上改集合，结果改的其实是全局 Config（或者在导出/序列化时
+        // 与正在读它的请求线程抢同一个 List 而抛 Collection was modified）。这里逐层深拷。
+        copy.BackupRegistryUrls = [.. BackupRegistryUrls];
+        copy.TrustedPeerHubPublicKeys = [.. TrustedPeerHubPublicKeys];
+        copy.AllowedPeers = AllowedPeers.Select(ClonePeer).ToList();
+        copy.AddressBook = AddressBook.Select(a => new RosterEntry { Name = a.Name, Ip = a.Ip, Department = a.Department }).ToList();
+        copy.PairedRemotes = PairedRemotes.Select(p => new PairedRemoteLibrary
+        {
+            Url = p.Url,
+            Name = p.Name,
+            OwnerName = p.OwnerName,
+            PairedAt = p.PairedAt
+        }).ToList();
+        copy.Libraries = Libraries.Select(CloneLibrary).ToList();
+        copy.AccountSession = AccountSession is null
+            ? null
+            : new UserAccountSession
+            {
+                Username = AccountSession.Username,
+                Department = AccountSession.Department,
+                Role = AccountSession.Role,
+                VerifiedIp = AccountSession.VerifiedIp,
+                AuthMode = AccountSession.AuthMode,
+                HubUrl = AccountSession.HubUrl,
+                HubPublicKeyPem = AccountSession.HubPublicKeyPem,
+                IssuedAt = AccountSession.IssuedAt,
+                ExpiresAt = AccountSession.ExpiresAt,
+                Signature = AccountSession.Signature
+            };
         return copy;
     }
+
+    private static LibraryProfile CloneLibrary(LibraryProfile src) => new()
+    {
+        Id = src.Id,
+        Name = src.Name,
+        Mode = src.Mode,
+        DataDir = src.DataDir,
+        SourceFolders = [.. src.SourceFolders],
+        MountedIndexDbPath = src.MountedIndexDbPath,
+        MountedMarkdownDir = src.MountedMarkdownDir,
+        MountedMarkdownDirSource = src.MountedMarkdownDirSource,
+        Enabled = src.Enabled,
+        Scope = src.Scope,
+        UseCustomAccess = src.UseCustomAccess,
+        CustomAllowedPeers = src.CustomAllowedPeers.Select(ClonePeer).ToList(),
+        OverrideStrictStaticIpOnly = src.OverrideStrictStaticIpOnly
+    };
+
+    private static AuthorizedPeer ClonePeer(AuthorizedPeer src) => new()
+    {
+        Name = src.Name,
+        Department = src.Department,
+        Role = src.Role,
+        StaticIps = [.. src.StaticIps],
+        BoundDevices = src.BoundDevices.Select(d => new BoundDevice
+        {
+            DeviceId = d.DeviceId,
+            DeviceLabel = d.DeviceLabel,
+            PublicKeyPem = d.PublicKeyPem,
+            BrowserTokenHash = d.BrowserTokenHash,
+            BrowserTokenExpiresAt = d.BrowserTokenExpiresAt,
+            BoundAt = d.BoundAt,
+            LastIp = d.LastIp,
+            LastUsedAt = d.LastUsedAt,
+            BoundSource = d.BoundSource,
+            SkillTokenHash = d.SkillTokenHash
+        }).ToList(),
+        LastActiveIp = src.LastActiveIp,
+        LastSeenAt = src.LastSeenAt
+    };
 
     public static string DefaultLibraryDir(string libName)
     {

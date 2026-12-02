@@ -20,7 +20,10 @@ public sealed record SearchHitDto(
     bool Withdrawn);
 
 public sealed record TreeNodeDto(string Name, int Count, string Path);
-public sealed record FileRowDto(string Path, string Title, string Ext, long Size, int TableCount, bool Withdrawn);
+/// <param name="IndexedAt">入库时间（documents.indexed_at，可能为空串，老库没有这列时为 null）。
+/// /api/recent 多库合并时按它排序——不排序就按库顺序把 A 库的 50 条排前面，
+/// B 库更新的文档永远进不了第一页。</param>
+public sealed record FileRowDto(string Path, string Title, string Ext, long Size, int TableCount, bool Withdrawn, string? IndexedAt = null);
 public sealed record TableBlockDto(int Index, string Kind, string Context, string Markdown, bool Truncated);
 public sealed record FailureRowDto(string RelPath, string SourcePath, string Reason, int Attempts, string LastTry, bool SourceMissing);
 /// <summary>
@@ -834,7 +837,7 @@ public sealed class LibraryIndex : IDisposable
                     // 优先直接读取磁盘上的原始未分词 Markdown（避免旧库 jieba 空格切碎“水面线”等专名及破坏表格）
                     // 复审第十轮 D-5：diskMdIsMarkdown 已在 Diff 前算好（非 .md 不读，防恶意 index.db 把任意文本文件索引进库）
                     string? rawMd = null;
-                    if (diskMdIsMarkdown)
+                    if (diskMdIsMarkdown && diskMd is not null)
                     {
                         try { rawMd = File.ReadAllText(diskMd, Encoding.UTF8); } catch { }
                     }
@@ -2353,6 +2356,7 @@ public sealed class LibraryIndex : IDisposable
         var cols = GetColumns(conn, "documents");
         bool hasW = cols.Contains("withdrawn");
         bool hasTc = cols.Contains("table_count");
+        bool hasIdx = cols.Contains("indexed_at");
 
         var prefix = (relPrefix ?? "").Replace('\\', '/').Trim('/');
         var needle = string.IsNullOrEmpty(prefix) ? "" : prefix + "/";
@@ -2364,7 +2368,7 @@ public sealed class LibraryIndex : IDisposable
 
         using var cmd = conn.CreateCommand();
         cmd.CommandText = $"""
-            SELECT rel_path, title, COALESCE(ext,''), COALESCE(src_size,0), {(hasTc ? "table_count" : "0")}, {(hasW ? "withdrawn" : "0")}
+            SELECT rel_path, title, COALESCE(ext,''), COALESCE(src_size,0), {(hasTc ? "table_count" : "0")}, {(hasW ? "withdrawn" : "0")}, {(hasIdx ? "COALESCE(indexed_at,'')" : "''")}
             FROM documents
             WHERE rowid IN (SELECT rowid FROM documents WHERE {cond})
             ORDER BY title
@@ -2378,7 +2382,8 @@ public sealed class LibraryIndex : IDisposable
         using var r = cmd.ExecuteReader();
         while (r.Read())
         {
-            list.Add(new FileRowDto(r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt64(3), Math.Max(0, r.GetInt32(4)), r.GetInt32(5) != 0));
+            list.Add(new FileRowDto(r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt64(3), Math.Max(0, r.GetInt32(4)), r.GetInt32(5) != 0,
+                hasIdx ? r.GetString(6) : null));
         }
         return list;
     }
@@ -2399,7 +2404,7 @@ public sealed class LibraryIndex : IDisposable
 
         using var cmd = conn.CreateCommand();
         cmd.CommandText = $"""
-            SELECT rel_path, title, COALESCE(ext,''), COALESCE(src_size,0), {(hasTc ? "table_count" : "0")}, {(hasW ? "withdrawn" : "0")}
+            SELECT rel_path, title, COALESCE(ext,''), COALESCE(src_size,0), {(hasTc ? "table_count" : "0")}, {(hasW ? "withdrawn" : "0")}, {(hasIdx ? "COALESCE(indexed_at,'')" : "''")}
             FROM documents
             WHERE {cond}
             ORDER BY {order}
@@ -2411,7 +2416,8 @@ public sealed class LibraryIndex : IDisposable
         using var r = cmd.ExecuteReader();
         while (r.Read())
         {
-            list.Add(new FileRowDto(r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt64(3), Math.Max(0, r.GetInt32(4)), r.GetInt32(5) != 0));
+            list.Add(new FileRowDto(r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt64(3), Math.Max(0, r.GetInt32(4)), r.GetInt32(5) != 0,
+                hasIdx ? r.GetString(6) : null));
         }
         return list;
     }
@@ -2788,39 +2794,42 @@ public sealed class LibraryIndex : IDisposable
                 }
             }
 
-            using (var visCmd = conn.CreateCommand())
-            {
-                visCmd.CommandText = "SELECT DISTINCT name FROM audit_events WHERE ts >= $earliestTs AND name <> '-' AND name <> '' ORDER BY name LIMIT 200";
-                visCmd.Parameters.AddWithValue("$earliestTs", earliestTs);
-                using var r = visCmd.ExecuteReader();
-                while (r.Read()) visitors.Add(r.GetString(0));
-            }
-
+            // P3-3：只有管理员（IncludeDenied）才会看到「谁找过我 / 零命中词 / 被拒记录」三个块，
+            // 普通成员拿到的永远是空数组——那就别再跑这几条聚合 SQL（DISTINCT 全表扫 + GROUP BY 分组，
+            // 在 30 天审计表上是最贵的两条）。既不改变任何返回字段的形状，也不影响任何过滤语义。
             if (filter.IncludeDenied)
             {
+                using (var visCmd = conn.CreateCommand())
+                {
+                    visCmd.CommandText = "SELECT DISTINCT name FROM audit_events WHERE ts >= $earliestTs AND name <> '-' AND name <> '' ORDER BY name LIMIT 200";
+                    visCmd.Parameters.AddWithValue("$earliestTs", earliestTs);
+                    using var vr = visCmd.ExecuteReader();
+                    while (vr.Read()) visitors.Add(vr.GetString(0));
+                }
+
+                using (var zCmd = conn.CreateCommand())
+                {
+                    zCmd.CommandText = $"""
+                        SELECT q, COUNT(*) AS misses, MAX(ts) AS last_ts
+                        FROM audit_events
+                        WHERE ts >= $fromTs AND ts <= $toTs AND {SearchApiInClause} AND status = 200 AND count = 0 AND q <> ''
+                        GROUP BY q
+                        ORDER BY misses DESC, last_ts DESC
+                        LIMIT 25
+                        """;
+                    zCmd.Parameters.AddWithValue("$fromTs", fromTs);
+                    zCmd.Parameters.AddWithValue("$toTs", toTs);
+                    using var zr = zCmd.ExecuteReader();
+                    while (zr.Read())
+                        zeroHits.Add(new ZeroHitTermDto(zr.GetString(0), zr.GetInt32(1), zr.GetString(2)));
+                }
+
                 using var dCmd = conn.CreateCommand();
                 dCmd.CommandText = $"SELECT {AuditSelectColumns} FROM audit_events WHERE ts >= $earliestTs AND status IN (401, 403, 429) ORDER BY id DESC LIMIT 40";
                 dCmd.Parameters.AddWithValue("$earliestTs", earliestTs);
-                using var r = dCmd.ExecuteReader();
-                while (r.Read())
-                    denied.Add(new AuditEventDto(r.GetInt64(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetInt32(5), r.GetString(6), r.GetString(7), r.GetInt32(8), r.GetInt32(9) != 0, ReadAuditScope(r, true)));
-            }
-
-            using (var zCmd = conn.CreateCommand())
-            {
-                zCmd.CommandText = $"""
-                    SELECT q, COUNT(*) AS misses, MAX(ts) AS last_ts
-                    FROM audit_events
-                    WHERE ts >= $fromTs AND ts <= $toTs AND {SearchApiInClause} AND status = 200 AND count = 0 AND q <> ''
-                    GROUP BY q
-                    ORDER BY misses DESC, last_ts DESC
-                    LIMIT 25
-                    """;
-                zCmd.Parameters.AddWithValue("$fromTs", fromTs);
-                zCmd.Parameters.AddWithValue("$toTs", toTs);
-                using var r = zCmd.ExecuteReader();
-                while (r.Read())
-                    zeroHits.Add(new ZeroHitTermDto(r.GetString(0), r.GetInt32(1), r.GetString(2)));
+                using var dr = dCmd.ExecuteReader();
+                while (dr.Read())
+                    denied.Add(new AuditEventDto(dr.GetInt64(0), dr.GetString(1), dr.GetString(2), dr.GetString(3), dr.GetString(4), dr.GetInt32(5), dr.GetString(6), dr.GetString(7), dr.GetInt32(8), dr.GetInt32(9) != 0, ReadAuditScope(dr, true)));
             }
         }
         catch { }

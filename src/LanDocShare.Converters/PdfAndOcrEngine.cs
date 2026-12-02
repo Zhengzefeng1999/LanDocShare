@@ -276,11 +276,14 @@ public static class PdfAndOcrEngine
         {
             var dir = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(tessExe)!, "..", "tessdata"));
             if (!Directory.Exists(dir)) return false;
+            // P3-10：stackalloc 不能在循环里（每次迭代都会在栈上再分一块，循环次数多了就是栈溢出）；
+            // 提到循环外、只分一次、重复复用。
+            Span<byte> head = stackalloc byte[4];
             foreach (var name in new[] { "chi_sim.traineddata", "eng.traineddata" })
             {
                 var path = Path.Combine(dir, name);
                 if (!File.Exists(path)) continue;
-                Span<byte> head = stackalloc byte[4];
+                head.Clear();
                 using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
                 if (fs.Read(head) < 4) continue;
                 if (head.SequenceEqual(new byte[] { 0x17, 0xDA, 0x5F, 0xA0 }))

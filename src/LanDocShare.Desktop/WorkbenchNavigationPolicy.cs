@@ -67,6 +67,26 @@ public static class WorkbenchNavigationPolicy
         return TryNormalizeExternalUri(uri, out external);
     }
 
+    /// <summary>
+    /// P3-5：工作台内嵌 iframe / frame 的目标白名单。
+    /// 只允许「本机回环 http(s) 页面」和「向本机发请求数据回包」两种形态：
+    ///   · about:blank / about:srcdoc（WebView2 内部导航用，ours 之外的外部 iframe 不可能伪造）；
+    ///   · blob: / data: 也拒绝（data: 可携带任意 HTML，能被拿来伪装本机页面）。
+    /// 其余一律拒绝 → 页面无法把任意内网/外网站点嵌成镜像面来诱导点击。
+    /// </summary>
+    public static bool IsAllowedTrustedFrameUri(Uri? uri)
+    {
+        if (uri is null || !uri.IsAbsoluteUri) return false;
+        if (string.Equals(uri.Scheme, "about", StringComparison.OrdinalIgnoreCase))
+            return string.Equals(uri.AbsolutePath.Trim('/'), "blank", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(uri.AbsolutePath.Trim('/'), "srcdoc", StringComparison.OrdinalIgnoreCase);
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (!string.IsNullOrEmpty(uri.UserInfo)) return false;
+        return IsLoopbackHost(uri.Host);
+    }
+
     private static bool IsLoopbackHost(string host)
         => string.Equals(host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
            string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase);

@@ -315,6 +315,82 @@ def _cache_path(name: str) -> Path:
     return data_dir() / f"cache_libraries_{digest}.json"
 
 
+# P3-1：最近一次搜索的 doc_ref → 库 缓存（本机数据目录）。只给 --doc 不给 --lib 时，
+# tables 用它反查所属库，让 hub 通道也能无缝取表，不用翻回搜索结果抄库名。
+LAST_REFS_FILE = "last_search_refs.json"
+LAST_REFS_MAX = 500
+LAST_REFS_TTL = 30 * 86400
+
+
+def _ref_time(value) -> float:
+    """缓存文件可能被手改/截断，saved_at 解析失败按 0（过期）处理，绝不让查询崩掉。"""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def remember_search_refs(rows: list[dict]) -> None:
+    """把一次搜索命中的 doc_ref→(lib_name/lib_key/lib_id/path) 映射记进本机缓存（失败不影响查询）。"""
+    if not rows:
+        return
+    path = data_dir() / LAST_REFS_FILE
+    refs: dict = {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("refs"), dict):
+            refs = raw["refs"]
+    except (OSError, ValueError):
+        refs = {}
+    now = time.time()
+    for row in rows:
+        ref = str(row.get("doc_ref") or "").strip()
+        if not ref:
+            continue
+        refs[ref] = {
+            "lib_name": str(row.get("lib_name") or ""),
+            "lib_key": str(row.get("lib_key") or ""),
+            "lib_id": str(row.get("lib_id") or row.get("lib_key") or ""),
+            "path": str(row.get("path") or ""),
+            "title": str(row.get("title") or ""),
+            "is_self": bool(row.get("is_self")),
+            "saved_at": now,
+        }
+    # 只留最近 N 条（清掉过期项），避免经年累月无限膨胀
+    keep = [(k, v) for k, v in refs.items()
+            if isinstance(v, dict) and now - _ref_time(v.get("saved_at")) < LAST_REFS_TTL]
+    keep.sort(key=lambda kv: _ref_time(kv[1].get("saved_at")), reverse=True)
+    try:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({"saved_at": now, "refs": dict(keep[:LAST_REFS_MAX])},
+                       ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
+    except OSError:
+        pass  # 记不下来不影响本次查询
+
+
+def lookup_search_ref(doc_ref: str) -> dict:
+    """反查 doc_ref 属于哪个库（lib_name/lib_key/lib_id/path）。没有/过期/解析失败返回空 dict。"""
+    ref = str(doc_ref or "").strip()
+    if not ref:
+        return {}
+    try:
+        raw = json.loads((data_dir() / LAST_REFS_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict) or not isinstance(raw.get("refs"), dict):
+        return {}
+    entry = raw["refs"].get(ref)
+    if not isinstance(entry, dict):
+        return {}
+    if time.time() - _ref_time(entry.get("saved_at")) > LAST_REFS_TTL:
+        return {}
+    return entry
+
+
 def fetch_libraries(name: str = "") -> tuple[list[dict], str]:
     """取在线库清单（旧直连模式）。返回 (libraries, 来源)，来源是 registry / cache+health / none。
 
@@ -641,6 +717,26 @@ def _dpapi_unprotect(b64: str) -> str | None:
         return None
 
 
+def _harden_file_acl_windows(path: Path) -> None:
+    """P3-7：Windows 下尽力把文件 ACL 收紧为仅当前用户可读（禁继承、只留本人完全控制）。
+
+    os.chmod 在 Windows 上只能切只读位，真正要靠 icacls。这步**非致命**：精简系统里
+    icacls 可能缺失、域环境可能拒绝改 ACL，任何失败都静默放过，绝不影响绑定流程。
+    """
+    if os.name != "nt":
+        return
+    user = (os.environ.get("USERNAME") or "").strip()
+    if not user:
+        return
+    try:
+        subprocess.run(
+            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
+            capture_output=True, timeout=10, check=False,
+        )
+    except Exception:  # noqa: BLE001  非致命：收紧失败就保留默认 ACL
+        pass
+
+
 def save_skill_token(token: str, username: str = "", department: str = "") -> Path:
     """保存只读凭据。Windows 下优先 DPAPI 加密；拿不到 DPAPI 就退化成用户目录明文文件（0600）。"""
     path = data_dir() / _SKILL_TOKEN_FILE
@@ -650,10 +746,12 @@ def save_skill_token(token: str, username: str = "", department: str = "") -> Pa
         protected = _dpapi_protect(json.dumps(payload, ensure_ascii=False))
     except Exception:  # noqa: BLE001  P2-5：任何编码/子进程异常都不外抛
         protected = None
+    plaintext_fallback = False
     if protected:
         record = {"dpapi": protected}
     else:
         record = payload
+        plaintext_fallback = True
         # P2-5：DPAPI 不可用（多半是控制台编码环境不兼容）时退回明文文件，要讲清楚后果
         if os.name == "nt":
             print(
@@ -669,6 +767,9 @@ def save_skill_token(token: str, username: str = "", department: str = "") -> Pa
             os.chmod(path, 0o600)
         except OSError:
             pass
+        if plaintext_fallback and os.name == "nt":
+            # P3-7：明文兜底时尽力把 ACL 收紧为仅当前用户可读（icacls 缺失/被拒则静默放过）
+            _harden_file_acl_windows(path)
     except OSError:
         # P2-5：整个保存都失败也不能崩——本次以未保存状态继续，重试要再花一枚激活码
         print(
@@ -745,7 +846,7 @@ def skill_whoami() -> dict | None:
         return payload if isinstance(payload, dict) else None
     except urllib.error.HTTPError as exc:
         try:
-            body = json.loads(exc.read().decode("utf-8"))
+            body = json.loads(exc.read(65536).decode("utf-8"))  # P3-1：错误体最多读 64 KB，防对端无限吐
         except Exception:  # noqa: BLE001
             body = {}
         if isinstance(body, dict):
@@ -1032,7 +1133,7 @@ def search_one(
         elapsed = (time.perf_counter() - started) * 1000
         detail = ""
         try:
-            detail = json.loads(exc.read().decode("utf-8")).get("error", "")
+            detail = json.loads(exc.read(65536).decode("utf-8")).get("error", "")  # P3-1：最多读 64 KB
         except Exception:  # noqa: BLE001 - 读不到错误体就只报状态码
             pass
         return {
@@ -1150,7 +1251,9 @@ def merge(
                 {
                     # 联合检索里每条命中可能来自不同的库：行上有就用行的
                     "lib_name": (row.get("lib_name") or lib_name),
-                    "lib_key": lib.get("lib_key") or "",
+                    # P3-1：行上带 lib_key（hub/本机联合检索都有）就优先用——last_search_refs
+                    # 缓存要靠它反查到精确的库，不能被批次级空值抹掉。
+                    "lib_key": (row.get("lib_key") or lib.get("lib_key") or ""),
                     "lib_url": lib.get("url", ""),
                     "doc_count": lib.get("doc_count", 0),
                     "title": row.get("title", ""),
@@ -1296,6 +1399,12 @@ def _clean(value, limit: int = 200) -> str:
     return _clip(value, limit)
 
 
+def _clean_verbatim(text) -> str:
+    """P3-1：表格 markdown 正文出终端前剥掉转义序列，但**保留换行**——
+    markdown 表格靠换行分行渲染，不能像 _clip 那样把空白折成单行。"""
+    return _ESCAPE_RE.sub("", str(text or ""))
+
+
 def print_libraries(libraries: list[dict], source: str) -> None:
     online = [lib for lib in libraries if lib.get("online", True)]
     if not libraries:
@@ -1434,6 +1543,62 @@ def _lib_param(lib: dict) -> str:
     return (lib.get("lib_name") or lib.get("name") or "").strip()
 
 
+def _match_lib(libs: list[dict], lib_filter: str) -> list[dict]:
+    """P3-1：--lib 的目标解析——**先精确匹配**（与 name/lib_name/lib_key 全等），
+    没有精确命中再回退**子串模糊匹配**（与帮助文案「名字的一部分也行」一致）。
+
+    这样「张三」不会误中「张三丰」（精确优先），而「陈」也能命中「陈鋆」（模糊兑底）。
+    大小写不敏感（英文名/拚音常见）；返回列表保持原名单顺序。
+    """
+    needle = str(lib_filter or "").strip().lower()
+    if not needle:
+        return []
+    exact: list[dict] = []
+    fuzzy: list[dict] = []
+    for lib in libs:
+        hay = {
+            str(lib.get("name") or "").strip().lower(),
+            str(lib.get("lib_name") or "").strip().lower(),
+            str(lib.get("lib_key") or "").strip().lower(),
+        }
+        hay.discard("")
+        if needle in hay:
+            exact.append(lib)
+        elif any(needle in h for h in hay):
+            fuzzy.append(lib)
+    return exact if exact else fuzzy
+
+
+def _resolve_lib_targets(libs: list[dict], lib_filter: str) -> list[dict]:
+    """P3-1：把 --lib 解析成目标库清单；解析失败（0 命中 / 模糊命中多个候选）抛 ValueError。
+
+    libs 需是「一库一条」的清单（legacy 名单要先经 _expand_named_libraries 展开，
+    hub 的 /api/v2/hub/skill/libs 本来就一库一条）。候选按**库主人**（name）去重：
+    同一同事名下的多个共享库算一个候选——点名同事要限定到他的全部共享库，
+    而不是只留第一个；只有跨了多个人的才算模糊不明确，报错让用户收敛。
+    """
+    matched = _match_lib(libs, lib_filter)
+    if not matched:
+        known = "、".join(list(dict.fromkeys(
+            str(lib.get("name") or lib.get("lib_name") or "").strip()
+            for lib in libs
+            if str(lib.get("name") or lib.get("lib_name") or "").strip()))[:8])
+        raise ValueError(
+            f"--lib 目标「{lib_filter}」没有命中任何库（精确/模糊均未匹配）。"
+            f"可用的库：{known or '（名单为空）'}")
+    owners = list(dict.fromkeys(
+        str(lib.get("name") or "").strip() for lib in matched
+        if str(lib.get("name") or "").strip()))
+    if len(owners) > 1:
+        raise ValueError(
+            f"--lib 目标「{lib_filter}」模糊命中多个候选：{'、'.join(owners)}。"
+            "请给出更完整的姓名或 lib_key 再试。")
+    owner = owners[0] if owners else ""
+    # 点名同事：取他的**全部**共享库（一人多库不能缩成第一个）；没有主人名的按命中原样返回
+    targets = [lib for lib in libs if str(lib.get("name") or "").strip() == owner] if owner else matched
+    return targets
+
+
 # ---------------------------------------------------------------- 通道选择
 def choose_channel(prefer: str = "auto") -> str:
     """返回 "local"（本机回环）或 "hub"（中心单跳代理）或 "legacy"（老直连）。
@@ -1467,8 +1632,14 @@ def choose_channel(prefer: str = "auto") -> str:
 
 
 def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, per_lib: int,
-                   lib_filter: str, channel: str) -> tuple[list[dict], list[dict], str, list[dict]]:
-    """统一检索入口。返回 (merged, found, source, libraries)。"""
+                   lib_filter: str, channel: str, take: int = TAKE,
+                   group_self_first: bool = True) -> tuple[list[dict], list[dict], str, list[dict]]:
+    """统一检索入口。返回 (merged, found, source, libraries)。
+
+    P3-1：take / group_self_first 由命令行 --take 与 config.json 注入（原来 take 被丢弃、
+    分组硬编码 True）；--lib 解析失败（0 命中 / 跨人模糊）抛 ValueError，由 cmd_search
+    转成非 0 退出。
+    """
     name = personal_name()
     book = LatencyBook()
     found: list[dict] = []
@@ -1535,8 +1706,8 @@ def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, 
                                       "online": bool(lib.get("online", True)), "url": ""})
         if not want_self:
             libraries = [lib for lib in libraries if not lib.get("local")]
-        return merge(found, weights=load_config().get("weights") or {}, take=TAKE, self_name=name,
-                     self_priority=load_config().get("self_priority"), group_self_first=True), found, source, libraries
+        return merge(found, weights=load_config().get("weights") or {}, take=take, self_name=name,
+                     self_priority=load_config().get("self_priority"), group_self_first=group_self_first), found, source, libraries
 
     if channel == "hub":
         # P1-4：原来条件写反了（if scope == "others" 直接空返回，--scope self 反而去查全院）。
@@ -1548,22 +1719,41 @@ def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, 
         meta = skill_whoami() or {}
         libs = hub_skill_libraries()
         libraries = libs
+        selector = ""
         targets = libs
         if lib_filter:
-            targets = [lib for lib in libs if lib_filter in (lib.get("name"), lib.get("lib_name"), lib.get("lib_key"))]
+            # P3-1：--lib 按「精确优先、模糊回退」解析；跨人多候选 / 0 命中由
+            # _resolve_lib_targets 报 ValueError。
+            targets = _resolve_lib_targets(libs, lib_filter)
+            # 中心 /api/v2/hub/skill/search 的 lib= 只收一个选择器（库主人/库名/lib_key
+            # 全等匹配）。点名同事时用**主人名**当选择器——服务端按 Name 全等会命中
+            # 他名下的**全部**共享库，绝不退化为全院泛搜；明确给到某个 lib_key/库名
+            # 时按原样传，精度更高。
+            needle = lib_filter.strip().lower()
+            for t in targets:
+                if needle in {str(t.get("lib_key") or "").strip().lower(),
+                              str(t.get("lib_name") or "").strip().lower()}:
+                    selector = lib_filter.strip()
+                    break
+            if not selector and targets:
+                selector = str(targets[0].get("name") or "").strip()
         rows: list[dict] = []
         if targets:
-            # 中心支持按 lib 过滤；点名时逐库问，泛搜一次问全部
-            if lib_filter and len(targets) == 1:
-                rows = hub_skill_search(query, lib=targets[0].get("lib_key") or targets[0].get("name") or "",
-                                        ext=ext, limit=per_lib)
-            else:
-                rows = hub_skill_search(query, ext=ext, limit=per_lib)
+            rows = hub_skill_search(query, lib=selector, ext=ext, limit=per_lib)
+            if selector:
+                # 兼底：再把结果限在解析出的目标范围内，防服务端过滤口径差异泄漏别人的库
+                keys = {str(t.get("lib_key") or "").strip() for t in targets}
+                names = {str(t.get("lib_name") or "").strip() for t in targets}
+                owner = str(targets[0].get("name") or "").strip()
+                rows = [r for r in rows
+                        if str(r.get("name") or "").strip() == owner
+                        or str(r.get("lib_key") or "").strip() in keys
+                        or str(r.get("lib_name") or "").strip() in names]
         if rows:
             found.append({"lib": {"name": meta.get("username") or "中心代理", "local": False, "hub_proxy": True},
                           "ok": True, "error": "", "results": rows, "elapsed_ms": 0.0})
-        merged = merge(found, weights=load_config().get("weights") or {}, take=TAKE, self_name="",
-                       self_priority=1.0, group_self_first=True)
+        merged = merge(found, weights=load_config().get("weights") or {}, take=take, self_name="",
+                       self_priority=1.0, group_self_first=group_self_first)
         return merged, found, source, libraries
 
     # legacy：老中心 / 没有本机也没有新中心
@@ -1574,13 +1764,13 @@ def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, 
     libs, source = fetch_libraries(name)
     libraries = libs
     if lib_filter:
-        libraries = [lib for lib in libs
-                     if lib_filter in (lib.get("name") or "", lib.get("lib_name") or "")]
-        libraries = _expand_named_libraries(libraries)
+        # P3-1：精确优先 + 模糊回退；跨人多候选 / 0 命中直接报错（不再默默全院泛搜）。
+        # 先展开「一人多库」，同事的每个共享库都是独立目标。
+        libraries = _resolve_lib_targets(_expand_named_libraries(libs), lib_filter)
     found = search_all(libraries, query, name=name, per_lib=per_lib, book=book,
                        explicit_lib=bool(lib_filter))
-    return merge(found, weights=load_config().get("weights") or {}, take=TAKE, self_name=name,
-                 self_priority=load_config().get("self_priority"), group_self_first=True), found, source, libraries
+    return merge(found, weights=load_config().get("weights") or {}, take=take, self_name=name,
+                 self_priority=load_config().get("self_priority"), group_self_first=group_self_first), found, source, libraries
 
 
 # ---------------------------------------------------------------- 命令
@@ -1646,11 +1836,20 @@ def cmd_search(args) -> int:
             file=sys.stderr,
         )
 
-    merged, found, source, libraries = _collect_rows(
-        query, scope, sub_dir, args.ext or "", bool(getattr(args, "strict", False)),
-        args.per_lib, args.lib or "", channel)
-
+    # P3-1：--take / config.group_self_first 要真的影响检索与排序（原来 take 被丢弃、分组恒 True）
     group_self_first = bool(cfg.get("group_self_first", True))
+    try:
+        merged, found, source, libraries = _collect_rows(
+            query, scope, sub_dir, args.ext or "", bool(getattr(args, "strict", False)),
+            args.per_lib, args.lib or "", channel,
+            take=args.take, group_self_first=group_self_first)
+    except ValueError as exc:
+        # P3-1：--lib 解析失败（0 命中 / 跨人多候选）→ 明确报错退出，不默默泛搜
+        print(str(exc), file=sys.stderr)
+        return 2
+    # P3-1：把命中行的 doc_ref→库 映射记进本机缓存，tables --doc 才能反查所属库
+    remember_search_refs(merged)
+
     if args.json:
         payload = {
             "query": query,
@@ -1743,6 +1942,17 @@ def cmd_tables(args) -> int:
         return 2
     channel = choose_channel()
     lib_name = (args.lib or "").strip()
+    if doc_ref and not lib_name:
+        # P3-1：只给 --doc 没给 --lib → 从本机最近一次搜索缓存反查所属库，
+        # hub 通道也能无缝取表，不用翻回搜索结果抄库名。
+        ref = lookup_search_ref(doc_ref)
+        lib_name = str(ref.get("lib_name") or ref.get("lib_key") or ref.get("lib_id") or "").strip()
+        if not lib_name:
+            print("tables --doc 缺 --lib：本机最近搜索缓存（last_search_refs.json）里"
+                  "没有这个 doc_ref 的库记录（可能换了机器或缓存已过 30 天过期）。"
+                  "请显式传 --lib <库主人>。", file=sys.stderr)
+            return 2
+        print(f"（--lib 未给：已按最近一次搜索缓存定位到「{lib_name}」）", file=sys.stderr)
     payload: dict = {}
     label = ""
 
@@ -1769,22 +1979,29 @@ def cmd_tables(args) -> int:
             payload = _tables_via_local("" if not lib_name or not is_own_lib else lib_name,
                                         doc_ref, doc_path, lib_key=lib_key)
         if not payload.get("tables") and channel == "hub":
-            # P1-4：hub 通道把解析出的目标库 lib_id（lib_key）透传给 /api/v2/hub/skill/tables
-            # 的 lib= 参数——比按姓名匹配更精准；解析不到再退回按姓名（老中心兼容）。
+            # P1-4 / P3-1：把解析出的目标库 lib_id（lib_key）透传给 /api/v2/hub/skill/tables
+            # 的 lib= 参数——比按姓名匹配更精准。匹配改为「精确优先、模糊回退」
+            # （_match_lib）；跨人多候选报错并列出候选；0 命中仍按姓名透传（老中心兼容）。
             lib_id = ""
-            for lib in hub_skill_libraries():
-                if lib_name and lib_name in (lib.get("name") or "", lib.get("lib_name") or "",
-                                             lib.get("lib_key") or ""):
-                    lib_id = str(lib.get("lib_key") or "")
-                    break
+            matched = _match_lib(hub_skill_libraries(), lib_name) if lib_name else []
+            if matched:
+                owners = sorted({str(l.get("name") or "").strip() for l in matched
+                                 if str(l.get("name") or "").strip()})
+                if len(owners) > 1:
+                    print(f"--lib 目标「{lib_name}」模糊命中多个候选：{'、'.join(owners)}。"
+                          "请给出更完整的姓名或 lib_key。", file=sys.stderr)
+                    return 3
+                lib_id = str(matched[0].get("lib_key") or "")
             payload = hub_skill_tables(lib_id or lib_name, doc_ref=doc_ref, path=doc_path)
             label = f"{lib_name or '中心代理'}"
     else:
         libs, _ = fetch_libraries(personal_name())
         flat = _expand_named_libraries(libs)
-        match = [lib for lib in flat if lib_name in (lib.get("name") or "", lib.get("lib_name") or "")]
-        if not match:
-            print(f"没找到叫「{lib_name}」的库。", file=sys.stderr)
+        # P3-1：匹配改为「精确优先、模糊回退」；跨人多候选 / 0 命中报错并列出可用库
+        try:
+            match = _resolve_lib_targets(flat, lib_name)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
             return 3
         payload = _tables_via_legacy(match[0], doc_path)
         label = f"{match[0].get('name')} 的库"
@@ -1804,7 +2021,8 @@ def cmd_tables(args) -> int:
     for n, table in enumerate(tables, 1):
         context = _clean(table.get("context") or "", 120)
         print(f"\n表 {n}：{context}" if context else f"\n表 {n}")
-        print(table.get("markdown") or table.get("text") or "")
+        # P3-1：markdown 正文同样出不了未清洗的转义序列（保留换行，表格渲染靠它）
+        print(_clean_verbatim(table.get("markdown") or table.get("text") or ""))
     return 0
 
 
@@ -1836,7 +2054,7 @@ def cmd_bind(args) -> int:
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
-            detail = json.loads(exc.read().decode("utf-8")).get("error", "")
+            detail = json.loads(exc.read(65536).decode("utf-8")).get("error", "")  # P3-1：最多读 64 KB
         except Exception:  # noqa: BLE001
             pass
         print(f"绑定失败（HTTP {exc.code}）：{detail or '请向管理员确认激活码是否有效'}", file=sys.stderr)

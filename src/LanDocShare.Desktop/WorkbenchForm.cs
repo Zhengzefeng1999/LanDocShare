@@ -5,6 +5,7 @@ using LanDocShare.Core.Security;
 using LanDocShare.Server;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
+using Microsoft.Win32;
 
 namespace LanDocShare.Desktop;
 
@@ -30,11 +31,16 @@ public sealed class WorkbenchForm : Form
     private readonly ToolStripMenuItem _scanMenuItem;
     private readonly ToolStripMenuItem _autostartMenuItem;
 
+    // P3-5：全局托管对象（COM/ActiveX 控件、ReadOnly 剪贴板、打印机）一律禁止从网页脚本访问。
+    // 工作台页面只跑在 127.0.0.1 上，但一旦前端被 XSS，window.external 就是条通往本机的捷径。
+    private const bool AreHostObjectsAllowed = false;
+
     private bool _allowExit;
     private bool _firstMinimizeTipShown;
     private bool _allowInitialShow = false;
     private bool _loadHandlerInvoked;
     private Icon? _currentTrayIcon;
+    private readonly SessionEndingEventHandler _sessionEndingHandler;
 
     public WorkbenchForm(LanDocRuntimeHost runtime, EventWaitHandle activateSignal, bool startHiddenInTray)
     {
@@ -72,6 +78,12 @@ public sealed class WorkbenchForm : Form
         };
 
         _webView = new WebView2 { Dock = DockStyle.Fill };
+        // P3-5：初始化完成时再关一次宿主对象（Settings 在 CoreWebView2 就绪后才可写）。
+        _webView.CoreWebView2InitializationCompleted += (_, e) =>
+        {
+            if (e.IsSuccess && _webView.CoreWebView2 is { } coreInit)
+                coreInit.Settings.AreHostObjectsAllowed = AreHostObjectsAllowed;
+        };
         Controls.Add(_webView);
 
         // 托盘右键菜单
@@ -139,6 +151,25 @@ public sealed class WorkbenchForm : Form
             _allowInitialShow = true;
         }
 
+        // P3-5：注销 / 关机 / 重启时必须先把托盘图标、热键、运行时收干净再退，
+        // 否则 pending 的 SQLite 写与 WebView2 子进程会被系统强杀，下次启动就得跑修复。
+        // SessionEnding 在 UI 线程同步派发，不能 await；这里做同步收尾，异步部分交给 RuntimeHost。
+        _sessionEndingHandler = (_, e) =>
+        {
+            if (!_allowExit) _allowExit = true;
+            try { UnregisterHotKey(Handle, HotkeyIdSummon); } catch { }
+            try
+            {
+                _trayIcon.Visible = false;
+                _trayIcon.Dispose();
+                _currentTrayIcon?.Dispose();
+            }
+            catch { }
+            try { _ = _runtime.DisposeAsync(); } catch { }
+            e.Cancel = false;   // 用户已选关机/注销，不拦
+        };
+        SystemEvents.SessionEnding += _sessionEndingHandler;
+
         Load += async (_, _) =>
         {
             if (_loadHandlerInvoked) return; // SetVisibleCore 门禁可能已手动触发过一次 Load
@@ -169,6 +200,7 @@ public sealed class WorkbenchForm : Form
             // 关闭开发者工具 / 右键菜单 / 脚本对话框 / 缩放 / 浏览器快捷键 / 内置错误页 / 状态栏。
             var settings = _webView.CoreWebView2.Settings;
             settings.AreDevToolsEnabled = false;
+            settings.AreHostObjectsAllowed = AreHostObjectsAllowed;   // P3-5：网页不得访问宿主 COM 对象
             settings.AreDefaultContextMenusEnabled = false;
             // 【不要关】工作台的「立即更新」「退出账号」「删除知识库」「从花名册删除」等都靠 window.confirm() 把关，
             // 「加入授权名单」靠 window.prompt() 取名字。关掉之后 confirm() 直接返回 false、prompt() 返回 null，
@@ -188,6 +220,17 @@ public sealed class WorkbenchForm : Form
                     WorkbenchNavigationPolicy.IsAllowedWorkbenchUri(target, workbenchPort))
                     return;
                 e.Cancel = true;
+            };
+            // 1b) P3-5：子框架（iframe / frame）同样限制在白名单内，
+            //     否则页面里一个 <iframe src="http://10.x.x.x/"> 就能把任意内网页面嵌进工作台，
+            //     诱骗用户在该面板里点击 / 输入（点击劫持的镜像面）。
+            core.FrameNavigationStarting += (_, e) =>
+            {
+                if (e.IsRedirected) return;   // 重定向由 NavigationStarting 再判一次
+                var ok = Uri.TryCreate(e.Uri, UriKind.Absolute, out var frameTarget) &&
+                         (WorkbenchNavigationPolicy.IsAllowedWorkbenchUri(frameTarget, workbenchPort) ||
+                          WorkbenchNavigationPolicy.IsAllowedTrustedFrameUri(frameTarget));
+                if (!ok) e.Cancel = true;
             };
             // 2) target="_blank" / window.open 不再弹 WebView2 无地址栏新窗口：
             //    仅 http(s) + IP 字面量 / localhost 的地址交给系统默认浏览器（带地址栏），其余忽略。
@@ -387,7 +430,15 @@ public sealed class WorkbenchForm : Form
 
     private static void OpenInBrowser(string url)
     {
-        try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
+        // P3-5：交给 ShellExecute 的地址必须自己先验一遍——先是 URI（能拦住 javascript:/file:/ms-settings: 之类），
+        // 再限定 http/https（file:/// 指向本地 exe 时 ShellExecute 会直接把它跑起来）。
+        // 两条都不过就什么也不做，而不是把未校验的字符串交给系统默认处理程序。
+        if (!Uri.TryCreate((url ?? "").Trim(), UriKind.Absolute, out var target)) return;
+        var scheme = target.Scheme;
+        if (!string.Equals(scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            return;
+        try { Process.Start(new ProcessStartInfo(target.AbsoluteUri) { UseShellExecute = true }); } catch { }
     }
 
     // P2-10：这两个回调由 HTTP 请求线程调用。窗口已释放时 BeginInvoke 会抛 InvalidOperationException，
@@ -495,11 +546,24 @@ public sealed class WorkbenchForm : Form
     private async Task ExitApplicationAsync()
     {
         _allowExit = true;
+        UnsubscribeSessionEnding();
         try { UnregisterHotKey(Handle, HotkeyIdSummon); } catch { }
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
         _currentTrayIcon?.Dispose();
         await _runtime.DisposeAsync();
         Application.Exit();
+    }
+
+    /// <summary>P3-5：SystemEvents 是进程级静态事件，不退订就会把已释放的窗口挂在它的委托链上（泄漏 + 退出时 NRE）。</summary>
+    private void UnsubscribeSessionEnding()
+    {
+        try { SystemEvents.SessionEnding -= _sessionEndingHandler; } catch { }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) UnsubscribeSessionEnding();
+        base.Dispose(disposing);
     }
 }

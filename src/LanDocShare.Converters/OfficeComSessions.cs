@@ -294,44 +294,43 @@ public sealed class StaComSession : IDisposable
         {
             var comType = Type.GetTypeFromProgID(progId, throwOnError: false);
             if (comType is null && _instanceFactory is null) continue;
-            for (int attempt = 0; attempt < 2; attempt++)
+            // P3-10：每个 ProgID 只试一次。原来写的是 for (attempt < 2)，但循环体里每条路径都是
+            // break（创建失败 / 宏禁用确认不了）或 return（成功），attempt++ 永远执行不到 → CS0162。
+            dynamic instance;
+            try
             {
-                dynamic instance;
-                try
-                {
-                    instance = _instanceFactory is not null
-                        ? _instanceFactory(progId) ?? throw new InvalidOperationException("instance factory returned null")
-                        : Activator.CreateInstance(comType!)!;
-                }
-                catch (Exception ex)
-                {
-                    lastErr = ex;
-                    break;   // 这个组件创建不出来，换下一个
-                }
-                try { instance.Visible = false; } catch { }
-                try { instance.Hide(); } catch { }
-
-                // 安全加固必须在任何 Open 之前完成（宏禁用、不更新链接、不弹框）
-                var applied = OfficeComHardening.Apply(instance, IsPresentation);
-                if (NeedsMacroDisable && !OfficeComHardening.MacroDisableConfirmed(applied))
-                {
-                    // 这个组件设不上「强制禁用宏」（实测 WPS 演示：设置不报错，读回来还是启用）。
-                    // 往它手里送文档，含宏的就会执行宏。换下一个组件；都换不到就不打开任何文档。
-                    rejected.Add(progId);
-                    DiscardFreshInstance(instance);
-                    break;
-                }
-                _app = instance;
-                ActiveProgId = progId;
-                MacroDisableConfirmed = OfficeComHardening.MacroDisableConfirmed(applied);
-                if (TryGetInstanceWindow(instance, out long hwnd, out int instancePid))
-                {
-                    _instanceMainHwnd = hwnd;
-                    _instancePid = instancePid;
-                }
-                _ownedPids = ComputeOwnedProcessIds(instance);
-                return _app;
+                instance = _instanceFactory is not null
+                    ? _instanceFactory(progId) ?? throw new InvalidOperationException("instance factory returned null")
+                    : Activator.CreateInstance(comType!)!;
             }
+            catch (Exception ex)
+            {
+                lastErr = ex;
+                continue;   // 这个组件创建不出来，换下一个
+            }
+            try { instance.Visible = false; } catch { }
+            try { instance.Hide(); } catch { }
+
+            // 安全加固必须在任何 Open 之前完成（宏禁用、不更新链接、不弹框）
+            var applied = OfficeComHardening.Apply(instance, IsPresentation);
+            if (NeedsMacroDisable && !OfficeComHardening.MacroDisableConfirmed(applied))
+            {
+                // 这个组件设不上「强制禁用宏」（实测 WPS 演示：设置不报错，读回来还是启用）。
+                // 往它手里送文档，含宏的就会执行宏。换下一个组件；都换不到就不打开任何文档。
+                rejected.Add(progId);
+                DiscardFreshInstance(instance);
+                continue;
+            }
+            _app = instance;
+            ActiveProgId = progId;
+            MacroDisableConfirmed = OfficeComHardening.MacroDisableConfirmed(applied);
+            if (TryGetInstanceWindow(instance, out long hwnd, out int instancePid))
+            {
+                _instanceMainHwnd = hwnd;
+                _instancePid = instancePid;
+            }
+            _ownedPids = ComputeOwnedProcessIds(instance);
+            return _app;
         }
         if (rejected.Count > 0 && _app is null)
         {

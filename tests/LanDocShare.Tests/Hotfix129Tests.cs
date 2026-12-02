@@ -32,7 +32,7 @@ public sealed class Hotfix129Tests : IDisposable
     // 有「挂载的 index.db / Markdown 目录」的库正在同步时，新建或保存任何知识库都卡在「保存中…」直到同步结束。
     // 原因：ReloadLibraries() 对每个库调 UpdateProfile()，而它要拿的写锁被挂载同步从头占到尾。
     [Fact]
-    public void UpdateProfile_DoesNotWaitForRunningMountSync()
+    public async Task UpdateProfile_DoesNotWaitForRunningMountSync()
     {
         var mdDir = Path.Combine(_root, "md");
         Directory.CreateDirectory(mdDir);
@@ -72,13 +72,13 @@ public sealed class Hotfix129Tests : IDisposable
             // 判断标准是「没被写锁挡住」，不是「有多快」：同步此刻一直被卡在写锁里（上面还没放行），
             // 所以只要在这段时间里返回了，就说明 UpdateProfile 没去抢那把锁。原来写死 2 秒，机器很忙时会偶发超时
             //（2026-12-01 发 1.2.33 时，Release 全量偶发一次；单独跑和再跑三次全量都没复现）。
-            finishedInTime = apply.Wait(TimeSpan.FromSeconds(10));
+            finishedInTime = await Task.WhenAny(apply, Task.Delay(TimeSpan.FromSeconds(10))) == apply;
         }
         finally
         {
             releaseSync.Set();
         }
-        Assert.True(sync.Wait(TimeSpan.FromSeconds(20)));
+        Assert.True(await Task.WhenAny(sync, Task.Delay(TimeSpan.FromSeconds(20))) == sync);
         Assert.True(finishedInTime, "UpdateProfile 被正在进行的挂载同步挡住了：保存知识库会一直卡到同步结束");
         Assert.Same(updated, idx.Profile);
     }

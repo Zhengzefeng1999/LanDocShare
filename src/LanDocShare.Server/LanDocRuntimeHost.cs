@@ -151,7 +151,7 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
         }
         else
         {
-            if (Config.DefaultScope is ShareScope.Lan or ShareScope.People)
+            if (Config.DefaultScope.IsLegacyScope())
             {
                 Config.DefaultScope = IsCurrentUserAdmin ? ShareScope.Department : ShareScope.LocalOnly;
                 changed = true;
@@ -162,16 +162,19 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                 // 复审第四轮 #4：旧的「仅指定同事(People)」是有意收窄到少数人的库，
                 // 直接升成「部门共享」= 向全中心名单开放摘要与表格，属于隐私回归。
                 // 这里一律先落为「仅本机自用」，由库主在界面里确认后再自行改成部门共享。
-                if (lib.Scope == ShareScope.People)
+                if (lib.Scope.IsLegacyScope())
                 {
-                    lib.Scope = ShareScope.LocalOnly;
-                    MigrationNotice = $"原「仅指定同事共享」的库「{lib.Name}」已收紧为「仅本机自用」，请确认后再决定是否向部门共享。";
-                    changed = true;
-                }
-                else if (lib.Scope == ShareScope.Lan)
-                {
-                    // 「单位内网全员」在旧语义下本就是全内网开放，收敛为部门共享不扩大范围
-                    lib.Scope = IsCurrentUserAdmin ? ShareScope.Department : ShareScope.LocalOnly;
+                    // 复审第四轮 #4：旧的「仅指定同事(People)」是有意收窄到少数人的库，
+                    // 直接升成「部门共享」= 向全中心名单开放摘要与表格，属于隐私回归。
+                    // 所以旧 People 一律先落为「仅本机自用」并提示；旧 Lan（本就是全内网开放）收敛为部门共享不扩大范围。
+                    bool wasPeople = lib.Scope == ShareScopeCompat.LegacyPeople;
+                    lib.Scope = wasPeople
+                        ? ShareScope.LocalOnly
+                        : (IsCurrentUserAdmin ? ShareScope.Department : ShareScope.LocalOnly);
+                    if (!wasPeople && lib.Scope == ShareScope.LocalOnly)
+                        MigrationNotice = $"库「{lib.Name}」原为「单位内网全员」，普通成员账号下已收紧为「仅本机自用」。";
+                    else if (wasPeople)
+                        MigrationNotice = $"原「仅指定同事共享」的库「{lib.Name}」已收紧为「仅本机自用」，请确认后再决定是否向部门共享。";
                     changed = true;
                 }
                 if (lib.UseCustomAccess || lib.CustomAllowedPeers.Count > 0)

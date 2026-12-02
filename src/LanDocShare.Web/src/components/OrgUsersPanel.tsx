@@ -41,6 +41,8 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
 
   const [csvModalOpen, setCsvModalOpen] = useState(false);
   const [csvText, setCsvText] = useState('');
+  // P3-4：从本地文件预览时服务端不再回吐 csvText，这里记住源文件路径；导入时直接给路径。
+  const [csvFilePath, setCsvFilePath] = useState('');
   const [csvPreview, setCsvPreview] = useState<{ count: number; entries: RosterEntry[]; warnings: string[] } | null>(null);
 
   const loadUsers = async () => {
@@ -154,14 +156,17 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
 
   const previewCsvText = async (text: string, filePath?: string) => {
     try {
-      const res = await apiFetch<{ ok: boolean; csvText: string; count: number; entries: RosterEntry[]; warnings: string[] }>(
+      // P3-4：回执只给结构化结果（count / entries / warnings），不再回吐上传内容；
+      // 弹窗里的文本框用调用方自己的 text（从文件选时的是空串，需要用户自己粘贴或直接确认导入）。
+      const res = await apiFetch<{ ok: boolean; count: number; entries: RosterEntry[]; warnings: string[] }>(
         '/api/v2/admin/hub/users/preview-csv',
         {
           method: 'POST',
           body: JSON.stringify(filePath ? { filePath } : { csvText: text }),
         }
       );
-      setCsvText(res.csvText || text);
+      setCsvText(text);
+      setCsvFilePath(filePath || '');
       setCsvPreview({ count: res.count || 0, entries: res.entries || [], warnings: res.warnings || [] });
       setCsvModalOpen(true);
     } catch (err) {
@@ -170,14 +175,15 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
   };
 
   const importCsv = async () => {
-    if (!csvText.trim()) return;
+    if (!csvFilePath && !csvText.trim()) return;
     try {
       const res = await apiFetch<{ imported: number; total: number; warnings?: string[] }>('/api/v2/admin/hub/users/import-csv', {
         method: 'POST',
-        body: JSON.stringify({ csvText }),
+        body: JSON.stringify(csvFilePath ? { filePath: csvFilePath } : { csvText }),
       });
       setCsvModalOpen(false);
       setCsvText('');
+      setCsvFilePath('');
       setCsvPreview(null);
       const warnSuffix = res.warnings && res.warnings.length > 0 ? `（提示：${res.warnings[0]}）` : '';
       onNotify(`已导入 ${res.imported} 条记录，当前部门花名册共 ${res.total} 个账号${warnSuffix}`);
@@ -562,11 +568,15 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
               value={csvText}
               onChange={(e) => {
                 setCsvText(e.target.value);
+                setCsvFilePath('');
                 setCsvPreview(null);
               }}
               placeholder={'姓名,IP,专业所\n张三,10.0.0.10,示例所\n李四,10.0.0.11,示例所'}
               className="mt-3 w-full rounded-xl border border-slate-200 p-3 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-800"
             />
+            {csvFilePath && (
+              <p className="mt-1 text-[11px] text-slate-500">正在使用本地文件：{csvFilePath}（不在此处回显内容，点「确认导入」会直接读取该文件）</p>
+            )}
             {csvPreview && (
               <div className="mt-3 space-y-2 rounded-xl border border-slate-200 bg-slate-50/80 p-3 text-xs dark:border-zinc-800 dark:bg-zinc-800/50">
                 <div className="font-semibold text-slate-800 dark:text-zinc-200">
@@ -597,6 +607,7 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
                 type="button"
                 onClick={() => {
                   setCsvModalOpen(false);
+                  setCsvFilePath('');
                   setCsvPreview(null);
                 }}
                 className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold"
@@ -615,7 +626,7 @@ export const OrgUsersPanel: React.FC<Props> = ({ isSuperAdmin, onNotify, onRefre
               )}
               <button
                 type="button"
-                disabled={!csvText.trim() || (csvPreview !== null && csvPreview.count === 0)}
+                disabled={(!csvFilePath && !csvText.trim()) || (csvPreview !== null && csvPreview.count === 0)}
                 onClick={importCsv}
                 className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
               >

@@ -62,7 +62,7 @@ public sealed class V131Stage2Tests : IDisposable
         Department = "示例所",
         EnableLanDiscovery = false,
         RegistryUrl = "",
-        TrustedPeerHubPublicKeys = trustedPeerKey is null ? null : [trustedPeerKey],
+        TrustedPeerHubPublicKeys = trustedPeerKey is null ? [] : [trustedPeerKey],
         Fence = new IntranetFenceConfig { EnforceIntranetOnly = false, AllowedIntranetCidrs = ["10.91.0.0/16", "127.0.0.0/8"], DeniedCidrs = [] }
     };
 

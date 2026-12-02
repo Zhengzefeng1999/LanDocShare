@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -36,6 +37,9 @@ public sealed class NodeIdentityStore
                         File.WriteAllText(tokenTmp, JsonSerializer.Serialize(existing, new JsonSerializerOptions { WriteIndented = true }));
                         File.Move(tokenTmp, path, overwrite: true);
                     }
+                    // P3-7：老机器上早先生成的 node_identity.json 可能继承了父目录的宽松 ACL（同机其它账号可读）。
+                    // 每次加载都尽力收紧一遍，幂等且开销极小（启动时一条 icacls）。私钥就在这个文件里。
+                    HardenFileAclBestEffort(path);
                     return existing;
                 }
             }
@@ -56,7 +60,49 @@ public sealed class NodeIdentityStore
         var tmp = path + ".tmp";
         File.WriteAllText(tmp, JsonSerializer.Serialize(created, new JsonSerializerOptions { WriteIndented = true }));
         File.Move(tmp, path, overwrite: true);
+        // P3-7：私钥 + 本机管理令牌就在这个文件里，形状上是「写盘即限制 ACL」，
+        // 任何失败都不致命（大不了回到继承来的默认权限，与本版之前行为一致）。
+        HardenFileAclBestEffort(path);
         return created;
+    }
+
+    /// <summary>
+    /// P3-7：Windows 下尽力把文件 ACL 收紧成「仅当前用户完全控制」。
+    /// 用 icacls（系统自带，不引包）：<c>/inheritance:r</c> 切断继承，<c>/grant:r &lt;user&gt;:F</c> 只留自己。
+    /// 非 Windows 直接返回；任何异常（找不到 icacls、用户名字带奇怪字符、权限不足）都静默忽略——
+    /// 这是个加固动作，不是前置条件，绝不能因为收紧失败而让程序起不来。
+    /// 返回是否执行成功，仅供测试与诊断使用。
+    /// </summary>
+    public static bool HardenFileAclBestEffort(string? path)
+    {
+        if (!OperatingSystem.IsWindows()) return false;
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return false;
+        try
+        {
+            var account = string.IsNullOrWhiteSpace(Environment.UserDomainName)
+                ? Environment.UserName
+                : $"{Environment.UserDomainName}\\{Environment.UserName}";
+            if (string.IsNullOrWhiteSpace(account)) return false;
+            var psi = new ProcessStartInfo("icacls")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            psi.ArgumentList.Add(path);
+            psi.ArgumentList.Add("/inheritance:r");
+            psi.ArgumentList.Add("/grant:r");
+            psi.ArgumentList.Add(account + ":F");
+            using var p = Process.Start(psi);
+            if (p is null) return false;
+            // 必须 WaitForExit + 读完输出流：不读的话管道缓冲满了子进程会卡住，界面启动就多一次白等。
+            p.StandardOutput.ReadToEnd();
+            p.StandardError.ReadToEnd();
+            p.WaitForExit(5000);
+            return p.HasExited && p.ExitCode == 0;
+        }
+        catch { return false; }
     }
 
     /// <summary>

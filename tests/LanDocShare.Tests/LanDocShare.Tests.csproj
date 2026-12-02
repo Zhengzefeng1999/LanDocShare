@@ -7,6 +7,12 @@
     <IsTestProject>true</IsTestProject>
   </PropertyGroup>
   <ItemGroup>
+    <!-- P3-10：测试项目经 ProjectReference 引用了桌面程序集，而它带的 Microsoft.Web.WebView2.Wpf.dll
+         声明依赖 WindowsBase 5.0（WPF 版），与 Microsoft.NETCore.App.Ref 里的 WindowsBase 4.0 冲突，
+         构建时刷出一堆 MSB3277。测试项目只用 WorkbenchNavigationPolicy 这类纯函数，不用 WPF 控件，
+         这里显式挂上 WPF 框架引用，让 WindowsBase 统一到 8.0，冲突源消失（不引入运行时依赖）。
+         注意别写成 <UseWPF>：那会换掉隐式 using 集合，测试里的 HttpClient 等就要逐文件补 using。 -->
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="..\src\LanDocShare.Core\LanDocShare.Core.csproj" ReplaceParameters="false" Condition="false" />
     <ProjectReference Include="..\..\src\LanDocShare.Core\LanDocShare.Core.csproj" />

@@ -22,6 +22,7 @@ python scripts/query.py search 审查意见 --dir 2026年项目   # 只在自己
 
 # 第二步：只要数值/表格时才取表（一次一篇，用 doc_ref）
 python scripts/query.py tables --lib 张三 --doc 3f2a91c47d0e5b88
+python scripts/query.py tables --doc 3f2a91c47d0e5b88      # --lib 可省略：自动从本机最近一次搜索缓存反查所属库（缓存未命中才报错，提示显式传 --lib）
 ```
 
 脚本只用标准库（Python 3.8+ 直接跑），不需要 pip 装任何东西。
@@ -52,7 +53,7 @@ python scripts/query.py tables --lib 张三 --doc 3f2a91c47d0e5b88
 python scripts/query.py bind --name 张三 --code 123456     # 6 位码向管理员要
 ```
 
-- 码是一次性的，绑定成功即作废；凭据是本机 DPAPI 加密（Windows）存在 `%LOCALAPPDATA%\lan-lib-search\skill_token.json`（v3.1 起凭据与姓名全程以 Base64/纯 ASCII 传给 PowerShell，中文姓名在 cp1252/GBK 控制台也不再崩；DPAPI 或落盘失败时打印明确提示与兜底方式，绝不裸崩）。
+- 码是一次性的，绑定成功即作废；凭据是本机 DPAPI 加密（Windows）存在 `%LOCALAPPDATA%\lan-lib-search\skill_token.json`（v3.1 起凭据与姓名全程以 Base64/纯 ASCII 传给 PowerShell，中文姓名在 cp1252/GBK 控制台也不再崩；DPAPI 或落盘失败时打印明确提示与兜底方式，绝不裸崩；明文兜底时会尽力用 icacls 把文件 ACL 收紧为仅当前用户可读，收紧失败不影响绑定）。
 - 停用：让管理员在「管理后台 → 撤销设备」里删掉这条（`BoundSource=SkillActivationCode`），之后立刻失效。
 - 凭据只读：没有写接口、没有全文、没有下载。
 
@@ -63,6 +64,10 @@ python scripts/query.py bind --name 张三 --code 123456     # 6 位码向管理
    **自然语言 → 参数**：用户说「只查 XX 的库」「XX 那里有没有」→ 加 `--lib XX`（名字的一部分也行）；
    「只看我自己有没有」→ `--scope self`；「别查我的、只看同事」→ `--scope others`。
    「某几个人」= 每人一条命令。注意点名会让那个库主看到你的姓名和查询词，不确定时先用泛搜。
+   **--lib 目标解析规则（v3.1 起）**：先精确匹配（与库主人姓名/库名/lib_key 完全相等，
+   大小写不敏感），无精确命中再回退子串模糊匹配；模糊命中**多个**候选时报错并列出候选
+   （让用户把名字说全），命中 0 个也报错并列出可用库。点名某同事时检索范围自动限定到
+   **他的全部共享库**（一人多库不会只查第一个、更不会退化为全院泛搜）。
 2. **判读结果**：输出固定分两段——
    - `=== 我的知识库 ===`：**显示完整相对路径**（自己的目录结构，不涉及别人隐私）；
    - `=== 同事共享知识库 ===`：**只有库主人 + 纯文件名 + `doc_ref`**，不打印任何内网地址或目录。
@@ -118,7 +123,10 @@ python scripts/query.py bind --name 张三 --code 123456     # 6 位码向管理
 - 登记中心地址**不写死在脚本里**，按优先级取：环境变量 `LANLIB_REGISTRY` > `%LOCALAPPDATA%\lan-lib-search\config.json` 的 `registry` > `scripts/config.json`（中心 `/skill.zip` 下发时写入）。
 - `hub_cert_sha256`（中心证书指纹）**只用于中心地址**（`pin_scope: "hub"`）；各知识库节点按自身地址走系统默认校验。
 - 库级权重：`{"weights": {"张三": 1.3}}`；自己库优先系数 `self_priority`（默认 1.05）；
-  `group_self_first` 默认已开（自己的库整体在前），写 `false` 才改成按相关度混排。
+  `group_self_first` 默认已开（自己的库整体在前，检索合并时就生效，不只是显示分组），写 `false` 才改成按相关度混排；
+  `--take` 限制返回条数（默认 20），也会真实截断合并结果。
+- 本机缓存 `last_search_refs.json`：记住最近一次搜索的 doc_ref→库 映射（保留 500 条、30 天过期），
+  `tables --doc` 不带 `--lib` 时靠它反查所属库；换机器/过期后反查不到，需显式传 `--lib`。
 - 缓存 `cache_libraries_<hash>.json` 24 h 有效，只在中心连不上时启用（并逐库探活）。
 - 并发扇出默认 **32**（`LANLIB_WORKERS` 可改，上限 64）；单库超时默认 1.2 s，连超的库压到 0.6 s，慢库放宽到 2 s，历史延迟记在 `latency.json`（30 天过期，可随手删）。
 - 数据目录默认 `%LOCALAPPDATA%\lan-lib-search`，可用 `LANLIB_HOME` 改。
@@ -130,6 +138,14 @@ python scripts/query.py bind --name 张三 --code 123456     # 6 位码向管理
 - 不要遍历、不要扫库、不要猜路径：`/api/tables` 只对索引里的文档生效（同事库靠 `doc_ref` 精确命中）。
 
 ## 版本记录
+
+- **v3.1（2026-12 第三阶段 P3-1/P3-7）**：修复/增强 6 项——
+  ① `tables --doc` 缺 `--lib` 时自动从本机最近搜索缓存 `last_search_refs.json` 反查所属库（未命中报错提示显式传 `--lib`）；
+  ② `--lib` 目标解析：精确匹配（姓名/库名/lib_key 全等）优先、无精确命中回退子串模糊（大小写不敏感），跨人多候选报错并列出候选、0 命中也报错；
+  ③ hub 通道点名同事且对方有多个共享库时，检索范围限定在其**全部**共享库（主人名作 lib 选择器 + 客户端兜底过滤），不再退化为全院泛搜；
+  ④ `--take` 与 config.json `group_self_first` 真实生效于检索合并排序（原来 take 被丢弃、分组恒开）；
+  ⑤ `tables` 打印的 markdown 表格正文也剥掉终端控制序列；HTTPError 错误体最多读 64 KB；
+  ⑥ P3-7：明文兜底保存的凭据文件在 Windows 下用 icacls 收紧 ACL 仅当前用户可读（失败非致命）。
 
 - **v3.1（2026-12 修复批次）**：修复 4 项——
   ① `--scope self` 本机通道只打 `/api/search`（绝不 federated 广播）、`--lib` 走 `owners=`/`lib=` 服务端定向；

@@ -85,19 +85,19 @@ public sealed class MountedLibraryPermissionTests : IDisposable
     }
 
     [Fact]
-    public void Plain_Member_Can_Mount_An_Existing_Markdown_Library()
+    public async Task Plain_Member_Can_Mount_An_Existing_Markdown_Library()
     {
         Assert.False(_host.IsCurrentUserAdmin);                    // 前提：这台机器的用户是普通成员
         var mountedMd = Path.Combine(_root, "mounted-md");
 
-        var resp = _http.PostAsJsonAsync("/api/v2/admin/libraries/save", new
+        var resp = await _http.PostAsJsonAsync("/api/v2/admin/libraries/save", new
         {
             id = "mounted1", name = "我拷来的资料", mode = "MountedIndex",
             mountedMarkdownDir = mountedMd, mountedIndexDbPath = "", scope = "LocalOnly",
             enabled = true, sourceFolders = Array.Empty<string>(),
-        }).GetAwaiter().GetResult();
+        });
 
-        var body = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+        var body = await resp.Content.ReadAsStringAsync();
         Assert.True(resp.StatusCode == HttpStatusCode.OK, $"普通成员挂载应当成功，实际 {(int)resp.StatusCode}：{body}");
 
         var saved = _host.Config.Libraries.FirstOrDefault(l => l.Id == "mounted1");
@@ -108,16 +108,16 @@ public sealed class MountedLibraryPermissionTests : IDisposable
     }
 
     [Fact]
-    public void Plain_Member_Creates_Libraries_As_LocalOnly_Not_Department()
+    public async Task Plain_Member_Creates_Libraries_As_LocalOnly_Not_Department()
     {
         // 挂载放开之后，默认范围仍然只能是「仅本机自用」（普通成员的库不该自动进中心名单）
         Assert.False(_host.IsCurrentUserAdmin);
-        var resp = _http.PostAsJsonAsync("/api/v2/admin/libraries/save", new
+        var resp = await _http.PostAsJsonAsync("/api/v2/admin/libraries/save", new
         {
             id = "mounted2", name = "另一个挂载", mode = "MountedIndex",
             mountedMarkdownDir = Path.Combine(_root, "mounted-md"), mountedIndexDbPath = "", scope = "Department",
             enabled = true, sourceFolders = Array.Empty<string>(),
-        }).GetAwaiter().GetResult();
+        });
         // 提交部门共享：接口允许（成员也能共享），但这里只验证挂载本身能存下来
         Assert.True(resp.StatusCode is HttpStatusCode.OK or HttpStatusCode.Forbidden or HttpStatusCode.BadRequest,
             $"意外状态码 {(int)resp.StatusCode}");

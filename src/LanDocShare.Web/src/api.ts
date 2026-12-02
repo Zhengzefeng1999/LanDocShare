@@ -300,10 +300,22 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * P3-5：只有「相对同源路径」才附带管理员令牌。
+ * 否则一个 `href="//evil.example"` 或绝对 URL 的 fetch 就能把本机令牌送到外部主机上。
+ * 判定：以单个 `/` 开头且不是协议相对的 `//`（也不再接受 `\` 变体）。
+ */
+function isSameOriginRelativePath(path: string): boolean {
+  if (typeof path !== 'string') return false;
+  if (!path.startsWith('/')) return false;
+  if (path.startsWith('//') || path.startsWith('/\\')) return false;
+  return true;
+}
+
 export async function apiFetch<T = any>(path: string, options?: RequestInit): Promise<T> {
   const headers = new Headers(options?.headers || {});
   headers.set('Accept', 'application/json');
-  if (ADMIN_TOKEN) {
+  if (ADMIN_TOKEN && isSameOriginRelativePath(path)) {
     headers.set('X-LanDoc-Admin', ADMIN_TOKEN);
   }
   if (options?.body && !headers.has('Content-Type')) {

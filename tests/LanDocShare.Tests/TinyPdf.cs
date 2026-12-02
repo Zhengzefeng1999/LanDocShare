@@ -79,7 +79,7 @@ internal static class TinyPdf
             float y = 220;
             foreach (var line in lines)
             {
-                g.DrawText(line, 90, y, font, paint);
+                g.DrawText(line, 90, y, SKTextAlign.Left, font, paint);
                 y += 86;
             }
         }
@@ -90,7 +90,7 @@ internal static class TinyPdf
         {
             var canvas = doc.BeginPage(width, height);
             using var paint2 = new SKPaint();
-            canvas.DrawBitmap(page, 0, 0, paint2);
+            canvas.DrawBitmap(page, 0, 0, SKSamplingOptions.Default, paint2);
             doc.EndPage();
             doc.Close();
         }

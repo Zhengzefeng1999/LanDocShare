@@ -509,12 +509,15 @@ public static class LibraryServerBuilder
             var libs = GetAuthorizedLocalLibraries(ctx, libFilter);
             bool multi = libs.Count > 1 && string.IsNullOrEmpty(libFilter);
 
-            var files = new List<object>();
+            var files = new List<(string SortKey, long Seq, object Row)>();
+            long seq = 0;
             foreach (var (prof, idx) in libs)
             {
                 foreach (var f in idx.GetRecent(limit, dec.IsOwner))
                 {
-                    files.Add(new
+                    // P3-9：多库合并必须按「入库时间倒序」重排，否则只是把第一座库的 limit 条排在前面，
+                    // 后面库更晚入库的文档永远进不了第一页。无 indexed_at 的老库（null）按空串处理，自然沉底。
+                    var row = new
                     {
                         path = multi ? $"{prof.Name}/{f.Path}" : f.Path,
                         raw_path = f.Path,
@@ -525,10 +528,16 @@ public static class LibraryServerBuilder
                         size = f.Size,
                         table_count = f.TableCount,
                         withdrawn = f.Withdrawn
-                    });
+                    };
+                    files.Add((f.IndexedAt ?? "", seq++, row));
                 }
             }
-            var capped = files.Take(limit).ToList();
+            var capped = files
+                .OrderByDescending(x => x.SortKey, StringComparer.Ordinal)
+                .ThenBy(x => x.Seq)
+                .Take(limit)
+                .Select(x => x.Row)
+                .ToList();
             libs.FirstOrDefault().Index?.RecordAudit(ip, dec.AuditName, "/api/recent", 200, count: capped.Count);
             return Results.Json(new { count = capped.Count, files = capped });
         });
@@ -1593,7 +1602,7 @@ public static class LibraryServerBuilder
             }
             if (incoming is null) return Results.Json(new { error = "参数为空" }, statusCode: 400);
 
-            if (incoming.Scope is ShareScope.Lan or ShareScope.People)
+            if (incoming.Scope.IsLegacyScope())
                 return Results.Json(new { error = "知识库共享范围仅支持「部门共享」或「仅本机自用」。" }, statusCode: !host.IsCurrentUserAdmin ? 403 : 400);
             // 「挂载已有知识库」（只读旁路 index.db / Markdown 目录）对所有成员开放：读什么由 Windows 文件权限决定，
             // 原库只读不改；新库的默认范围是「仅本机自用」，不会被意外共享。（2026-12-01 起，此前只给管理员）
@@ -2312,7 +2321,7 @@ public static class LibraryServerBuilder
         const long MaxCsvBytes = 2 * 1024 * 1024;
         const int MaxCsvLines = 5000;
 
-        static (bool Ok, string CsvText, string Error) ReadCsvTextFromFileOrBody(JsonElement root)
+        static (bool Ok, string CsvText, string Error) ReadCsvTextFromFileOrBody(JsonElement root, bool requireDataExtension = false)
         {
             var csvText = root.TryGetProperty("csvText", out var ct) ? ct.GetString() ?? "" : "";
             var filePath = root.TryGetProperty("filePath", out var fp) ? fp.GetString() ?? "" : "";
@@ -2321,6 +2330,14 @@ public static class LibraryServerBuilder
                 // P2-9：UNC / 设备路径直接拒绝：读一个网络共享上的 x.csv 就足以把工作台卡在 SMB 超时上
                 if (IsUnsafeLocalPath(filePath))
                     return (false, "", "不支持网络共享路径或设备路径，请把 CSV 内容直接粘贴进对话框");
+                // P3-4：管理员端点永不充当「任意本地文件读取器」——只放行花名册这两种纯文本后缀。
+                if (requireDataExtension)
+                {
+                    var ext = Path.GetExtension(filePath);
+                    if (!ext.Equals(".csv", StringComparison.OrdinalIgnoreCase) &&
+                        !ext.Equals(".txt", StringComparison.OrdinalIgnoreCase))
+                        return (false, "", "只支持 .csv / .txt 花名册文件，请改用这两种格式");
+                }
                 if (!File.Exists(filePath))
                     return (false, "", "指定的 CSV 文件不存在");
                 var info = new FileInfo(filePath);
@@ -2343,10 +2360,13 @@ public static class LibraryServerBuilder
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             try
             {
-                var (ok, csvText, err) = ReadCsvTextFromFileOrBody(doc.RootElement);
+                var (ok, csvText, err) = ReadCsvTextFromFileOrBody(doc.RootElement, requireDataExtension: true);
                 if (!ok) return Results.Json(new { error = err }, statusCode: 400);
                 var (entries, warnings) = RosterBookHelper.ParseCsv(csvText);
-                return Results.Json(new { ok = true, csvText, count = entries.Count, entries, warnings });
+                // P3-4：回执只给结构化结果（entries / warnings），不再把上传内容原样回吐。
+                // 前端预览弹窗用的一直是它自己手里那份文本，所以这里既不影响交互，
+                // 也不会在浏览器 DevTools / 代理日志里再复制一遍全院花名册。
+                return Results.Json(new { ok = true, count = entries.Count, entries, warnings });
             }
             catch (Exception ex)
             {

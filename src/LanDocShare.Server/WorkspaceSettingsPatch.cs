@@ -34,7 +34,7 @@ internal sealed class WorkspaceSettingsPatch
     {
         if (DefaultScope is { } scope && !Enum.IsDefined(scope))
             return (null, "defaultScope", "共享范围无效。");
-        if (DefaultScope is ShareScope.Lan or ShareScope.People)
+        if (DefaultScope is { } legacy && legacy.IsLegacyScope())
             return (null, "defaultScope", "共享范围仅支持「部门共享」或「仅本机自用」。");
         if (!isAdmin)
         {

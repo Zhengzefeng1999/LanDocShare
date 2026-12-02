@@ -386,6 +386,61 @@ try {
     Fail "更新包解不开：$($_.Exception.Message)。没有做任何修改。"
 }
 
+# P3-8：解压前先预检全部条目——拦截 Zip Slip（条目名里的 ..\ 或盘符 / 绝对路径，
+# 以及 Win32 下会被当成流名 / 设备名的名字）。Expand-Archive 在旧版 .NET 上对 ../.. 的处理
+# 并不总是可靠，一旦“先用后查”就已经把文件写到安装目录外面了。
+# 用 System.IO.Compression.ZipFile::OpenRead 只读打开，绝不写盘。
+function Test-ZipEntriesSafe([string]$zipPath) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+    $extractFull = [IO.Path]::GetFullPath($extract).TrimEnd('\')
+    $bad = @()
+    try {
+        $z = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+    } catch {
+        return "更新包不是可读的 zip（$($_.Exception.Message)）"
+    }
+    try {
+        foreach ($e in $z.Entries) {
+            $name = [string]$e.FullName
+            if ([string]::IsNullOrWhiteSpace($name)) { continue }
+            # 反斜杠统一成斜杠；绝对路径 / 盘符 / UNC 全部拒绝
+            $norm = $name.Replace('\', '/')
+            if ($norm.StartsWith('/') -or $norm -match '^[A-Za-z]:' -or $norm.StartsWith('//')) {
+                $bad += "绝对路径条目：$name"; continue
+            }
+            if (@($norm.Split('/') | Where-Object { $_ -eq '..' }).Count -gt 0) {
+                $bad += "包含 .. 的条目：$name"; continue
+            }
+            # Win32 保留设备名（解到任何目录都会被当成设备打开）
+            foreach ($seg in @($norm.Split('/') | Where-Object { $_ -ne '' })) {
+                $bare = ($seg -replace '\..*$', '').ToUpperInvariant()
+                if ($bare -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$') { $bad += "保留设备名条目：$name"; break }
+            }
+            # 算出来的落点必须严格在解压目录内部（最后一道）
+            try {
+                $dst = [IO.Path]::GetFullPath((Join-Path $extractFull $norm))
+            } catch { $bad += "无法解析的条目：$name"; continue }
+            if (-not $dst.StartsWith($extractFull + '\', [StringComparison]::OrdinalIgnoreCase) -and
+                -not $dst.Equals($extractFull, [StringComparison]::OrdinalIgnoreCase)) {
+                $bad += "解压后会跑到目录外：$name"
+            }
+        }
+    } finally {
+        $z.Dispose()
+    }
+    if ($bad.Count -gt 0) {
+        $preview = ($bad | Select-Object -First 5) -join "；"
+        return "更新包里有 $($bad.Count) 个不安全条目（$preview）。拒绝解压。"
+    }
+    return ''
+}
+$zipProblem = Test-ZipEntriesSafe $dl
+if ($zipProblem) {
+    Remove-Item -LiteralPath $dl -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue
+    Fail "$zipProblem 没有做任何修改。如果这是中心发的包，请让管理员重新打包发布。"
+}
+
 Say "退出程序…" DarkGray
 if (-not (Stop-App)) {
     Remove-Item -LiteralPath $dl -Force -ErrorAction SilentlyContinue
@@ -460,6 +515,39 @@ try {
         }
     }
     if (-not $healthy) { throw ("新版本健康检查未通过：" + $readyProblem) }
+
+    # P3-8：就绪标记只说明「进程自己认为起来了」。再补一次回环 /api/health 实探：
+    # 真请求本层的 Kestrel + 鉴权短路分支，能抓到「标记写了但服务端口没听」这类半启动。
+    # 探测地址从就绪标记里的 port 取（没有就用 8767），并核对返回的 pid 是本次启动的进程。
+    $probePort = 8767
+    try {
+        $readyInfo = Get-Content -LiteralPath $readyFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $names = @($readyInfo.PSObject.Properties.Name)
+        if ($names -contains 'localPort' -and [int]$readyInfo.localPort -gt 0) { $probePort = [int]$readyInfo.localPort }
+        elseif ($names -contains 'port' -and [int]$readyInfo.port -gt 0) { $probePort = [int]$readyInfo.port }
+    } catch { }
+    $healthUrl = "http://127.0.0.1:$probePort/api/health"
+    $healthOk = $false
+    $healthProblem = '回环 /api/health 还没响应'
+    for ($i = 0; $i -lt 15; $i++) {
+        Start-Sleep -Milliseconds 800
+        try {
+            $h = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 5 -Method Get
+            if ($null -eq $h -or [string]::IsNullOrWhiteSpace([string]$h.status)) { $healthProblem = '健康检查返回为空'; continue }
+            if ("$($h.status)" -ne 'online') { $healthProblem = "健康检查状态是 $($h.status)"; continue }
+            if (($h.PSObject.Properties.Name -contains 'pid') -and "$($h.pid)" -ne "$startedPid") {
+                $healthProblem = "健康检查来自进程 $($h.pid)，不是本次启动的 $startedPid"
+                continue
+            }
+            $healthOk = $true
+            break
+        } catch {
+            $healthProblem = "回环 /api/health 实探失败：$($_.Exception.Message)"
+            continue
+        }
+    }
+    if (-not $healthOk) { throw ("新版本回环健康探测未通过：" + $healthProblem) }
+    Say "回环 /api/health 实探通过（端口 $probePort，进程 $startedPid）" DarkGray
 
     Remove-Item -LiteralPath $dl -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue

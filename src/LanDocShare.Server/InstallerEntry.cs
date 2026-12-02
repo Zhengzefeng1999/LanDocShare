@@ -30,7 +30,6 @@ public static class InstallerEntry
         {
             if (string.IsNullOrWhiteSpace(version)) return "版本号为空，未核对卸载项";
             var appFull = Path.GetFullPath(appDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            var sizeKb = DirectorySizeKilobytes(appFull);
 
             foreach (var hive in new[] { Registry.CurrentUser, Registry.LocalMachine })
             {
@@ -43,6 +42,10 @@ public static class InstallerEntry
                 try { locationFull = Path.GetFullPath(location).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar); }
                 catch { continue; }                                                    // 登记的安装位置不是合法路径：不认
                 if (!locationFull.Equals(appFull, StringComparison.OrdinalIgnoreCase)) continue;   // 不是这一份安装
+
+                // P3-9：确认「就是这一份安装」之后才去算目录体积。便携版（没有卸载项）以前会先把整个程序目录
+                // 递归数一遍字节，白花几百毫秒到几秒（带符号链接或网络盘时更久），而结果根本用不上。
+                var sizeKb = DirectorySizeKilobytes(appFull);
 
                 var current = key.GetValue("DisplayVersion") as string ?? "";
                 // P3：EstimatedSize 正常情况下是 REG_DWORD，但被别的安装器 / 手工改成 REG_SZ、QWORD、
@@ -113,15 +116,32 @@ public static class InstallerEntry
         }
     }
 
-    /// <summary>目录总大小（KB，整除 1024），与安装包写 EstimatedSize 的算法一致。读不了的目录按 0 算。</summary>
+    /// <summary>
+    /// 目录总大小（KB，整除 1024），与安装包写 EstimatedSize 的算法一致。读不了的目录按 0 算。
+    /// P3-9：跳过 reparse point（符号链接 / 目录联接）—— 否则一个指向上层目录或网络盘的链接
+    /// 就能让「数一下体积」变成无限递归或几十分钟的 SMB 等待（主线程启动路径上不能出现这种开销）。
+    /// 注意 AttributesToSkip 是覆盖而不是追加默认值（默认是 Hidden|System），所以这里要写全。
+    /// </summary>
     private static int DirectorySizeKilobytes(string dir)
     {
         long bytes = 0;
         try
         {
-            foreach (var file in Directory.EnumerateFiles(dir, "*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true }))
+            var options = new EnumerationOptions
             {
-                try { bytes += new FileInfo(file).Length; } catch { }
+                RecurseSubdirectories = true,
+                IgnoreInaccessible = true,
+                AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.Hidden | FileAttributes.System
+            };
+            foreach (var file in Directory.EnumerateFiles(dir, "*", options))
+            {
+                try
+                {
+                    var info = new FileInfo(file);
+                    if (info.LinkTarget is not null) continue;   // 兜底：单文件级符号链接同样不计
+                    bytes += info.Length;
+                }
+                catch { }
             }
         }
         catch { return 0; }

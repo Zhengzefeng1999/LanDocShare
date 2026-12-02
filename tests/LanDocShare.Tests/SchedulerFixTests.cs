@@ -131,7 +131,7 @@ public sealed class SchedulerFixTests : IDisposable
         coord.ScanLibrary("m");                                          // 卡片上的「立即更新」
         // 界面等的就是这个信号：这一库「最近一轮处理结束」的时刻变新了
         WaitUntil(() => coord.RefreshSnapshotForLibrary(idx).ScanDoneTick > tickBefore, 15000, "点名后这一库处理结束（scanDoneTick 变新）");
-        Assert.False(coord.RefreshSnapshotForLibrary(idx).Phase.Contains("converting"));
+        Assert.DoesNotContain("converting", coord.RefreshSnapshotForLibrary(idx).Phase);
         WaitUntil(() => coord.GetWorkspaceSummary().TotalVisibleDocs >= 2, 15000, "点名后挂载库被同步，新文档入库");
         WaitUntil(() => !pending.ContainsKey("m"), 5000, "点名被消费");
     }

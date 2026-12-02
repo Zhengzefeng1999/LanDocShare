@@ -1204,7 +1204,8 @@ public sealed class RegistryHubStore
             var code = GenerateActivationCode(c => _activationCodes.ContainsKey(c));
             if (string.IsNullOrWhiteSpace(code))
                 return (false, "激活码生成冲突，请稍后重试", null);
-            var pending = new PendingActivationCode(code, user.Username, DateTime.UtcNow.AddMinutes(10));
+            // P3-2：携带「已失败次数」，同一码错 5 次即作废（激活码只有 6 位数字，必须防线穷举）
+            var pending = new PendingActivationCode(code, user.Username, DateTime.UtcNow.AddMinutes(10), 0);
             _activationCodes[code] = pending;
             Audit("activation-code.issue", "", user.Username, "", "ok", $"by={actorRole}");
             return (true, "", pending);
@@ -1268,6 +1269,11 @@ public sealed class RegistryHubStore
 
     public const string SkillBoundSource = "SkillActivationCode";
     public const int SkillTokenBytes = 32;
+    /// <summary>P3-2：同一个激活码最多错这么多轮就作废，防止 6 位数字被在线穷举。</summary>
+    public const int SkillCodeMaxFailures = 5;
+    /// <summary>P3-2：对外统一失败提示——不区分「账号不存在 / 已停用 / 激活码无效」，避免被拿来探测花名册。</summary>
+    public const string SkillBindFailureMessage =
+        "姓名或激活码无法通过校验，请核对后重试；激活码连续输错 5 次即作废，请向管理员重新获取";
 
     /// <summary>
     /// 用一次性 6 位激活码换取只读 Skill 令牌。成功时返回**明文令牌**（仅此一次）。
@@ -1287,23 +1293,32 @@ public sealed class RegistryHubStore
 
         lock (_usersLock)
         {
+            // P3-2：三条失败分支（账号不存在 / 已停用 / 激活码无效或对不上）对外一律同一句话、同一个 401，
+            // 只有服务端审计里才区分原因——否则攻击者能拿它当花名册探测器。
             var user = FindUserByNameUnsafe(cleanName);
+            var codeHit = _activationCodes.TryGetValue(code, out var pending)
+                          && pending is not null
+                          && pending.ExpiresAt > DateTime.UtcNow;
             if (user is null || user.DeletedAtUnix > 0)
             {
                 Audit("skill.bind", normIp, cleanName, "", "rejected", "账号不存在");
-                return (false, "全院花名册中未找到该账号，请联系管理员", "", "", "");
+                return (false, SkillBindFailureMessage, "", "", "");
             }
             if (!user.Enabled)
             {
                 Audit("skill.bind", normIp, cleanName, "", "rejected", "账号已停用");
-                return (false, "该账号已被停用，请联系管理员", "", "", "");
+                return (false, SkillBindFailureMessage, "", "", "");
             }
-            if (!_activationCodes.TryGetValue(code, out var pending) ||
-                pending.ExpiresAt <= DateTime.UtcNow ||
-                !pending.Username.Equals(user.Username, StringComparison.OrdinalIgnoreCase))
+            if (!codeHit || !pending!.Username.Equals(user.Username, StringComparison.OrdinalIgnoreCase))
             {
-                Audit("skill.bind", normIp, user.Username, "", "rejected", "激活码无效或过期");
-                return (false, "激活码无效、已过期或与当前姓名不匹配，请联系管理员重新生成", "", "", "");
+                // 计数器挂在这个用户名下那条待用码上（不管对方提交的是哪个 6 位数）：
+                // 否则攻击者随便填不存在的码，永远碰不到任何计数器，穷举根本挡不住。
+                // 代价是别人可以拿 5 次错码把某人的待用码打废（DoS），但码只有 10 分钟寿命、
+                // 管理员一条命令就能重发 —— 相比被在线穷举出令牌，这个取舍是值得的。
+                var invalidated = BumpSkillCodeFailureUnsafe(user.Username);
+                Audit("skill.bind", normIp, user.Username, "", "rejected",
+                    invalidated ? "激活码校验失败（连续失败达上限，已作废）" : "激活码无效或过期或姓名不匹配");
+                return (false, SkillBindFailureMessage, "", "", "");
             }
 
             // 32 字节高熵令牌；服务端只存 SHA-256 哈希
@@ -1331,6 +1346,32 @@ public sealed class RegistryHubStore
             Audit("skill.bind", normIp, user.Username, deviceId, "ok", "只读 Skill 凭据已签发");
             return (true, "", token, user.Username, user.Department);
         }
+    }
+
+    /// <summary>
+    /// P3-2：记一次激活码校验失败；同一个用户那条待用码失败达 <see cref="SkillCodeMaxFailures"/> 次就整条作废。
+    /// 调用方必须在 <see cref="_usersLock"/> 内。返回 true 表示本次把码作废了。
+    /// 作废之后同一姓名再试只会拿到统一的失败提示，看不出码是被打废了还是本来就不对。
+    /// </summary>
+    private bool BumpSkillCodeFailureUnsafe(string username)
+    {
+        var name = (username ?? "").Trim();
+        if (name.Length == 0) return false;
+        foreach (var kv in _activationCodes)
+        {
+            if (!kv.Value.Username.Equals(name, StringComparison.OrdinalIgnoreCase)) continue;
+            var next = kv.Value with { FailedAttempts = kv.Value.FailedAttempts + 1 };
+            if (next.FailedAttempts >= SkillCodeMaxFailures)
+            {
+                _activationCodes.TryRemove(kv.Key, out _);
+                Audit("activation-code.invalidate", "", kv.Value.Username, "", "rejected",
+                    $"激活码连续校验失败 {next.FailedAttempts} 次已作废");
+                return true;
+            }
+            _activationCodes[kv.Key] = next;
+            return false;
+        }
+        return false;
     }
 
     /// <summary>校验 Skill 只读令牌（只比对哈希；已停用/已吊销/已删号一律不认）。</summary>
@@ -2031,7 +2072,7 @@ public sealed class RegistryHubStore
     /// <summary>同 GetPublishedReleaseInfo，但一并返回 latest.json 里的发布形态 flavor（第十轮 T9：flavor 非空时进签名串）。</summary>
     public (ReleaseManifestDto Manifest, string Flavor) GetPublishedReleaseWithFlavor(WorkspaceConfig cfg)
     {
-        string zipPath = ResolvePublishedPackagePath(cfg);
+        string? zipPath = ResolvePublishedPackagePath(cfg);
 
         if (string.IsNullOrEmpty(zipPath))
         {
@@ -2138,7 +2179,7 @@ public sealed class RegistryHubStore
     /// </summary>
     public ReleaseManifestDto? GetPublishedPortableRelease(WorkspaceConfig cfg)
     {
-        string stdZip = ResolvePublishedPackagePath(cfg);
+        string? stdZip = ResolvePublishedPackagePath(cfg);
         if (string.IsNullOrEmpty(stdZip)) return null;
         var dir = Path.GetDirectoryName(stdZip)!;
         string zipPath = Path.Combine(dir, PortableZipFileName);
@@ -2394,11 +2435,41 @@ public static class RegistryHubServerHost
         // 证书由调用方通过环境变量或设置提供，见 LanDocRuntimeHost.HubCertificate。
         builder.WebHost.ConfigureKestrel(k =>
         {
+            // P3-6：在传输层就把请求体限在 4 MB（应用层另有 2 MB 的业务上限）。
+            // 原来 Kestrel 默认是 30 MB，一个未经认证的 POST 就能让进程为几十 MB 的 body 分配缓冲区；
+            // 传输层限死后，超限请求在读取阶段就被 413 拒掉，根本不会走进 MemoryStream。
+            k.Limits.MaxRequestBodySize = 4 * 1024 * 1024;
             if (certificate is not null)
                 k.ListenAnyIP(port, endpoint => endpoint.UseHttps(certificate));
             else
                 k.ListenAnyIP(port);
         });
+
+        // P3-6：中心接受的 Host 只允许三类：回环（浏览器在本机直接访问）、IP 字面量（内网用 IP 互相访问）、
+        // 以及调用方显式配置的 RegistryUrl / BackupRegistryUrls 主机（用域名反代时）。
+        // 其余一律 421 Misdirected Request —— 防止别人拿自己的域名解析到中心 IP、
+        // 把中心页面套在仿冒站点上（DNS rebinding / 域名伪装点击劫持）。
+        var allowedHubHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "localhost", "127.0.0.1", "::1" };
+        try
+        {
+            var cfgForHosts = getConfig();
+            foreach (var raw in new[] { cfgForHosts.RegistryUrl }.Concat(cfgForHosts.BackupRegistryUrls ?? []))
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                if (Uri.TryCreate(raw.Trim(), UriKind.Absolute, out var hu) && !string.IsNullOrWhiteSpace(hu.Host))
+                    allowedHubHosts.Add(hu.Host.Trim('[', ']'));
+            }
+        }
+        catch { }
+        static bool IsAllowedHubHost(HttpContext ctx, HashSet<string> allowed)
+        {
+            var host = ctx.Request.Host.Host;
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            host = host.Trim('[', ']');
+            if (allowed.Contains(host)) return true;
+            // IP 字面量放行（内网用 IP 直连是最常见的部署形态；域名必须显式配置）
+            return System.Net.IPAddress.TryParse(host, out _);
+        }
 
         var app = builder.Build();
         // P3：中心的基础安全响应头。中心是全院唯一的信任锚，页面里既渲染库名也渲染 URL，
@@ -2409,6 +2480,20 @@ public static class RegistryHubServerHost
             ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
             ctx.Response.Headers["X-Frame-Options"] = "DENY";
             ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
+            // P3-6：基础 CSP。中心自己只返回 JSON + 一张极简静态首页（内联 style、无脚本），
+            // 所以默认可以收到最紧：只要同源 + 内联样式，其余全部 none。
+            // 这样即便某条响应被注入 HTML/脚本，浏览器也不会执行它、不会外联任何地方。
+            ctx.Response.Headers["Content-Security-Policy"] =
+                "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; " +
+                "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+            // P3-6：Host 校验（见上方 allowedHubHosts）
+            if (!IsAllowedHubHost(ctx, allowedHubHosts))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status421MisdirectedRequest;
+                ctx.Response.ContentType = "application/json; charset=utf-8";
+                await ctx.Response.WriteAsync("{\"error\":\"unexpected host\"}", ctx.RequestAborted);
+                return;
+            }
             try
             {
                 await next();
@@ -2473,25 +2558,6 @@ public static class RegistryHubServerHost
                 bytes = bytes[3..];
             return (Encoding.UTF8.GetString(bytes), Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
         }
-
-        /// <summary>/api/update 里的便携版子清单（供 self-contained 安装使用）；老客户端不认识这个字段，直接忽略。</summary>
-        static object? PortablePayload(ReleaseManifestDto? m) =>
-            m is null ? null : new
-            {
-                ok = true,
-                available = m.Available,
-                version = m.Version,
-                sha256 = m.Sha256,
-                size = m.Size,
-                released_at = m.ReleasedAt,
-                notes = m.Notes,
-                download_url = m.DownloadUrl,
-                hubDeviceId = m.HubDeviceId,
-                signature = m.Signature,
-                releaseSignature = m.ReleaseSignature,
-                releaseKeyFingerprint = m.ReleaseKeyFingerprint,
-                flavor = "self-contained"
-            };
 
         bool GuardCidr(HttpContext ctx, out string clientIp)
         {
@@ -3176,7 +3242,6 @@ public static class RegistryHubServerHost
             var gate = new SemaphoreSlim(8, 8);
             var tasks = entries.Select(async (RegisteredLibraryEntry e) =>
             {
-                (RegisteredLibraryEntry? Entry, List<Dictionary<string, object>>? Hits) outcome;
                 try
                 {
                     await gate.WaitAsync(cts.Token).ConfigureAwait(false);
@@ -3206,7 +3271,13 @@ public static class RegistryHubServerHost
                 results.AddRange(hits);
             }
 
-            store.Audit("skill.search", ip, id.Name, "", "ok", $"q={query} libs={entries.Count} answered={answered} hits={results.Count}");
+            // P3-2：泛搜（未指定库/文档）绝不把明文查询词写进中心审计——审计文件是全员可读的普通文本。
+            // 只落「查询长度 + 词项数」这类不可反推的统计量；限定库/取表仍然记 lib/doc_ref（那是对象标识，不是正文检索词）。
+            var auditDetail = libSelector.Length > 0
+                ? $"q_len={query.Length} lib={libSelector} libs={entries.Count} answered={answered} hits={results.Count}"
+                : $"q_len={query.Length} q_terms={query.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length} " +
+                  $"libs={entries.Count} answered={answered} hits={results.Count}";
+            store.Audit("skill.search", ip, id.Name, "", "ok", auditDetail);
             return Results.Json(new
             {
                 ok = true,

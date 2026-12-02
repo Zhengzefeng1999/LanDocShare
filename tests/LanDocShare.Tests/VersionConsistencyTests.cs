@@ -167,7 +167,11 @@ public class ReleaseCompatibilityTests
         var expected = inIss.Groups[1].Value;
         Assert.Equal(expected, inBuild.Groups[1].Value, StringComparer.OrdinalIgnoreCase);
         Assert.Equal(expected, UpdateService.InstallerAppId.Trim('{', '}'), StringComparer.OrdinalIgnoreCase);
-        Assert.Equal(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\{" + expected + "}_is1",
-            UpdateService.InstallerUninstallSubKey, StringComparer.OrdinalIgnoreCase);
+        // P3-10：UpdateService.InstallerUninstallSubKey 是常量，xUnit2000 要求常量放 expected 位；
+        // 大小写不敏感，直接用 Assert.True + OrdinalIgnoreCase 比，报错信息里两边的值都能看到。
+        var uninstallSubKeyFromIss = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\{" + expected + "}_is1";
+        Assert.True(
+            string.Equals(UpdateService.InstallerUninstallSubKey, uninstallSubKeyFromIss, StringComparison.OrdinalIgnoreCase),
+            $"卸载项注册表路径不一致：代码 {UpdateService.InstallerUninstallSubKey}，安装脚本 {uninstallSubKeyFromIss}");
     }
 }

@@ -223,7 +223,7 @@ public sealed class AccountAndRoleTests : IDisposable
             // 单测不得指向生产登记中心（8767 已废弃但仍在主中心发版根目录附近），
             // StartAsync 会立即心跳 POST /register，把测试夹具写进真实中心。
             RegistryUrl = "http://127.0.0.1:9",
-            DefaultScope = ShareScope.Lan, // 故意预设为 Lan，验证启动时自动收紧
+            DefaultScope = ShareScopeCompat.LegacyLan, // 故意预设为旧「内网全员」，验证启动时自动收紧
             EnableLanDiscovery = false,
             Fence = new IntranetFenceConfig { PinnedHubPublicKeyPem = hubId.PublicKeyPem },
             AccountSession = new UserAccountSession

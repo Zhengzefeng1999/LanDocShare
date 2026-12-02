@@ -139,8 +139,8 @@ public sealed class HelperToolTests : IDisposable
             g.Clear(SKColors.White);
             using var font = new SKFont(TinyPdf.LoadCjkTypeface(), 40);
             using var paint = new SKPaint { Color = SKColors.Black, IsAntialias = true };
-            g.DrawText("水库调度规程规定防洪高水位为二十点五零米", 60, 110, font, paint);
-            g.DrawText("鄱阳湖蓄滞洪区安全工程二零二六年度汛方案", 60, 230, font, paint);
+            g.DrawText("水库调度规程规定防洪高水位为二十点五零米", 60, 110, SKTextAlign.Left, font, paint);
+            g.DrawText("鄱阳湖蓄滞洪区安全工程二零二六年度汛方案", 60, 230, SKTextAlign.Left, font, paint);
         }
         var text = PdfAndOcrEngine.RecognizePngWithTesseract(tess, PdfAndOcrEngine.EncodePng(bmp));
         Assert.Contains("调度规程", text);

@@ -181,7 +181,7 @@ public sealed class SecurityHardeningTests : IDisposable
             EnableLanDiscovery = false,
             Libraries =
             [
-                new LibraryProfile { Id = "p1", Name = "只给三个人看的库", Scope = ShareScope.People }
+                new LibraryProfile { Id = "p1", Name = "只给三个人看的库", Scope = ShareScopeCompat.LegacyPeople }
             ]
         };
         var path = Path.Combine(_root, "workspace.json");

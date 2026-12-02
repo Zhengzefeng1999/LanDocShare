@@ -842,7 +842,9 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                     bool mountNeedsFirst = !_mountNeedsFirstSync.IsEmpty;
                     bool runMountPass = forced || !_mountSyncedOnce || mountDirty || directedOnly || mountNeedsFirst;
                     // P2-12：_abortCts 的释放/重建在锁内完成，与 StopCurrentScan 的 Cancel 互不踩踏
-                    var mountToken = ReplaceAbortCts(ct).Token;
+                    // P3-10：ReplaceAbortCts 声明返回可空；这里没有它就不可能继续跑，直接给出非空保证。
+                    var mountCts = ReplaceAbortCts(ct) ?? throw new InvalidOperationException("abort CTS 创建失败");
+                    var mountToken = mountCts.Token;
                     foreach (var (_, idx) in (runMountPass ? _indices : []))
                     {
                         if (_abortCurrentRun || ct.IsCancellationRequested) break;

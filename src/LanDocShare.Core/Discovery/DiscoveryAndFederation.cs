@@ -1347,7 +1347,10 @@ public sealed class DiscoveryAndFederationService : IDisposable
             var docKey = foldedPath.Length > 0
                 ? $"{libTag}|{NormText(hit.Ext)}|{foldedPath}"
                 : $"{libTag}|{NormText(hit.Title)}|{NormText(hit.Ext)}|{FoldKeyPath(Path.GetFileName(hit.Path ?? ""))}";
-            var src = new FederatedHitSource(hit.LibOwner, hit.LibName, hit.LibKey, hit.LibId, hit.Path, hit.RawPath, hit.TableCount, hit.DocRef);
+            // P3-10：FederatedHitSource 的 LibKey / Path 是不可空参数，而上游 DTO 允许空——
+            // 在入口处就归一化（空值转空串），别把「可能为 null」带到跨库合并与导出路径上。
+            var src = new FederatedHitSource(hit.LibOwner ?? "", hit.LibName ?? "", hit.LibKey ?? "", hit.LibId,
+                hit.Path ?? "", hit.RawPath, hit.TableCount, hit.DocRef);
             if (!seen.TryGetValue(docKey, out var entry))
             {
                 var locs = new List<string> { $"{hit.LibOwner}:{hit.Path}" };

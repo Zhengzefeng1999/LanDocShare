@@ -5,9 +5,9 @@
     （VersionConsistencyTests 会在两者不一致时让测试失败）。
   -->
   <PropertyGroup>
-    <VersionPrefix>1.3.0</VersionPrefix>
-    <FileVersion>1.3.0.0</FileVersion>
-    <ProductVersion>1.3.0</ProductVersion>
+    <VersionPrefix>1.3.1</VersionPrefix>
+    <FileVersion>1.3.1.0</FileVersion>
+    <ProductVersion>1.3.1</ProductVersion>
 
     <!--
       Release 配置不生成/不发布 PDB：

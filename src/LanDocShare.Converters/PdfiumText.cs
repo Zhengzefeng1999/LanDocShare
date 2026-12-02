@@ -26,7 +26,7 @@ internal static class PdfiumGate
     public static readonly object Sync = new();
 }
 
-internal static class PdfiumText
+public static class PdfiumText
 {
     [DllImport("pdfium", ExactSpelling = true)]
     private static extern IntPtr FPDF_LoadMemDocument64(IntPtr data, nuint size, string? password);
@@ -79,6 +79,11 @@ internal static class PdfiumText
 
     public sealed record Outcome(string Text, int PageCount, string? Error);
 
+    /// <summary>P2-15：单页文字上限。异常 PDF（几百万个重叠字形）不能把内存 / 索引拖垮。</summary>
+    public const int MaxCharsPerPage = 200_000;
+    /// <summary>P2-15：整份文档文字上限，超限安全截断并停止循环。</summary>
+    public const int MaxCharsPerDocument = 5_000_000;
+
     /// <summary>
     /// 取整份 PDF 的文字。失败时 Text 为空、Error 写可读原因（给失败清单用）。
     /// 页数超过 <paramref name="maxPages"/> 的只取前 maxPages 页（与文字层抽取的页数上限一致）。
@@ -124,6 +129,13 @@ internal static class PdfiumText
             for (int i = 0; i < limit; i++)
             {
                 ct.ThrowIfCancellationRequested();
+                // P2-15：整档截断 —— 已到 5,000,000 字符上限就停止循环（后面页不再取）。
+                // 说明文字写进错误位，调用方知道这是「截断」而不是「完整提取」。
+                if (text.Length >= MaxCharsPerDocument)
+                {
+                    text.Append("\n\n[文档过长，已截断]");
+                    return new Outcome(text.ToString(), pageCount, "pdfium_text_truncated: 文字超过 5,000,000 字符上限，已截断");
+                }
                 var page = FPDF_LoadPage(document, i);
                 if (page == IntPtr.Zero) continue;
                 try
@@ -134,12 +146,17 @@ internal static class PdfiumText
                     {
                         int count = FPDFText_CountChars(textPage);
                         if (count <= 0) continue;
+                        // P2-15：单页截断 —— 一页最多取 200,000 字符
+                        if (count > MaxCharsPerPage) count = MaxCharsPerPage;
                         var buffer = new ushort[count + 1];
                         int written = FPDFText_GetText(textPage, 0, count, buffer);
                         if (written <= 1) continue;
                         var pageText = Encoding.Unicode.GetString(MemoryMarshal.AsBytes(buffer.AsSpan(0, written - 1)).ToArray());
                         pageText = Tidy(pageText);
                         if (pageText.Length == 0) continue;
+                        // P2-15：追加前再看一眼整档余量，最多截到 MaxCharsPerDocument 为止
+                        if (text.Length + pageText.Length > MaxCharsPerDocument)
+                            pageText = pageText[..(MaxCharsPerDocument - text.Length)];
                         if (text.Length > 0) text.Append("\n\n");
                         text.Append(pageText);
                     }

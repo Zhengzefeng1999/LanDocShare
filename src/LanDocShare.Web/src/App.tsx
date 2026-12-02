@@ -301,7 +301,10 @@ export const App: React.FC = () => {
   // 以前缺省 true —— 任何一次接口字段缺失（老服务端、脱敏响应、网络中间态）都会把普通成员
   // 当成管理员，界面上直接露出「内网围栏与设置」「部门成员与角色」这些入口。
   const isAdminRole = account?.isAdmin === true;
-  const isSuperAdminRole = isAdminRole;
+  // P2-13：isSuperAdmin 用后端独立下发的 isSuperAdmin 字段判定，不再与 isAdmin 混同——
+  // 普通 Admin（中心签发的部门管理员）不能进「内网围栏与设置」这类超管专属页面。
+  // 老服务端缺字段时按 false 处理（fail-closed，与 isAdmin 同样的缺省原则）。
+  const isSuperAdminRole = account?.isSuperAdmin === true;
   const updateInfo = dashboard?.update;
   const hasUpdate = !!updateInfo?.hasUpdate;
   const totalVisible = dashboard?.libraries.reduce((s, x) => s + x.progress.visibleDocs, 0) ?? 0;

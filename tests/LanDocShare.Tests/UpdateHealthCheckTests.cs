@@ -34,7 +34,11 @@ public class UpdateHealthCheckTests
         // 健康检查带令牌（主路径 + 回环探测两条都带）
         Assert.Contains("node_identity.json", script);
         Assert.Contains("$healthHeaders['X-LanDoc-Admin'] = $adminToken", script);
-        Assert.Contains("/api/health') -Headers $healthHeaders", script);
+
+        // P2-9：ready 文件里的 url 必须是回环地址才允许携带令牌；非回环 → 探测不带令牌（必然 403 → 走回滚），绝不外发
+        Assert.Contains("([Uri]$readyUrlStr).IsLoopback", script);
+        Assert.Contains("if (-not $readyIsLoopback) { $readyHeaders = @{} }", script);
+        Assert.Contains("/api/health') -Headers $readyHeaders", script);
         Assert.Contains("/api/health\" -Headers $healthHeaders", script);
 
         // 证书放行：编译委托是主路径，源码内联在脚本里（不从安装目录读文件、不依赖尚未赋值的变量）

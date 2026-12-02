@@ -61,20 +61,28 @@ class _DataBlob(ctypes.Structure):
     _fields_ = [("cbData", wt.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
 
 
-def _blob(data: bytes) -> _DataBlob:
+def _blob(data: bytes):
+    """构造 CRYPT_DATA_BLOB。
+
+    P2-15（UAF 修复）：必须把 create_string_buffer 分配的缓冲区一并返回、由调用方保持在局部引用，
+    直到 CryptProtectData / CryptUnprotectData 返回。旧实现只返回 blob —— buf 在函数返回后立即
+    失去引用，一旦 GC 回收，blob.pbData 就是悬垂指针（use-after-free），DPAPI 可能读到已释放内存：
+    轻则签名随机性坏掉，重则读到敏感堆内存、进程崩溃。
+    """
     buf = ctypes.create_string_buffer(data, len(data))
-    return _DataBlob(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    return _DataBlob(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), buf
 
 
 def dpapi_protect(data: bytes) -> bytes:
     """用当前用户凭据加密（Windows DPAPI）。"""
     crypt32 = ctypes.windll.crypt32
     kernel32 = ctypes.windll.kernel32
-    blob_in = _blob(data)
+    blob_in, in_buf = _blob(data)   # in_buf 必须活到 CryptProtectData 返回
     blob_out = _DataBlob()
     ok = crypt32.CryptProtectData(
         ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)
     )
+    del in_buf   # 到这里才能放行 GC
     if not ok:
         raise OSError(f"CryptProtectData 失败: {kernel32.GetLastError()}")
     try:
@@ -86,11 +94,12 @@ def dpapi_protect(data: bytes) -> bytes:
 def dpapi_unprotect(data: bytes) -> bytes:
     crypt32 = ctypes.windll.crypt32
     kernel32 = ctypes.windll.kernel32
-    blob_in = _blob(data)
+    blob_in, in_buf = _blob(data)   # in_buf 必须活到 CryptUnprotectData 返回
     blob_out = _DataBlob()
     ok = crypt32.CryptUnprotectData(
         ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)
     )
+    del in_buf
     if not ok:
         raise OSError(
             f"CryptUnprotectData 失败（{kernel32.GetLastError()}）："

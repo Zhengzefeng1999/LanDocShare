@@ -26,4 +26,13 @@
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
   </ItemGroup>
+  <ItemGroup>
+    <!-- P2-16：xunit.runner.json 随测试产物复制到输出目录（默认并行度 4），
+         并配合 [Collection("NativeRender")] 把走 Skia / PDFium / PDFtoImage 原生库的测试类串行化，
+         根治多线程并发调用非线程安全原生库导致的 Skia tryAllocPixels 原生崩溃
+         （直接 dotnet test 无参运行即可稳定全绿）。 -->
+    <None Update="xunit.runner.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
 </Project>

@@ -1047,7 +1047,15 @@ public sealed class UpdateService
                         }
                         if ($info.version -eq $expectedVersion -and $info.url) {
                             try {
-                                $rj = Invoke-WebRequest -Uri ($info.url.TrimEnd('/') + '/api/health') -Headers $healthHeaders -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
+                                # P2-9：ready 文件里的 url 必须是回环地址才允许携带本机管理令牌 ——
+                                # ready 文件内容可被同目录写入方操控；若 url 被改成任意远程地址，
+                                # 令牌就会随健康检查发出去。非回环 → 不带令牌探测（必然 403、走回滚），绝不外发。
+                                $readyUrlStr = [string]$info.url
+                                $readyIsLoopback = $false
+                                try { $readyIsLoopback = ([Uri]$readyUrlStr).IsLoopback } catch { }
+                                $readyHeaders = $healthHeaders
+                                if (-not $readyIsLoopback) { $readyHeaders = @{} }
+                                $rj = Invoke-WebRequest -Uri ($readyUrlStr.TrimEnd('/') + '/api/health') -Headers $readyHeaders -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
                                 $jj = $rj.Content | ConvertFrom-Json
                                 # 同样核对进程号（新版本都会带 pid）：响应必须来自本次启动的进程，而不是同版本的其它实例；缺 pid 一律不认
                                 if ([string]::IsNullOrWhiteSpace([string]$jj.pid) -or "$($jj.pid)" -ne "$($script:startedPid)") { throw 'health answered by another process' }

@@ -165,11 +165,11 @@ public sealed class V11FeatureTests : IDisposable
         var adminDir = Path.Combine(_root, "admin_appdata");
         var adminId = NodeIdentityStore.LoadOrCreate(adminDir);
         var now = DateTimeOffset.UtcNow;
-        var sig = hubId.SignAccountSession("普通管理员", UserRole.Admin, adminId.DeviceId, now.ToString("O"), now.AddDays(7).ToString("O"));
+        var sig = hubId.SignAccountSession("张三超管", UserRole.SuperAdmin, adminId.DeviceId, now.ToString("O"), now.AddDays(7).ToString("O"));
 
         var cfg = new WorkspaceConfig
         {
-            OwnerName = "普通管理员",
+            OwnerName = "张三超管",
             Department = "水文所",
             // 单测不得使用生产登记中心地址：StartAsync 会立即心跳 POST /register，
             // 把测试夹具（普通管理员 / 水文所）写进真实中心，污染全员可查名单。
@@ -184,9 +184,9 @@ public sealed class V11FeatureTests : IDisposable
             },
             AccountSession = new UserAccountSession
             {
-                Username = "普通管理员",
+                Username = "张三超管",
                 Department = "水文所",
-                Role = UserRole.Admin,
+                Role = UserRole.SuperAdmin,
                 VerifiedIp = "10.91.249.180",
                 AuthMode = "StaticIp",
                 HubUrl = "http://127.0.0.1:9",
@@ -202,7 +202,8 @@ public sealed class V11FeatureTests : IDisposable
         await using var host = new LanDocRuntimeHost(cfg, cfgPath, adminDir);
         await host.StartAsync(overridePort: 0);
 
-        // v1.1.2 起角色精简为「管理员 / 普通用户」两级，管理员即最高权限（兼容历史超管账号）
+        // P2-13 起：围栏/锚点设置是超管专属；这里用 SuperAdmin 会话回归「最高权限账号不被锁围栏」。
+        // 普通 Admin 现在会被 ClampMemberShareScopes 锁回 EnforceIntranetOnly（不再混同超管）。
         Assert.True(host.IsCurrentUserAdmin);
         Assert.True(host.IsCurrentUserSuperAdmin);
         Assert.False(host.Config.Fence.EnforceIntranetOnly);

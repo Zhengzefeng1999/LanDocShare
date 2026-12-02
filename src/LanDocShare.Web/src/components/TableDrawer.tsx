@@ -119,6 +119,42 @@ function renderRows(rows: TableCell[][]) {
   ));
 }
 
+/**
+ * P2-13：从【已净化解析后的表格结构】重建安全 HTML，供「复制 HTML」使用。
+ * 绝不直接复制原始 item.markdown —— 那是同事文档里的不可信输入，里面可能带着 <script>、
+ * 事件属性或外链图片；粘贴进邮件 / 文档时就等于替攻击者二次投递。
+ * 这里只输出 <table><thead><tbody><tr><th><td> 与白名单属性（scope / rowspan / colspan），
+ * 单元格文本严格 HTML 转义（换行保留为真实换行符，不还原任何标签）。
+ */
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildSafeTableHtml(content: TableContent): string {
+  const renderRow = (cells: TableCell[]): string =>
+    '<tr>' +
+    cells.map((cell) => {
+      const tag = cell.heading ? 'th' : 'td';
+      const scope = cell.scope === 'col' || cell.scope === 'row' || cell.scope === 'colgroup' || cell.scope === 'rowgroup'
+        ? ` scope="${cell.scope}"`
+        : '';
+      // 跨行/跨列只在大于 1 时输出；解析层已钳制到 [1,50]，这里只信结构不认原始文本
+      const rowSpan = Number.isFinite(cell.rowSpan) && (cell.rowSpan as number) > 1 ? ` rowspan="${Math.floor(cell.rowSpan as number)}"` : '';
+      const colSpan = Number.isFinite(cell.colSpan) && (cell.colSpan as number) > 1 ? ` colspan="${Math.floor(cell.colSpan as number)}"` : '';
+      return `<${tag}${scope}${rowSpan}${colSpan}>${escapeHtml(cell.text ?? '')}</${tag}>`;
+    }).join('') +
+    '</tr>';
+  const thead = content.header.length > 0 ? `<thead>${content.header.map(renderRow).join('')}</thead>` : '';
+  const tbody = `<tbody>${content.body.map(renderRow).join('')}</tbody>`;
+  const tfoot = content.footer.length > 0 ? `<tfoot>${content.footer.map(renderRow).join('')}</tfoot>` : '';
+  return `<table>${thead}${tbody}${tfoot}</table>`;
+}
+
 export const TableDrawer: React.FC<Props> = ({ open, title, docPath, rawPath, libId, libKey, docRef, onClose }) => {
   const dialog = useRef<HTMLDialogElement>(null);
   const [loading, setLoading] = useState(false);
@@ -278,7 +314,14 @@ export const TableDrawer: React.FC<Props> = ({ open, title, docPath, rawPath, li
                   </div>
                   <button
                     type="button"
-                    onClick={() => copySource(index, (item.markdown ?? ''))}
+                    onClick={() => {
+                      // P2-13：复制 HTML 一律从净化后的解析结构重建（白名单标签 + 转义文本），
+                      // 不再直接复制原始 item.markdown；只有解析不出表格结构时才回退为原始文本。
+                      const table = parsedTables.find((t) => t.index === index);
+                      const safe = table ? buildSafeTableHtml(table.content) : '';
+                      const hasStructure = safe.includes('<tr>');
+                      void copySource(index, hasStructure ? safe : (item.markdown ?? ''));
+                    }}
                     className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium hover:bg-slate-100 dark:border-zinc-700 dark:bg-zinc-900"
                   >
                     {copiedIdx === index ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}

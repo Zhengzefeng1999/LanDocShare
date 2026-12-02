@@ -113,7 +113,16 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
     public Func<string>? SelfHostPortOverrideForTest { get; set; }
 
     public bool IsCurrentUserAdmin => CurrentUserAdminOverrideForTest ?? (CurrentUserRole is UserRole.Admin or UserRole.SuperAdmin);
-    public bool IsCurrentUserSuperAdmin => IsCurrentUserAdmin;
+
+    /// <summary>
+    /// P2-13：超管专属围栏设置入口的判定 —— 只有 UserRole.SuperAdmin 才算，普通 Admin 不再混同。
+    /// 旧实现直接用 IsCurrentUserAdmin：中心签发会话的普通管理员也能改全院围栏（内网限同等超管专属开关）。
+    /// CurrentUserAdminOverrideForTest = false 时强制 false（非管理员的库主分支回归用）；= true 时按老语义视作超管。
+    /// </summary>
+    public bool IsCurrentUserSuperAdmin =>
+        CurrentUserAdminOverrideForTest is false
+            ? false
+            : CurrentUserAdminOverrideForTest is true || CurrentUserRole is UserRole.SuperAdmin;
 
     public bool ClampMemberShareScopes()
     {
@@ -251,9 +260,23 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
         Config = config ?? WorkspaceConfig.LoadOrCreate(configFilePath);
         ShareCertificate = shareCertificate;
         Identity = NodeIdentityStore.LoadOrCreate(_appDataDir);
-        // 【第五批·灰度兼容】从磁盘加载 dept_roster.json 时同样要“先验 Members、再验角色表后回填 Role”。
-        // 验不过/被篹改 → 全员回退 Member（fail-closed）；Members 本身的签名哈希交给上层同步流程把关。
-        _deptRoster = DepartmentRosterSnapshot.LoadOrEmpty(_appDataDir);
+        // P2-8：加载磁盘上的 dept_roster.json 前先验 Members 主签名（VerifyDepartmentRoster）——
+        // 验不过（被篡改 / 换了签名钥）就丢弃快照不加载：宁可空花名册（暂时无人可查）也不加载被动手脚的名单（fail-closed）。
+        // 只有本机没有预置任何可信中心公钥（新装 / 未配中心）时才保留旧的不验签行为，避免新装流程被卡死。
+        var loadedRoster = DepartmentRosterSnapshot.LoadOrEmpty(_appDataDir);
+        var rosterVerifyKeys = TrustedHubKeysForRoles();
+        if (rosterVerifyKeys.Any(k => !string.IsNullOrWhiteSpace(k)) && loadedRoster.Members.Count > 0)
+        {
+            var membersJson = DepartmentRosterSnapshot.SerializeMembersCanonical(loadedRoster.Members);
+            bool rosterSigOk = rosterVerifyKeys.Any(k =>
+                NodeIdentityStore.VerifyDepartmentRoster(k, loadedRoster.Department, loadedRoster.RosterVersion, membersJson, loadedRoster.Signature));
+            if (!rosterSigOk)
+            {
+                loadedRoster = new DepartmentRosterSnapshot();
+                RosterSyncNote = "磁盘上的花名册快照签名校验未通过，已丢弃（等待下次同步重新拉取）";
+            }
+        }
+        _deptRoster = loadedRoster;
         ApplyVerifiedRolesInPlace(_deptRoster, TrustedHubKeysForRoles());
         Fence = new IntranetFenceService(() => Config, () => IsCurrentUserSuperAdmin);
         Auth = new PeerAuthService(
@@ -264,9 +287,12 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             () => RequiresAccountLogin,
             GetDepartmentAuthorizedPeers,
             // 第十轮：v2 请求签名里「打给谁」要等于本机对外地址（拿不到就返回 null，跳过该项校验）
+            // P2-7：拿不到完整 host:port 时，PeerAuthService 会退而校验「声明的端口是不是本机监听端口」。
             () => SelfHostPortOverrideForTest is not null
                 ? SelfHostPortOverrideForTest()
-                : (string.IsNullOrWhiteSpace(Fence.Current.ActiveIp) ? null : $"{Fence.Current.ActiveIp}:{ListeningPort}"));
+                : (string.IsNullOrWhiteSpace(Fence.Current.ActiveIp) ? null : $"{Fence.Current.ActiveIp}:{ListeningPort}"),
+            // P2-7：本机实际监听端口（0 = 未启动/测试环境 → 返回 null，保持旧的「跳过」语义）
+            () => ListeningPort > 0 ? ListeningPort : null);
         Coordinator = new LibraryIndexingCoordinator(() => Config);
         Federation = new DiscoveryAndFederationService(
             () => Config,
@@ -983,8 +1009,25 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                     if (!string.IsNullOrWhiteSpace(Config.Fence.PinnedHubPublicKeyPem))
                         trustedKeys.Add(Config.Fence.PinnedHubPublicKeyPem);
 
-                    bool verified = trustedKeys.Any(k => NodeIdentityStore.VerifySyncPayload(
-                        k, "RESP", syncPath, respUsersJson, respDev, respTs, respNonce, respSha, respSig));
+                    // P2-8：优先验「绑定响应签名」（绑定本次请求的 nonce + 对端花名册版本，防响应重放/替换），
+                    // 对端是老中心（没有 signatureBound）时回退旧版无绑定签名，双中心灰度共存不受影响。
+                    var respBoundSig = r.TryGetProperty("signatureBound", out var sbP) ? sbP.GetString() ?? "" : "";
+                    long boundRosterVersion = 0;
+                    if (r.TryGetProperty("rosterVersion", out var brvP) && brvP.TryGetInt64(out var brv)) boundRosterVersion = brv;
+                    else if (r.TryGetProperty("roster_version", out var brvP2) && brvP2.TryGetInt64(out var brv2)) boundRosterVersion = brv2;
+                    bool verified = false;
+                    if (!string.IsNullOrWhiteSpace(respBoundSig))
+                    {
+                        verified = trustedKeys.Any(k => NodeIdentityStore.VerifySyncPayload(
+                            k, "RESP", syncPath, respUsersJson, respDev, respTs, respNonce, respSha, respBoundSig,
+                            bindReqNonce: string.IsNullOrWhiteSpace(reqNonce) ? null : reqNonce,
+                            rosterVersion: boundRosterVersion));
+                    }
+                    if (!verified)
+                    {
+                        verified = trustedKeys.Any(k => NodeIdentityStore.VerifySyncPayload(
+                            k, "RESP", syncPath, respUsersJson, respDev, respTs, respNonce, respSha, respSig));
+                    }
                     if (verified && !string.IsNullOrWhiteSpace(respUsersJson))
                     {
                         var remoteUsers = System.Text.Json.JsonSerializer.Deserialize<List<HubUserAccount>>(respUsersJson, jsonOpts);

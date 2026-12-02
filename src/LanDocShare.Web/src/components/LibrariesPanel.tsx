@@ -301,6 +301,11 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
           finishWatch(libId, '「' + w.name + '」更新已取消' + (p.lastScanMessage ? '：' + p.lastScanMessage : ''));
           return;
         }
+        // P2-10：部分源目录没访问到（共享盘掉线等）——如实告知，不谎报「已完成更新」
+        if (finished && outcome === 'partial') {
+          finishWatch(libId, '「' + w.name + '」已更新，但有源目录没访问到：' + (p.lastScanMessage || '请检查共享盘 / 移动硬盘后重试'));
+          return;
+        }
         finishWatch(libId, finished
           ? '「' + w.name + '」已完成更新' + (gained > 0 ? '：新增/更新 ' + gained + ' 篇' : '，没有待处理的新文档')
           : '「' + w.name + '」更新还没结束（文档多时会久一些），可以稍后看这张卡片的状态');

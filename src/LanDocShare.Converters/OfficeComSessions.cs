@@ -432,18 +432,24 @@ public sealed class StaComSession : IDisposable
 
         T? result = default;
         Exception? error = null;
-        using var done = new ManualResetEventSlim(false);
+        // P2-12：等待信号改用 TaskCompletionSource（无需 Dispose）。旧实现的 ManualResetEventSlim 是 using 释放：
+        // 调用方超时 / 取消返回后事件被释放，而后台 STA 线程晚一步完成调 done.Set() 时直接抛
+        // ObjectDisposedException（在 STA 线程上的未处理异常，可能把整个进程拖垮）。
+        // TCS 用 TrySetResult：超时返回后的迟到完成只是被忽略，绝不抛。RunContinuationsAsynchronously
+        // 让完成回调不占用 STA 线程本身。
+        var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         _jobs.Add(() =>
         {
             try
             {
                 var app = EnsureApp();
-                result = action(app);
+                var r = action(app);
+                result = r;                 // 先写结果再发完成信号（TCS 完成建立 happens-before）
+                done.TrySetResult(true);
             }
             catch (Exception ex)
             {
-                error = ex;
                 if (OfficeComHardening.IsServerGone(ex))
                 {
                     // Office 进程崩溃/断开：会话作废，下一次调用由协调器重建，而不是整轮后续全部 RPC 失败
@@ -451,10 +457,11 @@ public sealed class StaComSession : IDisposable
                     ReleaseApp();
                     error = new OfficeComCrashedException($"Office 服务进程已断开：{ex.Message}", ex);
                 }
-            }
-            finally
-            {
-                done.Set();
+                else
+                {
+                    error = ex;
+                }
+                done.TrySetResult(true);   // 异常也走 TrySetResult：任务永不 fault，等待方读 error 变量
             }
         });
 
@@ -470,7 +477,9 @@ public sealed class StaComSession : IDisposable
         var verdict = new ComWaitPolicy.Verdict(ComWaitPolicy.Outcome.Timeout, "");
         while (true)
         {
-            try { finished = done.Wait(PollInterval, ct); }
+            // Task.Wait(int, CancellationToken)：完成返回 true；取消抛 OperationCanceledException ——
+            // 与旧 ManualResetEventSlim.Wait(interval, ct) 语义一致，但没有「Dispose 后 Set 抛异常」的问题。
+            try { finished = done.Task.Wait(PollInterval, ct); }
             catch (OperationCanceledException) { finished = false; cancelled = true; break; }
             if (finished) break;
 

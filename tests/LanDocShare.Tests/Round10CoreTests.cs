@@ -514,10 +514,15 @@ public sealed class Round10CoreTests : IDisposable
         Assert.True(isCenterRight(center, cert, null, System.Net.Security.SslPolicyErrors.None));
         Assert.True(isCenterRight(peer, cert, null, System.Net.Security.SslPolicyErrors.RemoteCertificateChainErrors));
 
-        // 没传 policy 的调用方保持旧行为（指纹或系统信任）；回调里 sender 认不出目标时也按旧逻辑
-        var legacy = NetworkUtils.CreatePinnedCertificateCallback(wrongPin, u => true);
+        // 没传 policy 的调用方保持旧行为（指纹或系统信任），sender 认不出目标也按旧逻辑
+        var legacy = NetworkUtils.CreatePinnedCertificateCallback(wrongPin, null);
         Assert.True(legacy(null, cert, null, System.Net.Security.SslPolicyErrors.None));
         Assert.False(legacy(null, null, null, System.Net.Security.SslPolicyErrors.None));
+
+        // P2-9：policy 生效的调用方在「认不出目标 Uri」时必须 fail-closed（不再静默回落系统信任链，
+        // 否则固定策略在它应该最严的场景反而最松）
+        var scoped = NetworkUtils.CreatePinnedCertificateCallback(wrongPin, u => true);
+        Assert.False(scoped(null, cert, null, System.Net.Security.SslPolicyErrors.None));
 
 
         // 真实 TLS 回调里 sender 是 SslStream：回调按 TargetHostName 判定是不是中心（用本机回环握手模拟两种目标主机名）

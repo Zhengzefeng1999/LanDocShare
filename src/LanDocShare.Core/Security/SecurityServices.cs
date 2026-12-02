@@ -144,6 +144,9 @@ public sealed class NodeIdentityStore
 
     private static readonly ConcurrentDictionary<string, long> _seenRequests = new();
 
+    /// <summary>P2-7：防重放缓存的硬容量上限。超过时先清过期、再按最早到期驱逐一批，绝不整体清空。</summary>
+    private const int MaxSeenRequestCapacity = 200_000;
+
     /// <summary>
     /// 重放防护：同一 (设备, 签名) 在窗口内第二次出现返回 false。进程内有界缓存，中心与库端共用。
     /// 签名本身受时间窗约束，所以缓存条目过期后即使还在也不会误伤合法请求。
@@ -181,12 +184,23 @@ public sealed class NodeIdentityStore
         }
 
         var now = DateTimeOffset.UtcNow.UtcTicks;
-        var expireAt = now + (window ?? TimeSpan.FromMinutes(6)).Ticks;
+        // P2-7：默认窗口 6 分钟 → 11 分钟。签名本身的时钟偏移容限是 ±300s（共 10 分钟），
+        // 旧窗口 6 分钟时，攻击者抓到的签名在「缓存条目过期后、签名尚未过期」的 4 分钟窗口内可以重放一次。
+        // 11 分钟完整覆盖签名有效窗（多留 1 分钟余量容忍机器间小幅时钟偏差）。
+        var expireAt = now + (window ?? TimeSpan.FromMinutes(11)).Ticks;
         if (_seenRequests.Count > 20_000)
         {
             foreach (var kv in _seenRequests)
                 if (kv.Value < now) _seenRequests.TryRemove(kv.Key, out _);
-            if (_seenRequests.Count > 200_000) _seenRequests.Clear();
+            // P2-7：仍超容量上限时，驱逐「最早到期」的一批（约 1/8），绝不整体 Clear()——
+            // Clear 会把刚记下的全部防重放指纹一次性丢光，等于给重放攻击开门。
+            // 最早到期的条目本来也马上要过期，驱逐它们对防护窗口的削弱最小。
+            if (_seenRequests.Count > MaxSeenRequestCapacity)
+            {
+                var evictCount = _seenRequests.Count / 8 + 1;
+                foreach (var key in _seenRequests.OrderBy(kv => kv.Value).Take(evictCount).Select(kv => kv.Key).ToList())
+                    _seenRequests.TryRemove(key, out _);
+            }
         }
         return _seenRequests.TryAdd(replayKey, expireAt);
     }
@@ -308,11 +322,14 @@ public sealed class NodeIdentityStore
         }
     }
 
-    public Dictionary<string, string> SignSyncPayload(string method, string path, string bodyJson, string nonce)
+    public Dictionary<string, string> SignSyncPayload(string method, string path, string bodyJson, string nonce,
+        string? bindReqNonce = null, long? rosterVersion = null)
     {
         var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
         var bodySha = Sha256Hex(bodyJson ?? "");
-        var canonical = $"landoc-sync|{method.ToUpperInvariant()}|{path}|{DeviceId}|{ts}|{nonce}|{bodySha}";
+        // P2-8：绑定参数非空时追加进规范串。顺序固定：bodySha 之后先 req 后 rv，两端实现必须一致。
+        // 响应签名用（RESP）：绑请求 nonce + 花名册版本，防响应重放 / 旧响应替换；请求签名不传这两个参数，规范串与旧版逐字节一致。
+        var canonical = SyncCanonical(method, path, DeviceId, ts, nonce, bodySha, bindReqNonce, rosterVersion);
         using var ecdsa = ECDsa.Create();
         ecdsa.ImportFromPem(PrivateKeyPem);
         var sig = ecdsa.SignData(Encoding.UTF8.GetBytes(canonical), HashAlgorithmName.SHA256);
@@ -326,6 +343,16 @@ public sealed class NodeIdentityStore
         };
     }
 
+    /// <summary>P2-8：sync 载荷的规范串（含可选的请求 nonce / 花名册版本绑定段）。</summary>
+    private static string SyncCanonical(string method, string path, string deviceId, string ts, string nonce,
+        string bodySha, string? bindReqNonce, long? rosterVersion)
+    {
+        var canonical = $"landoc-sync|{method.ToUpperInvariant()}|{path}|{deviceId.Trim()}|{ts.Trim()}|{nonce.Trim()}|{bodySha.Trim()}";
+        if (!string.IsNullOrWhiteSpace(bindReqNonce)) canonical += $"|req:{bindReqNonce.Trim()}";
+        if (rosterVersion is not null) canonical += $"|rv:{rosterVersion.Value}";
+        return canonical;
+    }
+
     public static bool VerifySyncPayload(
         string publicKeyPem,
         string method,
@@ -336,7 +363,9 @@ public sealed class NodeIdentityStore
         string nonce,
         string bodyShaHeader,
         string signatureBase64,
-        int maxSkewSeconds = 300)
+        int maxSkewSeconds = 300,
+        string? bindReqNonce = null,
+        long? rosterVersion = null)
     {
         if (string.IsNullOrWhiteSpace(publicKeyPem) ||
             string.IsNullOrWhiteSpace(deviceId) ||
@@ -355,8 +384,13 @@ public sealed class NodeIdentityStore
 
             using var ecdsa = ECDsa.Create();
             ecdsa.ImportFromPem(publicKeyPem.Trim());
-            var canonical = $"landoc-sync|{method.ToUpperInvariant()}|{path}|{deviceId.Trim()}|{tsText.Trim()}|{nonce.Trim()}|{bodyShaHeader.Trim()}";
             var sig = Convert.FromBase64String(signatureBase64);
+            // P2-8：调用方指定了绑定段（bindReqNonce / rosterVersion 任一非空）→ 只认「带绑定段」的规范串
+            //（严格模式：校验新中心的绑定响应签名，防响应重放 / 旧响应替换）；
+            // 都未指定 → 旧版无绑定规范串（老中心 / 双中心灰度共存兼容）。
+            var canonical = (!string.IsNullOrWhiteSpace(bindReqNonce) || rosterVersion is not null)
+                ? SyncCanonical(method, path, deviceId, tsText, nonce, bodyShaHeader, bindReqNonce, rosterVersion)
+                : SyncCanonical(method, path, deviceId, tsText, nonce, bodyShaHeader, null, null);
             return ecdsa.VerifyData(Encoding.UTF8.GetBytes(canonical), sig, HashAlgorithmName.SHA256);
         }
         catch
@@ -1036,6 +1070,8 @@ public sealed class PeerAuthService
     private readonly Func<bool> _isSessionRequiredAndMissing;
     private readonly Func<IReadOnlyList<AuthorizedPeer>> _getDepartmentPeers;
     private readonly Func<string?>? _getSelfHostPort;
+    /// <summary>P2-7：本机实际监听端口（拿不到完整 host:port 时兜底校验「声明的端口是不是本机端口」）。null = 不知道（跳过）。</summary>
+    private readonly Func<int?>? _getSelfListeningPort;
     private readonly ConcurrentDictionary<string, PendingPairingCode> _pairingCodes = new();
     private readonly SlidingWindowRateLimiter _pairRateLimiter = new(10, 300);
 
@@ -1049,7 +1085,8 @@ public sealed class PeerAuthService
         Func<bool>? isOwnerAdminSession = null,
         Func<bool>? isSessionRequiredAndMissing = null,
         Func<IReadOnlyList<AuthorizedPeer>>? getDepartmentPeers = null,
-        Func<string?>? getSelfHostPort = null)
+        Func<string?>? getSelfHostPort = null,
+        Func<int?>? getSelfListeningPort = null)
     {
         _getConfig = getConfig;
         _fence = fence;
@@ -1058,6 +1095,7 @@ public sealed class PeerAuthService
         _isSessionRequiredAndMissing = isSessionRequiredAndMissing ?? (() => false);
         _getDepartmentPeers = getDepartmentPeers ?? (() => Array.Empty<AuthorizedPeer>());
         _getSelfHostPort = getSelfHostPort;
+        _getSelfListeningPort = getSelfListeningPort;
     }
 
     /// <summary>常量时间比较两串令牌（长度先比，避免长度泄露）。</summary>
@@ -1390,13 +1428,24 @@ public sealed class PeerAuthService
     }
 
     /// <summary>
-    /// v2 签名里声明的目标（host:port）是否就是本机。拿不到本机 host:port → 跳过（返回 true）。
-    /// 端口必须一致；主机要么完全一致，要么是本机另一块网卡的地址（多网卡机器上对方可能从另一张网卡连进来）。
+    /// v2 签名里声明的目标（host:port）是否就是本机。
+    /// P2-7：
+    ///   · 完整 host:port 拿不到时，退而校验「声明的端口 == 本机监听端口」；连监听端口也不知道（直接 new 的单元测试）→ 保持旧「跳过」语义；
+    ///   · 声明的是域名时不再无条件放行：只有匹配本机权威主机名（MachineName / 配置的 RegistryUrl 主机名）且端口一致才认。
+    /// 端口必须一致；IP 主机仍然走回环 / 本机地址判定。
     /// </summary>
     private bool IsSignatureTargetSelf(string? declaredTarget)
     {
         var self = _getSelfHostPort?.Invoke();
-        if (string.IsNullOrWhiteSpace(self)) return true;
+        if (string.IsNullOrWhiteSpace(self))
+        {
+            // P2-7：完整地址未知，但知道本机监听端口 → 至少把端口对上；端口也不知道（老式单元测试）→ 跳过
+            var selfPortOnly = _getSelfListeningPort?.Invoke();
+            if (selfPortOnly is null) return true;
+            if (string.IsNullOrWhiteSpace(declaredTarget)) return false;
+            if (!TrySplitHostPort(declaredTarget.Trim().ToLowerInvariant(), out _, out var declaredPortOnly)) return false;
+            return declaredPortOnly == selfPortOnly.Value;
+        }
         if (string.IsNullOrWhiteSpace(declaredTarget)) return false;
         var decl = declaredTarget.Trim().ToLowerInvariant();
         self = self.Trim().ToLowerInvariant();
@@ -1405,10 +1454,50 @@ public sealed class PeerAuthService
             return false;
         // 端口必须一致（库主监听端口写在本机配置里，客户端没有可乘之机）
         if (declPort != selfPort) return false;
-        // 声明的是域名（如 hub.example）时不能丢进只认 IP 的 IsLoopbackOrLocal —— 那样永远对不上，
-        // 反而把诚实客户端全拦了。域名一律放行，靠签名本身与端口绑定保底（P1-4）。
-        if (!System.Net.IPAddress.TryParse(declHost.Trim('[', ']'), out _)) return true;
+        // P2-7：声明的是域名时不能再无条件放行——任何知道端口的中间人都能把自己的域名写进 X-LanDoc-Target。
+        // 只有匹配本机权威主机名（MachineName，或配置的 RegistryUrl / 备用中心地址对应的主机名）才认。
+        if (!System.Net.IPAddress.TryParse(declHost.Trim('[', ']'), out _))
+            return IsAuthoritativeSelfHostName(declHost);
         return NetworkUtils.IsLoopbackOrLocal(declHost);
+    }
+
+    /// <summary>P2-7：declHost 是域名时，判断它是不是本机的权威主机名（MachineName / 配置的中心地址对应主机名）。</summary>
+    private bool IsAuthoritativeSelfHostName(string declHost)
+    {
+        var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var machine = Environment.MachineName;
+            if (!string.IsNullOrWhiteSpace(machine))
+            {
+                candidates.Add(machine);
+                candidates.Add(machine.TrimEnd('.'));
+                // FQDN 的首段通常就是 MachineName（pc-name.company.local）
+                var dot = machine.IndexOf('.');
+                if (dot > 0) candidates.Add(machine[..dot]);
+            }
+        }
+        catch { }
+        try
+        {
+            foreach (var url in new[] { _getConfig().RegistryUrl }.Concat(_getConfig().BackupRegistryUrls ?? []))
+            {
+                var trimmed = (url ?? "").Trim();
+                if (trimmed.Length == 0) continue;
+                if (Uri.TryCreate(trimmed.Contains("://") ? trimmed : "http://" + trimmed, UriKind.Absolute, out var uri) &&
+                    !string.IsNullOrWhiteSpace(uri.Host) &&
+                    System.Net.IPAddress.TryParse(uri.Host, out _))
+                    continue;   // RegistryUrl 常见就是本机 LAN IP，不是域名；IP 分支另有判定
+                if (Uri.TryCreate(trimmed.Contains("://") ? trimmed : "http://" + trimmed, UriKind.Absolute, out var uri2))
+                    candidates.Add(uri2.Host.TrimEnd('.').ToLowerInvariant());
+            }
+        }
+        catch { }
+        var clean = declHost.Trim().TrimEnd('.');
+        if (candidates.Contains(clean)) return true;
+        // FQDN 与短名互认：声明 pc-name.company.local、本机短名 pc-name 也算同一个
+        var dotIdx = clean.IndexOf('.');
+        return dotIdx > 0 && candidates.Contains(clean[..dotIdx]);
     }
 
     private static bool TrySplitHostPort(string? hostPort, out string host, out int port)

@@ -3026,17 +3026,28 @@ public sealed class LibraryIndex : IDisposable
             var cond = (!includeWithdrawn && cols.Contains("withdrawn")) ? " AND withdrawn = 0" : "";
             cond += DirectMountTableFilterSql(cols);
 
-            // 先用 SQL 粗筛（末尾匹配 + ESCAPE 转义，防文件名里的 % _ 当通配符），再在内存里做精确的同名判定：
+            // P2-11：SQL 粗筛改为「精确后缀匹配」——要么整条 rel_path 等于目标名（挂载库根目录），
+            // 要么以「/<名>」结尾。旧实现用 %<名> 双侧通配：任何 *前缀同名.md（如「XX规程.md」）都能挤进候选，
+            // 结果多的库能把 LIMIT 64 占满，真正的同名文件反而被挤出粗筛（fail-closed 变成 fail-empty）。
             // 自建库的 rel_path 是「源相对路径 + .md」（规程.md → 规程.md.md），所以候选末尾可能是
-            // <name> / <name>.md / <name>.md.md；三个 LIKE 全部试过，唯一的精确判定在内存里做（fail-closed）。
-            var sql = "SELECT rel_path FROM documents WHERE (lower(COALESCE(rel_path,'')) LIKE $pat ESCAPE '\\' OR lower(COALESCE(rel_path,'')) LIKE $pat2 ESCAPE '\\' OR lower(COALESCE(rel_path,'')) LIKE $pat3 ESCAPE '\\')" + cond;
+            // <名> / <名>.md / <名>.md.md 三种；全部带 ESCAPE 转义，防文件名里的 % _ 当通配符。
+            // 精确的同名判定仍然放在内存里做（fail-closed）。
+            var likeName = EscapeLikePattern(name.ToLowerInvariant());
+            var likeWithMd = EscapeLikePattern(withMd.ToLowerInvariant());
+            var likeWithMdMd = EscapeLikePattern(withMd.ToLowerInvariant() + ".md");
+            var sql = "SELECT rel_path FROM documents WHERE (" +
+                      "lower(COALESCE(rel_path,'')) = $exact1 OR lower(COALESCE(rel_path,'')) = $exact2 OR lower(COALESCE(rel_path,'')) = $exact3 OR " +
+                      "lower(COALESCE(rel_path,'')) LIKE $suf1 ESCAPE '\\' OR lower(COALESCE(rel_path,'')) LIKE $suf2 ESCAPE '\\' OR lower(COALESCE(rel_path,'')) LIKE $suf3 ESCAPE '\\')" + cond;
             var hits = new List<string>();
             using (var cmd = conn.CreateCommand())
             {
                 cmd.CommandText = sql;
-                cmd.Parameters.AddWithValue("$pat", "%" + EscapeLikePattern(name.ToLowerInvariant()));
-                cmd.Parameters.AddWithValue("$pat2", "%" + EscapeLikePattern(name.ToLowerInvariant()) + ".md");
-                cmd.Parameters.AddWithValue("$pat3", "%" + EscapeLikePattern(withMd.ToLowerInvariant()) + ".md");
+                cmd.Parameters.AddWithValue("$exact1", name.ToLowerInvariant());
+                cmd.Parameters.AddWithValue("$exact2", withMd.ToLowerInvariant());
+                cmd.Parameters.AddWithValue("$exact3", withMd.ToLowerInvariant() + ".md");
+                cmd.Parameters.AddWithValue("$suf1", "%/" + likeName);
+                cmd.Parameters.AddWithValue("$suf2", "%/" + likeWithMd);
+                cmd.Parameters.AddWithValue("$suf3", "%/" + likeWithMdMd);
                 using var r = cmd.ExecuteReader();
                 while (r.Read() && hits.Count <= 64) hits.Add(r.GetString(0));
             }
@@ -3184,7 +3195,14 @@ public sealed class LibraryIndex : IDisposable
                 continue;
             }
             try { files = Directory.GetFiles(dir, "*.md"); }
-            catch { files = []; }
+            catch
+            {
+                // P2-11：文件枚举失败同样是「这次没看到」而不是「目录空了」。旧逻辑回退成空数组，
+                // 调用方会把该目录下所有旧索引当成已删除清掉 —— 共享盘抖一下就把整棵子树的索引抹没了。
+                // 与 GetDirectories 失败同口径：记 unreachable 并跳过整个目录（子树都不判缺失）。
+                unreachable?.Add(dir);
+                continue;
+            }
             foreach (var sub in subDirs)
             {
                 if (!IsLink(sub)) pending.Push(sub);

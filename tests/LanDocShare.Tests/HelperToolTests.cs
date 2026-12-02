@@ -12,6 +12,7 @@ namespace LanDocShare.Tests;
 /// 实测这个工具解完后不退出、把明文另存成「文件名1」、还停在一个提示框上——
 /// 原来那套「等进程退出、最多 120 秒」用它每份都超时。这里把等待规则单独测清楚。
 /// </summary>
+[Collection("NativeRender")]
 public sealed class HelperToolTests : IDisposable
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "landoc-helper-tests-" + Guid.NewGuid().ToString("N")[..8]);

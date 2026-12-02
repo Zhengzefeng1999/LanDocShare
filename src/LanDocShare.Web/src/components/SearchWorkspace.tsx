@@ -852,10 +852,10 @@ export const SearchWorkspace: React.FC<Props> = ({
           )}
 
           <div className="divide-y divide-slate-100 dark:divide-zinc-800">
-            {fedHits.map((hit) => {
+            {fedHits.map((hit, idx) => {
               const extBadge = extBadgeClass(hit.ext);
               return (
-                <div key={JSON.stringify([hit.libKey, hit.libId, hit.path])} className="py-4 first:pt-1 last:pb-1">
+                <div key={`${hit.libKey}-${hit.docRef || hit.path}-${idx}`} className="py-4 first:pt-1 last:pb-1">
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
@@ -885,7 +885,7 @@ export const SearchWorkspace: React.FC<Props> = ({
                       {hit.duplicateSources && hit.duplicateSources.length > 1 && (
                         <ul className="mt-1.5 space-y-1 border-l-2 border-slate-200 pl-2.5 text-[11px] dark:border-zinc-700">
                           {hit.duplicateSources.map((src) => (
-                            <li key={`${src.libKey}|${src.path}`} className="flex flex-wrap items-center gap-1.5">
+                            <li key={`${src.libKey}-${src.docRef || src.path}`} className="flex flex-wrap items-center gap-1.5">
                               <span className="text-slate-500 dark:text-zinc-400">{src.libOwner}</span>
                               <span className="break-all font-mono text-slate-400 dark:text-zinc-500">{src.path}</span>
                               {src.tableCount !== 0 && (

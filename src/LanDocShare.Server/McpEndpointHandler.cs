@@ -104,18 +104,21 @@ public static class McpEndpointHandler
                             new
                             {
                                 name = "get_document_tables",
-                                description = "提取某篇已命中文档内部嵌着的 Markdown 成果汇总表格。",
+                                // P2-14：doc_ref 是首选定位方式（同事库只回纯文件名 + 句柄时，path= 无法唯一确定文档）；
+                                // path 与 doc_ref 至少提供一个，不再强制 path。
+                                description = "提取某篇已命中文档内部嵌着的 Markdown 成果汇总表格。path（搜索结果返回的相对路径）与 doc_ref（搜索结果返回的不透明句柄）至少提供一个；同事库的搜索结果请优先用 doc_ref。",
                                 inputSchema = new
                                 {
                                     type = "object",
                                     properties = new
                                     {
-                                        path = new { type = "string", description = "搜索结果返回的文档相对路径（rel_path）" },
+                                        path = new { type = "string", description = "搜索结果返回的文档相对路径（rel_path）；与 doc_ref 至少提供一个" },
+                                        doc_ref = new { type = "string", description = "搜索结果返回的不透明文档句柄；同事库（只回纯文件名）必须用它精确定位" },
                                         lib_id = new { type = "string", description = "可选：搜索结果的文档所属库 ID" },
                                         lib_key = new { type = "string", description = "可选：本机联合检索结果的目标节点标识" },
                                         lib_url = new { type = "string", description = "可选：兼容旧版的已发现节点地址" }
                                     },
-                                    required = new[] { "path" }
+                                    required = Array.Empty<string>()
                                 }
                             },
                             new

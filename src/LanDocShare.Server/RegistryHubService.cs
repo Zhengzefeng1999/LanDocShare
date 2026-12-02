@@ -509,9 +509,11 @@ public sealed class RegistryHubStore
         }
 
         var list = new List<Dictionary<string, object>>();
+        // P2-9：回环来源的全量可见放行必须携带本机管理令牌（见 AudienceAllows）
+        bool viewerHasLocalToken = IsLocalAdminToken(headers);
         foreach (var e in _entries.Values)
         {
-            if (normViewer is not null && !AudienceAllows(e, normViewer, resolvedViewerName, viewerInRoster, viewerProven, allowedViewerCidrs))
+            if (normViewer is not null && !AudienceAllows(e, normViewer, resolvedViewerName, viewerInRoster, viewerProven, allowedViewerCidrs, viewerHasLocalToken))
                 continue;
 
             double age = Math.Max(0, now - e.LastSeenUnix);
@@ -547,10 +549,17 @@ public sealed class RegistryHubStore
         => headers is not null && headers.TryGetValue("X-LanDoc-Device", out var d) ? d : "";
 
     private static bool AudienceAllows(RegisteredLibraryEntry entry, string viewerIp, string viewerName,
-        bool viewerInRoster = false, bool viewerProven = false, IReadOnlyList<string>? allowedViewerCidrs = null)
+        bool viewerInRoster = false, bool viewerProven = false, IReadOnlyList<string>? allowedViewerCidrs = null,
+        bool viewerHasLocalToken = false)
     {
-        if (entry.Ip == viewerIp || viewerIp is "127.0.0.1" or "::1")
+        if (entry.Ip == viewerIp)
             return true;
+        // P2-9：回环不再天然等于「本机工作台」。挂了反向代理 / 端口转发后，外网请求的来源 IP 都是 127.0.0.1，
+        // 旧逻辑让这类来源看见全部库（等于把全院索引目录交给出网口）。现在回环来源要么携带本机管理令牌，
+        // 要么本身是已验身的花名册成员（签名 / 固定 IP），否则只按普通条目规则（CIDR / 部门 / 名单）判定；
+        // /health、/api/update、/download 等不需要鉴权的回环探活路径不受影响（它们不经过这里）。
+        if (viewerIp is "127.0.0.1" or "::1")
+            return viewerProven || viewerHasLocalToken;
         // 协同中心/兼容旧中心桥接过来的在线库（复审 A-2）：allow_cidrs 为空时不再对所有人无条件放行，
         // 只给花名册成员（签名/固定 IP 证明）或中心允许内网网段内的来源；带 allow_cidrs 的按普通条目规则判定。
         if (entry.BridgedFromPeer && (entry.AllowCidrs is null || entry.AllowCidrs.Count == 0))
@@ -2421,6 +2430,10 @@ public static class RegistryHubServerHost
         };
         // 复审 A-4：同一来源每分钟超过 30 次「带 name 的 /libraries」请求 → 429（防按姓名枚举受限库元数据）
         var nameQueryLimiter = new SlidingWindowRateLimiter(30, 60);
+        // P2-2：纯 Skill 代理接口按「身份」限流（SkillToken 按令牌哈希、StaticIp 按用户名各一桶，每分钟 20 次）。
+        // 与 IP 级限流（GuardCidr 里的 rateLimiter）叠加、互不替代：同网段多台设备共用出口 IP 时，
+        // IP 级先挡住总量，身份级保证单个凭据（比如一个失控的脚本）不能把中心代理的出站并发与带宽吃满。
+        var skillIdentityLimiter = new SlidingWindowRateLimiter(20, 60);
 
         // 读完整请求体：既给 JSON 解析用，也算 SHA-256 供 v2 请求签名（绑定请求体）校验
         // P3：统一 JSON 解析入口 —— 以前 8 个接口直接 JsonDocument.Parse，畸形 JSON 会变成 500（还带堆栈）。
@@ -2913,8 +2926,10 @@ public static class RegistryHubServerHost
         app.MapPost("/api/v2/hub/sync-users", async (HttpContext ctx) =>
         {
             if (!GuardCidr(ctx, out _)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
-            using var sr = new StreamReader(ctx.Request.Body, Encoding.UTF8);
-            var rawBody = await sr.ReadToEndAsync(ctx.RequestAborted);
+            // P2-8：与其它管理接口同一入口读请求体（2 MB 上限）——
+            // 此前这里用裸 StreamReader.ReadToEndAsync，恶意/异常节点可以用超大 body 把中心内存吃满。
+            var (rawBody, _) = await ReadRawBodyAsync(ctx);
+            var reqNonceHeader = ctx.Request.Headers["X-LanDoc-Nonce"].ToString().Trim();
             if (!store.VerifyPeerHubSyncRequest(
                     ctx.Request.Method,
                     ctx.Request.Path.Value ?? "/api/v2/hub/sync-users",
@@ -2951,7 +2966,13 @@ public static class RegistryHubServerHost
                 PropertyNameCaseInsensitive = true
             });
             var respNonce = Guid.NewGuid().ToString("N");
+            // P2-8：响应在旧版签名之外，追加一枚「绑定签名」：除响应体外还绑定请求带来的 nonce（带了才绑）
+            // 与本中心花名册版本 —— 响应不能被搬到另一次同步请求里重放，也不能被替换成旧版本名单的旧响应。
+            // 旧版 signature 保持原样：老中心 / 双中心灰度共存时互操作不受影响（老客户端只验旧签名照样通过）。
             var signHeaders = store.Identity.SignSyncPayload("RESP", "/api/v2/hub/sync-users", usersJson, respNonce);
+            var boundHeaders = store.Identity.SignSyncPayload("RESP", "/api/v2/hub/sync-users", usersJson, respNonce,
+                bindReqNonce: reqNonceHeader.Length > 0 ? reqNonceHeader : null,
+                rosterVersion: store.RosterVersion);
             return Results.Json(new
             {
                 ok = true,
@@ -2962,7 +2983,11 @@ public static class RegistryHubServerHost
                 ts = signHeaders["X-LanDoc-Ts"],
                 nonce = signHeaders["X-LanDoc-Nonce"],
                 bodySha256 = signHeaders["X-LanDoc-Body-Sha256"],
-                signature = signHeaders["X-LanDoc-Sig"]
+                signature = signHeaders["X-LanDoc-Sig"],
+                // P2-8：绑定响应签名（规范串含 |req:<请求nonce>|rv:<花名册版本> 段）+ 被绑定的请求 nonce。
+                // 请求没带 nonce 时绑定签名只含 |rv: 段，照样可验。
+                signatureBound = boundHeaders["X-LanDoc-Sig"],
+                boundReqNonce = reqNonceHeader.Length > 0 ? reqNonceHeader : null
             });
         });
 
@@ -3006,14 +3031,18 @@ public static class RegistryHubServerHost
         // =====================================================================
         static string SkillDeptOf(string department) => string.IsNullOrWhiteSpace(department) ? "" : department.Trim();
 
-        (bool Ok, string Name, string Dept, string Mode, IResult? Fail) ResolveSkillIdentity(HttpContext ctx, string ip)
+        (bool Ok, string Name, string Dept, string Mode, string IdentityKey, IResult? Fail) ResolveSkillIdentity(HttpContext ctx, string ip)
         {
             var headerToken = ctx.Request.Headers["X-LanDoc-Skill-Token"].ToString().Trim();
             if (headerToken.Length > 0)
             {
                 var (tokOk, tokUser, tokDept) = store.ValidateSkillToken(headerToken);
-                if (tokOk) return (true, tokUser, SkillDeptOf(tokDept), "SkillToken", null);
-                return (false, "", "", "", Results.Json(new
+                if (tokOk)
+                {
+                    // P2-2：身份限流的桶键用令牌哈希（绝不拿原始令牌当 key 落在内存字典里）
+                    return (true, tokUser, SkillDeptOf(tokDept), "SkillToken", "skill:" + NodeIdentityStore.Sha256Hex(headerToken), null);
+                }
+                return (false, "", "", "", "", Results.Json(new
                 {
                     ok = false,
                     error = "Skill 只读凭据无效、已被管理员吊销或账号已停用。" +
@@ -3022,9 +3051,9 @@ public static class RegistryHubServerHost
             }
 
             var byIp = store.ResolveMemberByStaticIp(ip);
-            if (byIp.Ok) return (true, byIp.Username, SkillDeptOf(byIp.Department), "StaticIp", null);
+            if (byIp.Ok) return (true, byIp.Username, SkillDeptOf(byIp.Department), "StaticIp", "user:" + byIp.Username.Trim().ToLowerInvariant(), null);
             if (byIp.Ambiguous)
-                return (false, "", "", "", Results.Json(new
+                return (false, "", "", "", "", Results.Json(new
                 {
                     ok = false,
                     ambiguous = true,
@@ -3032,7 +3061,7 @@ public static class RegistryHubServerHost
                     error = "当前办公 IP 同时命中多个院内账号，请用 6 位激活码绑定：python query.py bind --name <你的姓名> --code <6位激活码>"
                 }, statusCode: 409));
 
-            return (false, "", "", "", Results.Json(new
+            return (false, "", "", "", "", Results.Json(new
             {
                 ok = false,
                 currentIp = ip,
@@ -3117,6 +3146,9 @@ public static class RegistryHubServerHost
             if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
             var id = ResolveSkillIdentity(ctx, ip);
             if (id.Fail is not null) return id.Fail;
+            // P2-2：按身份限流（每分钟 20 次），超限 429
+            if (!skillIdentityLimiter.Allow("search|" + id.IdentityKey))
+                return Results.Json(new { ok = false, error = "该身份的检索请求过于频繁（每分钟最多 20 次），请稍后再试" }, statusCode: 429);
             var q = ctx.Request.Query;
             var query = (q["q"].ToString() ?? "").Trim();
             if (query.Length == 0) return Results.Json(new { ok = false, error = "q required" }, statusCode: 400);
@@ -3194,6 +3226,9 @@ public static class RegistryHubServerHost
             if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
             var id = ResolveSkillIdentity(ctx, ip);
             if (id.Fail is not null) return id.Fail;
+            // P2-2：取表代理同样按身份限流（独立计数桶，每分钟 20 次）
+            if (!skillIdentityLimiter.Allow("tables|" + id.IdentityKey))
+                return Results.Json(new { ok = false, error = "该身份的取表请求过于频繁（每分钟最多 20 次），请稍后再试" }, statusCode: 429);
             var q = ctx.Request.Query;
             var libSelector = (q["lib"].ToString() ?? "").Trim();
             var docRef = (q["doc_ref"].ToString() ?? "").Trim();
@@ -3346,6 +3381,44 @@ public static class RegistryHubServerHost
             ? (el.GetString() ?? "").Trim()
             : "";
 
+    // P2-2：中心代理转发同事库复用一条长生命周期 HttpClient（连接池，2 分钟回收闲置连接）。
+    // 此前每个请求都 new HttpClient（CreateIntranetHttpClient）：高并发下每请求一套连接池，
+    // 套接字 TIME_WAIT 堆积、句柄数上涨，中心机高峰期会被自己的代理拖垮。
+    // 禁代理 / 禁 Cookie / 禁自动重定向与原 CreateIntranetHttpClient 语义一致；
+    // 同事库自签名 HTTPS 的 TLS 校验策略也与原行为一致（不做指纹固定，交给系统信任链）。
+    private static readonly HttpClient PeerProxyHttp = new(new System.Net.Http.SocketsHttpHandler
+    {
+        PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+        UseProxy = false,
+        Proxy = null,
+        UseCookies = false,
+        AllowAutoRedirect = false,
+        MaxConnectionsPerServer = 16
+    })
+    {
+        // 总超时只是兑底；单次请求的真实超时由各自的 linked CTS 控制（搜索 5s / 取表 4s）。
+        Timeout = TimeSpan.FromSeconds(10)
+    };
+
+    /// <summary>
+    /// P2-2：同事库响应体上限 2 MB，流式读取、超限立即中断（截断检测）——
+    /// 异常 / 被控节点回一个几百 MB 的响应也不能把中心内存撑爆。超限返回 null（调用方按「该库不可达」处理）。
+    /// </summary>
+    private const int MaxPeerResponseBytes = 2 * 1024 * 1024;
+    private static async Task<string?> ReadPeerBodyAsync(HttpContent content, CancellationToken ct)
+    {
+        await using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var ms = new MemoryStream();
+        var buf = new byte[16 * 1024];
+        int read;
+        while ((read = await stream.ReadAsync(buf, ct).ConfigureAwait(false)) > 0)
+        {
+            if (ms.Length + read > MaxPeerResponseBytes) return null;
+            ms.Write(buf, 0, read);
+        }
+        return Encoding.UTF8.GetString(ms.ToArray());
+    }
+
     /// <summary>
     /// 第二批 P1-9：中心代一个纯 Skill 用户去请求同事库的 /api/search。
     /// 中心用**自己的设备签名**发出请求（同事库按花名册里的管理员/成员身份验签），
@@ -3392,7 +3465,6 @@ public static class RegistryHubServerHost
                            (libParam.Length == 0 ? "" : $"&lib={Uri.EscapeDataString(libParam)}");
         try
         {
-            using var http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(3), maxConnectionsPerServer: 4, allowAutoRedirect: false);
             using var req = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, pathAndQuery));
             var target = $"{baseUri.Host}:{baseUri.Port}".ToLowerInvariant();
             var signed = store.Identity.SignOutboundHeaders("GET", pathAndQuery, store.SelfOwnerName, target, null);
@@ -3401,9 +3473,11 @@ public static class RegistryHubServerHost
             // P1-1：中心代理委托 —— 同事库（≥v1.3.1）据此把审计姓名覆盖成真实查询人，且严格按普通成员对待
             if (!string.IsNullOrWhiteSpace(onBehalfUser))
                 AddHubDelegationHeaders(store, req, signed, onBehalfUser);
-            using var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
+            using var resp = await PeerProxyHttp.SendAsync(req, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode) return null;
-            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            // P2-2：响应体 2 MB 上限（流式截断检测）；超限返回 null → 该库记入 unreachable
+            var body = await ReadPeerBodyAsync(resp.Content, ct).ConfigureAwait(false);
+            if (body is null) return null;
             using var doc = JsonDocument.Parse(body);
             var outRows = new List<Dictionary<string, object>>();
             if (!doc.RootElement.TryGetProperty("results", out var arr) || arr.ValueKind != JsonValueKind.Array) return outRows;
@@ -3482,7 +3556,6 @@ public static class RegistryHubServerHost
             pathAndQuery += $"&lib={Uri.EscapeDataString(libParam)}";
         try
         {
-            using var http = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(4), maxConnectionsPerServer: 4, allowAutoRedirect: false);
             using var req = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, pathAndQuery));
             var target = $"{baseUri.Host}:{baseUri.Port}".ToLowerInvariant();
             var signed = store.Identity.SignOutboundHeaders("GET", pathAndQuery, store.SelfOwnerName, target, null);
@@ -3490,9 +3563,14 @@ public static class RegistryHubServerHost
                 req.Headers.TryAddWithoutValidation(hk, hv);
             if (!string.IsNullOrWhiteSpace(onBehalfUser))
                 AddHubDelegationHeaders(store, req, signed, onBehalfUser);
-            using var resp = await http.SendAsync(req, ct).ConfigureAwait(false);
+            // P2-2：共享 HttpClient 不再带每请求超时 → 用 linked CTS 保持原来的 4 秒上限
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(4));
+            using var resp = await PeerProxyHttp.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode) return null;
-            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            // P2-2：响应体 2 MB 上限（流式截断检测）；读体与请求共用 4 秒超时，超限按「取不到表」处理
+            var body = await ReadPeerBodyAsync(resp.Content, timeoutCts.Token).ConfigureAwait(false);
+            if (body is null) return null;
             using var doc = JsonDocument.Parse(body);
             var root = doc.RootElement;
             var file = root.TryGetProperty("path", out var pp) && pp.ValueKind == JsonValueKind.String

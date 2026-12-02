@@ -83,9 +83,11 @@ public sealed class LibraryIndexingCoordinator : IDisposable
     private volatile bool _mountSyncedOnce;
     /// <summary>监听到源文件 / 索引有变动：直到真的同步过一次才清。队列本身 1.2 秒就清空了，不能直接拿它判断。</summary>
     private volatile bool _mountDirty;
-    // 自建库有需要后台转换的变动。与 _mountDirty 分开：机器忙、按「仅空闲时转换」被跳过时这个标记必须留着，
-    // 否则忙碌期间新增的文档要等下一次文件变动或手动扫描才会入库（2026-12-01 第三方审查 A4）。
-    private volatile bool _sourceDirty;
+    // P2-10：按库的自建库脏标记（替代旧的全局单一 _sourceDirty）。
+    // 旧实现的问题：忙碌期手动点 A 库「立即更新」，那轮定向扫描结束时全局认领把 _sourceDirty 清掉，
+    // B 库在忙碌期攒下的待办也被一并抹掉，文档永远转换不了。现在每个库自己的变动只标自己，
+    // 并且只有这个库真正扫完（Completed / PartialUnreachable）才移除；被中断就留着，下轮重扫。
+    private readonly ConcurrentDictionary<string, byte> _dirtySourceLibs = new(StringComparer.OrdinalIgnoreCase);
     // 每个库最近一次「一轮处理结束」的时刻。卡片上的「立即更新」点下去之后，界面等的就是它变新。
     private readonly ConcurrentDictionary<string, long> _scanDone = new(StringComparer.Ordinal);
     // 运行中新建（或换了来源）的挂载库：还没同步过一次，要等下一轮主循环来同步。
@@ -320,10 +322,44 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         _forceImmediateRun = false;
         _abortCurrentRun = true;
         // 让正在跑的挂载同步立刻收到取消信号（复审第五轮 #5）
-        try { _abortCts?.Cancel(); } catch { }
+        AbortCurrentPass();
     }
 
+    /// <summary>
+    /// P2-12：_abortCts 的创建 / 取消 / 释放统一走这把锁。旧实现在 worker 循环里裸 Dispose 再重建，
+    /// StopCurrentScan 同时 Cancel 时可能拿到已释放的对象，要么抛 ObjectDisposedException，
+    /// 要么 Cancel 打在新一轮的 token 上把下一轮扫描误停。
+    /// </summary>
+    private readonly object _abortCtsLock = new();
+
     private CancellationTokenSource? _abortCts;
+
+    private void AbortCurrentPass()
+    {
+        lock (_abortCtsLock)
+        {
+            try { _abortCts?.Cancel(); } catch { }
+        }
+    }
+
+    private CancellationTokenSource? ReplaceAbortCts(CancellationToken ct)
+    {
+        lock (_abortCtsLock)
+        {
+            _abortCts?.Dispose();
+            _abortCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            return _abortCts;
+        }
+    }
+
+    private CancellationToken CurrentAbortTokenOrDefault(CancellationToken ct)
+    {
+        lock (_abortCtsLock)
+        {
+            try { return _abortCts?.Token ?? ct; }
+            catch (ObjectDisposedException) { return ct; }
+        }
+    }
 
     public static (string? ConflictMessage, List<string> DuplicateNames) CheckDuplicateTopFolders(IEnumerable<string> folders)
     {
@@ -606,8 +642,9 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             // 过滤之后才置脏：临时文件（~$…、点开头）、不支持的扩展名、数据目录里的自产文件都不算「有变动」
             // P2-1：两个标记必须分开——挂载库的变动只该让挂载同步跑，不该顺带把自建库整轮 diff 一遍；
             // 反过来自建库改一个文件也不该让挂载库每 30 秒同步一次。
+            // P2-10：自建库按「库」置脏，不再置全局标记。
             if (mounted) _mountDirty = true;
-            else _sourceDirty = true;
+            else _dirtySourceLibs[libId] = 1;
             var key = mounted ? libId : $"{libId}|{fullPath}";
             if (mounted && _indices.TryGetValue(libId, out var idx)) idx.InvalidateMountedSnapshot();
             _debouncedChanges[key] = (libId, fullPath, DateTime.UtcNow.AddSeconds(1.8), deleted);
@@ -804,9 +841,8 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                     // 顺带让下一次全量扫描漏掉其它挂载库（2026-12-01 第三方审查 A3）。
                     bool mountNeedsFirst = !_mountNeedsFirstSync.IsEmpty;
                     bool runMountPass = forced || !_mountSyncedOnce || mountDirty || directedOnly || mountNeedsFirst;
-                    _abortCts?.Dispose();
-                    _abortCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    var mountToken = _abortCts.Token;
+                    // P2-12：_abortCts 的释放/重建在锁内完成，与 StopCurrentScan 的 Cancel 互不踩踏
+                    var mountToken = ReplaceAbortCts(ct).Token;
                     foreach (var (_, idx) in (runMountPass ? _indices : []))
                     {
                         if (_abortCurrentRun || ct.IsCancellationRequested) break;
@@ -814,7 +850,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                         // 定向扫描（某张卡片的「立即更新」/ 某条失败的重试）：没点名的挂载库完全不动
                         if (directedOnly && !_pendingRetryLibs.ContainsKey(idx.Profile.Id) &&
                             !_mountNeedsFirstSync.ContainsKey(idx.Profile.Id)) continue;      // 新建的那一个不受「点名」限制
-                        LibraryIndex.MountSyncOutcome mountOutcome;
+                        LibraryIndex.MountSyncOutcome mountOutcome = LibraryIndex.MountSyncOutcome.Failed;
                         try
                         {
                         // 默认 5 分钟节流（只看 index.db 的 100 字节头）：显式扫描或监听到变动时才不受节流。
@@ -860,7 +896,10 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                         {
                             // 不管这一轮怎么结束的（同步完、被停止、抛了别的异常），都告诉界面「处理结束了」
                             _scanDone[idx.Profile.Id] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                            _mountNeedsFirstSync.TryRemove(idx.Profile.Id, out _);
+                            // P2-10：只有挂载同步真正成功才移出「待首次同步」；失败/被取消都保留，
+                            // 下一轮主循环看到条目还在就会重试（旧实现在 finally 里无条件移除，首次同步失败的库就永远停在 0 篇）。
+                            if (mountOutcome == LibraryIndex.MountSyncOutcome.Ok)
+                                _mountNeedsFirstSync.TryRemove(idx.Profile.Id, out _);
                         }
                         RefreshSnapshotForLibrary(idx);
                         StateChanged?.Invoke();
@@ -873,37 +912,53 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                         || (_isUserIdleOverride?.Invoke() ?? SystemIdleDetector.IsUserIdleOrLocked(cfg.IdleMinutes));
                     // 轮询本身不跑自建库的一轮：只在「显式扫描」「有文件变动」「有人点了重试」时才跑。
                     // 否则每次 30 秒轮询都会把所有自建库全量 diff 一遍（目录大的库同样很慢）。
-                    bool sourceDirty = _sourceDirty;
+                    // P2-10：sourceDirty 现在是「按库」的脏集合——有任何一个库待扫就进这一段，逐库再筛。
+                    bool sourceDirty = !_dirtySourceLibs.IsEmpty;
                     bool anySourceWork = forced || mountDirty || directed || sourceDirty;
                     if (canRunHeavy && anySourceWork)
                     {
-                        // 「认领」到目前为止的变动：这一轮处理的就是它们；处理期间新来的变动会再置位。
-                        // 机器忙、这一轮被跳过时不会走到这里，标记留着等空闲（见上面 _sourceDirty 的说明）。
-                        // P1-11：认领结果留在本地变量里。下面逐库筛选必须看「这一轮是不是因为有变动才跑的」——
-                        // 此前筛选条件只看 forced / mountDirty，于是「仅空闲时转换」下机器忙期间攒下的 _sourceDirty
-                        // 会在转入空闲的那一轮被清掉，却因为筛选条件不成立而一个库都没跑，文档永远转换不了。
-                        bool claimedSourceDirty = sourceDirty;
-                        if (sourceDirty) _sourceDirty = false;
+                        // P2-10：不再「全局认领」——认领即清空会把别的库的待办一并抹掉。
+                        // 每个库的脏标记由它自己的扫描结果决定去留：真正扫完才移除，中断就留到下一轮。
                         int totalConverted = 0;
                         CancellationToken passToken;
-                        try { passToken = _abortCts?.Token ?? ct; }
+                        try { passToken = CurrentAbortTokenOrDefault(ct); }
                         catch (ObjectDisposedException) { passToken = ct; }
 
                         foreach (var (_, idx) in _indices)
                         {
                             if (_abortCurrentRun || ct.IsCancellationRequested) break;
                             if (idx.Profile.Mode == LibraryMode.MountedIndex) continue;
-                            // 这一轮要跑这个库吗：显式扫描 / 有文件变动 / 这个库刚被点过重试
+                            // 这一轮要跑这个库吗：显式扫描 / 重试点名 / 这个库自己有文件变动。
                             bool named = _pendingRetryLibs.TryRemove(idx.Profile.Id, out _);
                             // P2-1：全局强制扫描（forced）要跑所有自建库；只有「只点名了某几个库」时才按名字筛。
-                            // P1-11：claimedSourceDirty 表示这一轮是被「有文件变动」唤醒的，必须真的跑一遍。
-                            if (directedOnly ? !named : (!forced && !mountDirty && !claimedSourceDirty)) continue;
+                            // P2-10：非定向轮里，只有「这个库自己有变动」才跑——挂载库的变动（mountDirty）
+                            // 不再顺带把所有自建库全量 diff 一遍。
+                            if (directedOnly ? !named : (!forced && !_dirtySourceLibs.ContainsKey(idx.Profile.Id))) continue;
                             // 单库故障必须隔离：一个库扫描抛异常不能让其余库和后台线程一起死掉
                             try
                             {
                                 // 重试的库用非强制：失败标记已清，diff 会自己挑出那些文件；强制会让它整库重读
-                                totalConverted += RunSourceLibraryPass(idx, cfg, forced, passToken, userInitiated: named);
-                                idx.SetScanOutcome("ok", "");
+                                var (converted, passOutcome) = RunSourceLibraryPass(idx, cfg, forced, passToken, userInitiated: named);
+                                totalConverted += converted;
+                                // P2-10：扫描结果三态。中断不是完成、部分目录不可达不能默默报 ok。
+                                switch (passOutcome)
+                                {
+                                    case SourcePassOutcome.Completed:
+                                        idx.SetScanOutcome("ok", "");
+                                        _dirtySourceLibs.TryRemove(idx.Profile.Id, out _);
+                                        break;
+                                    case SourcePassOutcome.PartialUnreachable:
+                                        // 扫完了，但有源目录没访问到：如实告知，不算完全成功也不算失败
+                                        idx.SetScanOutcome("partial", LastScanError);
+                                        _dirtySourceLibs.TryRemove(idx.Profile.Id, out _);
+                                        break;
+                                    default:
+                                        // Interrupted：脏标记保留，下一轮接着扫；界面明说「没扫完」而不是「已完成更新」
+                                        idx.SetScanOutcome("cancelled", _abortCurrentRun || ct.IsCancellationRequested
+                                            ? "本次扫描已停止，已收录文档照常可查"
+                                            : "本轮转换被暂停（等待空闲或全局暂停），已有变动会在下轮继续");
+                                        break;
+                                }
                             }
                             catch (OperationCanceledException)
                             {
@@ -959,7 +1014,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         }
     }
 
-    private int RunSourceLibraryPass(LibraryIndex idx, WorkspaceConfig cfg, bool forced, CancellationToken ct, bool userInitiated = false)
+    private (int Converted, SourcePassOutcome Outcome) RunSourceLibraryPass(LibraryIndex idx, WorkspaceConfig cfg, bool forced, CancellationToken ct, bool userInitiated = false)
     {
         var profile = idx.Profile;
         var scan = ScanCandidateFilesEx(profile.SourceFolders, ExcludedRootsFor(idx));
@@ -1006,11 +1061,13 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             // 让人看得见：这些目录这次没扫到，里面的文档暂不判缺失（也不会被「清理缺失源」清掉）
             LastScanError = $"{profile.Name}：有 {scan.UnreachableDirs.Count} 个源目录这次没访问到（{scan.UnreachableDirs[0]}），可能是共享盘掉线或移动硬盘没插；其中的文档暂不判定缺失";
         }
+        // P2-10：本轮的有效源目录集合是「有访问失败」时不算完整——后面即使没文档要转，也要如实上报三态。
+        var unreachableThisPass = scan.UnreachableDirs.Count > 0;
         if (pending.Count == 0)
         {
             idx.SetMeta("last_scan", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
             RefreshSnapshotForLibrary(idx);
-            return 0;
+            return (0, unreachableThisPass ? SourcePassOutcome.PartialUnreachable : SourcePassOutcome.Completed);
         }
 
         StaComSession? writerCom = null;
@@ -1018,15 +1075,25 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         StaComSession? pdfCom = null;
         int converted = 0;
         var sw = Stopwatch.StartNew();
+        // P2-10：默认按「被中断」记，完整跑完才改回 Completed/PartialUnreachable。
+        // 循环里任何一处提前 break（停止/暂停/空闲门/Office 卡死/取消）都保持 Interrupted。
+        var outcome = SourcePassOutcome.Interrupted;
 
         try
         {
+            bool completedAll = true;
             for (int i = 0; i < pending.Count; i++)
             {
                 if (_abortCurrentRun || ct.IsCancellationRequested || _getConfig().Paused || !ReferenceEquals(profile, idx.Profile))
+                {
+                    completedAll = false;
                     break;
+                }
                 if (!forced && !userInitiated && cfg.IdleOnlyHeavyConversion && !(_isUserIdleOverride?.Invoke() ?? SystemIdleDetector.IsUserIdleOrLocked(cfg.IdleMinutes)))
+                {
+                    completedAll = false;
                     break;
+                }
 
                 var item = pending[i];
                 int remaining = pending.Count - i;
@@ -1065,7 +1132,8 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                     _passAbortedReason = ex.Message;
                     LastScanError = ex.Message;
                     ResetDeadComSessions(ref writerCom, ref pptCom, ref pdfCom);
-                    break;
+                    completedAll = false;
+                    break;   // P2-10：提前结束 → 保持 Interrupted，不能报 ok
                 }
                 catch (OfficeComCrashedException)
                 {
@@ -1091,13 +1159,18 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                 {
                     // 用户点了「停止扫描」（或宿主退出）：当前文档不记失败，会话作废，本轮到此为止
                     ResetDeadComSessions(ref writerCom, ref pptCom, ref pdfCom);
-                    break;
+                    completedAll = false;
+                    break;   // P2-10：保持 Interrupted，不能报 ok
                 }
                 catch (Exception ex)
                 {
                     idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, ex.Message.Length > 60 ? ex.GetType().Name : ex.Message);
                 }
             }
+            // P2-10：完整跑完队列才叫 Completed；有目录没访问到就降级为 PartialUnreachable（扫完了但有盲区）；
+            // 任何提前退出都保持初始的 Interrupted。
+            if (completedAll)
+                outcome = unreachableThisPass ? SourcePassOutcome.PartialUnreachable : SourcePassOutcome.Completed;
         }
         finally
         {
@@ -1109,7 +1182,18 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             RefreshSnapshotForLibrary(idx);
         }
 
-        return converted;
+        return (converted, outcome);
+    }
+
+    /// <summary>P2-10：一轮自建库扫描的明确结果。调用方据此决定脏标记去留与 scanOutcome 文案。</summary>
+    public enum SourcePassOutcome
+    {
+        /// <summary>完整扫完（pending 队列处理到尾，或本来就没有待处理文档）。</summary>
+        Completed,
+        /// <summary>扫完了，但有源目录这次没访问到（共享盘掉线等）——不算完全成功。</summary>
+        PartialUnreachable,
+        /// <summary>中途被停止 / 暂停 / 点名打断，本轮没扫完。绝不能报成 ok。</summary>
+        Interrupted
     }
 
     private static void EnsureWithinInputLimit(string fullPath, string ext)
@@ -1401,7 +1485,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
     public void Dispose()
     {
         _cts.Cancel();
-        try { _abortCts?.Cancel(); } catch { }
+        AbortCurrentPass();
         lock (_watcherLock)
         {
             foreach (var w in _watchers)

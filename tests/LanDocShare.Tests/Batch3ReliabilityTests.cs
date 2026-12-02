@@ -433,10 +433,10 @@ public sealed class Batch3ReliabilityTests : IDisposable
         // 忙碌期间来了一份文档（后台工作被推迟，标记必须留着）。
         // 文件在启动前就落盘：不能靠监听器，否则明文快速通道会绕过「仅空闲时转换」直接入库，
         // 这个用例就测不到调度本身了。这里只把「有变动」的标记置起来，模拟被推迟的那一轮。
-        SetField(coord, "_sourceDirty", true);
+        ((System.Collections.Concurrent.ConcurrentDictionary<string, byte>)GetField(coord, "_dirtySourceLibs")!)["s1"] = 1;
         wake.Set();
         Thread.Sleep(4000);
-        Assert.True((bool)GetField(coord, "_sourceDirty")!, "机器忙时待办必须留着");
+        Assert.True(((System.Collections.Concurrent.ConcurrentDictionary<string, byte>)GetField(coord, "_dirtySourceLibs")!).ContainsKey("s1"), "机器忙时待办必须留着");
         Assert.Empty(idx.Search("OKAPI", "", 10, false).Results);   // 还没转换，自然搜不到
 
         // 转入空闲：不需要任何新的文件事件，下一轮就要把它做掉并且真的能检索到

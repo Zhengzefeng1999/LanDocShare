@@ -413,11 +413,14 @@ public static class NetworkUtils
                 cert.GetCertHash(System.Security.Cryptography.HashAlgorithmName.SHA256)));
             if (thumb == expected) return true;
 
-            // policy 判定为中心地址：只认指纹，系统信任链不算数
+            // policy 判定为中心地址：只认指纹，系统信任链不算数。
+            // P2-9：policy 生效范围内拿不到目标 Uri（SslStream 未暴露主机名的异常场景）时 fail-closed 拒绝——
+            // 旧逻辑这里会静默落到下面的「系统信任链」分支，等于固定策略在它应该最严的地方反而最松。
             if (pinScopePolicy is not null)
             {
                 var uri = TryGetTlsTargetUri(sender);
-                if (uri is not null && pinScopePolicy.Invoke(uri)) return false;
+                if (uri is null) return false;
+                if (pinScopePolicy.Invoke(uri)) return false;
             }
 
             // 其它主机（同事库/备用中心用别的证书）：指纹不一致但系统信任链本身没问题 → 交给系统判断，

@@ -14,6 +14,7 @@ namespace LanDocShare.Tests;
 /// 复审第十轮 conv 分支：索引管线加固（D 报告 D-1/2/4/6/7/8/9/10/11/13/14/15）。
 /// 不启动任何 Office/Acrobat/GUI：COM 加固用 dynamic 假对象验证，宏探测用手拼的最小 CFB 字节验证。
 /// </summary>
+[Collection("NativeRender")]
 public sealed class Round10ConverterTests : IDisposable
 {
     private readonly string _tempRoot = Path.Combine(Path.GetTempPath(), $"landoc_r10_conv_{Guid.NewGuid():N}");

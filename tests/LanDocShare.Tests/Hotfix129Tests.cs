@@ -11,6 +11,7 @@ namespace LanDocShare.Tests;
 /// 2026-11-30 用户实测反馈的几个问题（版本号未定，先在 fix 分支修）。
 /// 每个测试对应一个问题，测试名里写明场景。
 /// </summary>
+[Collection("NativeRender")]
 public sealed class Hotfix129Tests : IDisposable
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "landoc-hf129-" + Guid.NewGuid().ToString("N")[..8]);

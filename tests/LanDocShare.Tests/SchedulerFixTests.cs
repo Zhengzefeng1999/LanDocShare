@@ -118,7 +118,7 @@ public sealed class SchedulerFixTests : IDisposable
         foreach (var w in (List<FileSystemWatcher>)Get(coord, "_watchers")!) w.EnableRaisingEvents = false;
         Thread.Sleep(2500);   // 让防抖队列里已有的事件排空
         Set(coord, "_mountDirty", false);
-        Set(coord, "_sourceDirty", false);
+        ((System.Collections.Concurrent.ConcurrentDictionary<string, byte>)Get(coord, "_dirtySourceLibs")!).Clear();
 
         // 源目录有了新内容，但没有任何文件事件
         File.WriteAllText(Path.Combine(mdDir, "b.md"), "# 乙\n\n正文乙。");
@@ -161,20 +161,20 @@ public sealed class SchedulerFixTests : IDisposable
         WaitUntil(() => (bool)Get(coord, "_mountSyncedOnce")!, 10000, "首轮跑完");
         Thread.Sleep(1500);
         Set(coord, "_mountDirty", false);
-        Set(coord, "_sourceDirty", false);
+        ((System.Collections.Concurrent.ConcurrentDictionary<string, byte>)Get(coord, "_dirtySourceLibs")!).Clear();
 
         // 忙碌期间来了一份需要后台转换的文档（防抖线程的快速通道处理不了时，做的就是「置脏 + 唤醒」）。
         // 文件在 Start() 之前就落盘，避免明文快速通道绕过「仅空闲时转换」直接把正文入库——
         // 那样这条用例就测不到调度本身了。
-        Set(coord, "_sourceDirty", true);
+        ((System.Collections.Concurrent.ConcurrentDictionary<string, byte>)Get(coord, "_dirtySourceLibs")!)["s"] = 1;
         wake.Set();
         Thread.Sleep(4000);                                              // 后台至少轮询过一轮
-        Assert.True((bool)Get(coord, "_sourceDirty")!, "机器忙、这一轮被跳过，待办必须留着");   // 此前在这里被清掉
+        Assert.True(((System.Collections.Concurrent.ConcurrentDictionary<string, byte>)Get(coord, "_dirtySourceLibs")!).ContainsKey("s"), "机器忙、这一轮被跳过，待办必须留着");   // 此前在这里被清掉
 
         // 机器空闲了：不需要再有任何文件变动，下一次轮询就把它做掉
         coord.IsUserIdleOverrideForTests = () => true;
         wake.Set();
-        WaitUntil(() => !(bool)Get(coord, "_sourceDirty")!, 10000, "空闲后待办被认领处理");
+        WaitUntil(() => !((System.Collections.Concurrent.ConcurrentDictionary<string, byte>)Get(coord, "_dirtySourceLibs")!).ContainsKey("s"), 10000, "空闲后待办被认领处理");
 
         // P1-11 回归：不能只断言「标记被清掉」——那只说明这一轮被认领了。
         // 真正要保证的是「忙碌期间攒下的文档，转入空闲后确实完成了转换、并且能被检索到」。
@@ -222,7 +222,7 @@ public sealed class SchedulerFixTests : IDisposable
         foreach (var w in (List<FileSystemWatcher>)Get(coord, "_watchers")!) w.EnableRaisingEvents = false;
         Thread.Sleep(2500);
         Set(coord, "_mountDirty", false);
-        Set(coord, "_sourceDirty", false);
+        ((System.Collections.Concurrent.ConcurrentDictionary<string, byte>)Get(coord, "_dirtySourceLibs")!).Clear();
 
         // B 这个源目录掉线了（用改名模拟）。再跑一次全量扫描
         var bOffline = srcB + "-offline";
@@ -296,7 +296,7 @@ public sealed class SchedulerFixTests : IDisposable
         foreach (var w in (List<FileSystemWatcher>)Get(coord, "_watchers")!) w.EnableRaisingEvents = false;
         Thread.Sleep(2500);
         Set(coord, "_mountDirty", false);
-        Set(coord, "_sourceDirty", false);
+        ((System.Collections.Concurrent.ConcurrentDictionary<string, byte>)Get(coord, "_dirtySourceLibs")!).Clear();
 
         var pending = (ConcurrentDictionary<string, byte>)Get(coord, "_pendingRetryLibs")!;
         for (int round = 1; round <= 2; round++)              // 连点两次，每次都要有信号
@@ -339,7 +339,7 @@ public sealed class SchedulerFixTests : IDisposable
         foreach (var w in (List<FileSystemWatcher>)Get(coord, "_watchers")!) w.EnableRaisingEvents = false;
         Thread.Sleep(2500);
         Set(coord, "_mountDirty", false);
-        Set(coord, "_sourceDirty", false);
+        ((System.Collections.Concurrent.ConcurrentDictionary<string, byte>)Get(coord, "_dirtySourceLibs")!).Clear();
 
         coord.IsUserIdleOverrideForTests = () => false;      // 机器正忙
         var pending = (ConcurrentDictionary<string, byte>)Get(coord, "_pendingRetryLibs")!;

@@ -17,6 +17,7 @@ using Xunit;
 
 namespace LanDocShare.Tests;
 
+[Collection("NativeRender")]
 public sealed class LanDocRebuildTests : IDisposable
 {
     private readonly string _tempRoot;

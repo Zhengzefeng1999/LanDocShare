@@ -137,6 +137,8 @@ export interface LibraryProfile {
   mountedMarkdownDirAutoFilled?: boolean;
   /** "Auto" | "Manual" | ""（历史未知） */
   mountedMarkdownDirSource?: string;
+  /** v1.3.2 #7：自建库 Markdown 副本保存目录；空 = 沿用 dataDir/md（老库兼容） */
+  sourceMarkdownOutputDir?: string;
   enabled: boolean;
   scope: 'Department' | 'LocalOnly';
   useCustomAccess: boolean;
@@ -182,6 +184,10 @@ export interface FailureRow {
   attempts: number;
   lastTry: string;
   sourceMissing: boolean;
+  /** v1.3.2 #4：结构化诊断（出错阶段 / 原因码 / 组件与 HRESULT），老库可能为空 */
+  stage?: string;
+  reasonCode?: string;
+  engineInfo?: string;
 }
 
 export interface DashboardLibraryItem {
@@ -223,6 +229,13 @@ export interface AdminDashboard {
     ocrScannedPdfs: boolean;
     idleOnlyHeavyConversion: boolean;
     acrobatToolDir: string;
+    /** v1.3.2 #4：大文件转换上限（分类型可配，普通成员作为本机库主也可修改） */
+    maxPdfTextMb?: number;
+    maxPdfOcrMb?: number;
+    maxOfficeDocMb?: number;
+    maxLegacyOfficeMb?: number;
+    maxPlainTextMb?: number;
+    maxFlatOpcMillionChars?: number;
     fence: {
       enforceIntranetOnly: boolean;
       allowedIntranetCidrs: string[];

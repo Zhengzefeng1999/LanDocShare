@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using LanDocShare.Core.Models;
 using Microsoft.CSharp.RuntimeBinder;
 
 namespace LanDocShare.Converters;
@@ -10,6 +11,120 @@ namespace LanDocShare.Converters;
 public sealed class ConverterUnavailableException(string message) : Exception(message);
 public sealed class DocumentConversionTimeoutException(string message) : Exception(message);
 public sealed class PasswordProtectedDocumentException(string message) : Exception(message);
+/// <summary>
+/// v1.3.2 #4：携带结构化诊断的转换失败（出错阶段 / 原因码 / 组件 ProgID / HRESULT）。
+/// 落 failures 表的 stage / reason_code / engine_info 列，界面据此展示中文分类徽章。
+/// </summary>
+public sealed class DocumentConversionDetailException(string message, LanDocShare.Core.Models.DocumentConversionDetail detail, Exception? inner = null)
+    : Exception(message, inner)
+{
+    public LanDocShare.Core.Models.DocumentConversionDetail Detail { get; } = detail;
+}
+/// <summary>
+/// COM 组件兼容性失败的诊断与「单篇切换备选组件」决策（v1.3.2 #4，纯逻辑，便于单测）。
+/// </summary>
+public static class ComFailureDiagnostics
+{
+    /// <summary>
+    /// 是否是「单篇换一个可用组件重试一次」可以救的 COM 兼容性失败：
+    /// 非口令、非超时/卡死、非用户取消、非宏闸拒绝，且异常链里有 COMException（如 WPS「命令失败」0x800A175D）。
+    /// 服务进程崩溃（RPC 断开）不算：那要重建会话，而不是换组件。
+    /// </summary>
+    public static bool IsRetryableComCompatibilityFailure(Exception? ex)
+    {
+        for (var e = ex; e is not null; e = e.InnerException)
+        {
+            if (e is OperationCanceledException
+                or PasswordProtectedDocumentException
+                or DocumentConversionTimeoutException
+                or OfficeComStuckException
+                or OfficeComCrashedException
+                or ConverterUnavailableException
+                or DocumentRejectedException
+                or OutOfMemoryException
+                or StackOverflowException)
+                return false;
+            if (e is COMException ce && OfficeComHardening.IsServerGone(ce)) return false;
+        }
+        for (var e = ex; e is not null; e = e.InnerException)
+        {
+            if (e is COMException) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 从候选列表里选出「还没试过」的备选 ProgID（保持 WPS 优先顺序）。没有可用的备选返回 null。
+    /// </summary>
+    public static string? SelectAlternateProgId(IReadOnlyList<string> candidateProgIds, string? failedProgId)
+    {
+        foreach (var progId in candidateProgIds)
+        {
+            if (string.IsNullOrWhiteSpace(progId)) continue;
+            if (!string.IsNullOrEmpty(failedProgId) && progId.Equals(failedProgId, StringComparison.OrdinalIgnoreCase))
+                continue;
+            return progId;
+        }
+        return null;
+    }
+
+    /// <summary>把异常翻译成结构化诊断（落表用）。取异常链里最内层的 COMException HRESULT。</summary>
+    public static DocumentConversionDetail BuildDetail(Exception ex, string stage, string reasonCode, string progId)
+    {
+        string hresult = "";
+        for (var e = ex; e is not null; e = e.InnerException)
+        {
+            if (e is COMException ce)
+            {
+                hresult = $"0x{ce.HResult.ToString("X8")}";
+                break;
+            }
+        }
+        return new DocumentConversionDetail(stage, reasonCode, progId ?? "", hresult);
+    }
+}
+
+/// <summary>
+/// v1.3.2 #4：Windows 注册表守卫 —— 该 ProgID 的 CLSID 是否注册了有效的 LocalServer32 / InprocServer32。
+/// 只写进注册表、没装程序的「空壳 ProgID」（实测：卸掉 WPS 文字后 KWPS.Application 残留）直接跳过，
+/// 不再每次白撞 Activator.CreateInstance（每次白等几秒）。_instanceFactory 的测试路径不受注册表影响。
+/// </summary>
+public static class ComProgIdRegistry
+{
+    /// <summary>测试缝：非 null 时替代真实注册表查询（返回 false = 视为空壳）。</summary>
+    internal static Func<string, bool>? ProbeOverrideForTests { get; set; }
+
+    public static bool HasServerRegistration(string progId)
+    {
+        if (ProbeOverrideForTests is not null) return ProbeOverrideForTests(progId);
+        if (!OperatingSystem.IsWindows()) return true;   // 非 Windows 不设防
+        try
+        {
+            using var clsidKey = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey($"{progId}\\CLSID");
+            var clsid = clsidKey?.GetValue(null) as string;
+            if (string.IsNullOrWhiteSpace(clsid)) return false;
+            using var serverKey = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey($"CLSID\\{clsid}\\LocalServer32");
+            if (serverKey is not null && HasMeaningfulValue(serverKey)) return true;
+            using var inprocKey = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey($"CLSID\\{clsid}\\InprocServer32");
+            if (inprocKey is not null && HasMeaningfulValue(inprocKey)) return true;
+            return false;
+        }
+        catch
+        {
+            // 注册表读不了（权限/沙箱）：按「存在」处理，让原来的创建流程自己报错，不额外拦人
+            return true;
+        }
+    }
+
+    private static bool HasMeaningfulValue(Microsoft.Win32.RegistryKey key)
+    {
+        // 空壳注册项的默认值通常是空串或 MSI 广告值（@@...）；本地服务器至少要指向一个真实路径。
+        var v = key.GetValue(null) as string;
+        if (string.IsNullOrWhiteSpace(v)) return false;
+        if (v.Contains("@@", StringComparison.Ordinal)) return false;   // MSI advertised（未实际安装）
+        return true;
+    }
+}
 /// <summary>
 /// Office 实例不是本程序启动的（附着在用户已打开的 WPS / Word 窗口上），而且已经卡住：结束不了它，
 /// 后面每一篇都会白等一个超时。协调器收到它后把当前这篇记失败，并提前结束本轮。
@@ -240,6 +355,12 @@ public sealed class StaComSession : IDisposable
     public string? ActiveProgId { get; private set; }
     /// <summary>文字 / 演示类会话：所用组件是否已确认「宏强制禁用」生效。</summary>
     public bool MacroDisableConfirmed { get; private set; }
+    /// <summary>候选组件清单（保持 WPS 优先顺序；供单篇切换备选组件的决策用）。</summary>
+    public IReadOnlyList<string> ProgIds => _progIds;
+    /// <summary>本会话已尝试过的组件（供单篇切换备选组件的决策用）。</summary>
+    public IReadOnlyCollection<string> TriedProgIds => _triedProgIds;
+    /// <summary>本会话已经尝试过创建的组件（创建失败 / 宏闸拒绝都算）：备选组件决策绝不再选它们。</summary>
+    private readonly HashSet<string> _triedProgIds = new(StringComparer.OrdinalIgnoreCase);
 
     public StaComSession(string[] progIds, string[] processNames)
     {
@@ -292,8 +413,13 @@ public sealed class StaComSession : IDisposable
         var rejected = new List<string>();
         foreach (var progId in _progIds)
         {
+            _triedProgIds.Add(progId);
             var comType = Type.GetTypeFromProgID(progId, throwOnError: false);
             if (comType is null && _instanceFactory is null) continue;
+            // v1.3.2 #4：只注册了 CLSID、没装程序的「空壳 ProgID」（如卸掉 WPS 文字后残留的 KWPS.Application）
+            // 直接跳过，不再每次白撞 Activator.CreateInstance。_instanceFactory 的测试路径不受注册表影响。
+            if (_instanceFactory is null && !ComProgIdRegistry.HasServerRegistration(progId))
+                continue;
             // P3-10：每个 ProgID 只试一次。原来写的是 for (attempt < 2)，但循环体里每条路径都是
             // break（创建失败 / 宏禁用确认不了）或 return（成功），attempt++ 永远执行不到 → CS0162。
             dynamic instance;

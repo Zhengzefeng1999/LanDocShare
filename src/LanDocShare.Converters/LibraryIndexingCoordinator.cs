@@ -53,23 +53,30 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
     }
 
-    // ---------------- 输入上限（D-4） ----------------
-    /// <summary>OOXML（zip）文档上限。</summary>
+    // ---------------- 输入上限（D-4；v1.3.2 #4 起按「大文件转换上限」设置可配，以下常量仅为缺省值） ----------------
+    /// <summary>OOXML（zip）文档上限（缺省）。</summary>
     public const long MaxOoxmlInputBytes = 100L << 20;
-    /// <summary>PDF 上限（文字层抽取与 OCR 各自还有更严的内部上限）。</summary>
+    /// <summary>PDF 上限（缺省；文字层抽取与 OCR 各自还有更严的内部上限）。</summary>
     public const long MaxPdfInputBytes = 200L << 20;
-    /// <summary>纯文本上限。</summary>
+    /// <summary>纯文本上限（缺省）。</summary>
     public const long MaxTextInputBytes = 20L << 20;
-    /// <summary>其它（.doc/.ppt/.wps/.dps 等走 COM 的二进制文档）上限。</summary>
+    /// <summary>其它（.doc/.ppt/.wps/.dps 等走 COM 的二进制文档）上限（缺省）。</summary>
     public const long MaxBinaryInputBytes = 200L << 20;
 
-    public static long MaxInputBytesFor(string ext) => ext.ToLowerInvariant() switch
-    {
-        ".docx" or ".pptx" => MaxOoxmlInputBytes,
-        ".pdf" => MaxPdfInputBytes,
-        ".md" or ".txt" => MaxTextInputBytes,
-        _ => MaxBinaryInputBytes
-    };
+    /// <summary>缺省限额（未传 ConversionLimits 时的行为，与 v1.3.1 完全一致）。</summary>
+    public static long MaxInputBytesFor(string ext) => ConversionLimits.Default.MaxInputBytesFor(ext);
+
+    /// <summary>单篇「提高限额并重试」的一次性放宽覆盖：key = libId|relMd → 放宽后的限额。转换该篇时生效一次后移除。</summary>
+    private readonly ConcurrentDictionary<string, ConversionLimits> _relaxedOverrides = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 测试缝：主队列与「单篇切备选组件」共用的 COM 会话工厂。
+    /// 默认 null = 真实构造；测试注入后用 instanceFactory 会话（不启动真实 Office）验证选组件与 failover 逻辑。
+    /// </summary>
+    internal static Func<string[], string[], StaComSession>? ComSessionFactoryForTests { get; set; }
+
+    private static StaComSession CreateComSession(string[] progIds, string[] procNames)
+        => ComSessionFactoryForTests is not null ? ComSessionFactoryForTests(progIds, procNames) : new StaComSession(progIds, procNames);
 
     private readonly Func<WorkspaceConfig> _getConfig;
     private readonly ConcurrentDictionary<string, LibraryIndex> _indices = new(StringComparer.OrdinalIgnoreCase);
@@ -179,7 +186,9 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                     if (existing.Profile.Mode != lib.Mode ||
                         existing.Profile.DataDir != lib.DataDir ||
                         existing.Profile.MountedIndexDbPath != lib.MountedIndexDbPath ||
-                        existing.Profile.MountedMarkdownDir != lib.MountedMarkdownDir)
+                        existing.Profile.MountedMarkdownDir != lib.MountedMarkdownDir ||
+                        !string.Equals(NormalizeDirForCompare(existing.Profile.SourceMarkdownOutputDir),
+                                       NormalizeDirForCompare(lib.SourceMarkdownOutputDir), StringComparison.OrdinalIgnoreCase))
                     {
                         existing.Dispose();
                         _indices.TryRemove(lib.Id, out _);
@@ -385,6 +394,78 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         return removed;
     }
 
+    /// <summary>
+    /// v1.3.2 #4：「提高本篇限额并重试」——为该 (libId, relPath) 登记一次性放宽覆盖
+    ///（当前配置上限 ×3 且至少 500 MB / 200M 字符），清除该文件的失败记录（含 size+mtime 指纹，
+    /// 绕过同版本跳过）并单库定向入队。覆盖在该篇下一次转换时生效一次后移除。
+    /// </summary>
+    public bool RetryRelaxed(string libId, string relPath)
+    {
+        if (string.IsNullOrWhiteSpace(libId) || !_indices.TryGetValue(libId, out var idx)) return false;
+        if (idx.Profile.Mode == LibraryMode.MountedIndex) return false;
+        var relaxed = ConversionLimits.FromConfig(_getConfig()).Relax();
+        _relaxedOverrides[RelaxedOverrideKey(libId, relPath)] = relaxed;
+        idx.RestoreFailureForRetry(relPath);
+        _pendingRetryLibs[libId] = 1;
+        _wakeWorker.Set();
+        RefreshSnapshotForLibrary(idx);
+        return true;
+    }
+
+    private static string RelaxedOverrideKey(string libId, string relMd)
+        => $"{libId}|{(relMd ?? "").Replace('\\', '/').Trim()}";
+
+    /// <summary>测试缝：查看某篇的一次性放宽覆盖。</summary>
+    internal ConversionLimits? GetRelaxedOverrideForTests(string libId, string relMd)
+        => _relaxedOverrides.GetValueOrDefault(RelaxedOverrideKey(libId, relMd));
+
+    /// <summary>
+    /// v1.3.2 #4：用户调高任一「大文件转换上限」并保存设置后，自动清理受旧门槛拦截的
+    /// too_large / ocr_too_large / flat_opc_too_large 失败记录，并把对应自建库排进增量扫。
+    /// <paramref name="previous"/> 是保存前的配置（确认上限确实被调高才动作）。
+    /// </summary>
+    public void RequeueFailuresUnblockedByLimits(WorkspaceConfig? previous)
+    {
+        var current = ConversionLimits.FromConfig(_getConfig());
+        if (previous is not null)
+        {
+            var old = ConversionLimits.FromConfig(previous);
+            bool anyRaised = current.PdfTextBytes > old.PdfTextBytes || current.PdfOcrBytes > old.PdfOcrBytes ||
+                             current.OfficeBytes > old.OfficeBytes || current.LegacyOfficeBytes > old.LegacyOfficeBytes ||
+                             current.PlainTextBytes > old.PlainTextBytes || current.FlatOpcChars > old.FlatOpcChars;
+            if (!anyRaised) return;
+        }
+        foreach (var (libId, idx) in _indices)
+        {
+            if (idx.Profile.Mode != LibraryMode.SourceFolders) continue;
+            var cleared = idx.ClearFailuresUnblockedByLimits(current);
+            if (cleared.Count == 0) continue;
+            _dirtySourceLibs[libId] = 1;
+            _wakeWorker.Set();
+            RefreshSnapshotForLibrary(idx);
+        }
+    }
+
+    /// <summary>该库是否正忙（正在转换 / 已在队列）：副本迁移前必须确认无并发写入。</summary>
+    public bool IsLibraryBusyOrQueued(string libId)
+        => IsLibraryActivelyWorking(libId) || _queuedScanLibs.ContainsKey(libId);
+
+    /// <summary>
+    /// 等待某库空闲（安全迁移第 2 步：停止/等待该库当前扫描，确保无并发写入）。
+    /// 超时仍忙返回 false（调用方提示「请先停止扫描」）；ct 取消同样返回 false。
+    /// </summary>
+    public bool WaitLibraryIdle(string libId, TimeSpan timeout, CancellationToken ct = default)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.Elapsed < timeout)
+        {
+            if (!IsLibraryBusyOrQueued(libId)) return true;
+            try { ct.WaitHandle.WaitOne(250); } catch { }
+            if (ct.IsCancellationRequested) return false;
+        }
+        return !IsLibraryBusyOrQueued(libId);
+    }
+
     /// <summary>这一轮是否「定向」（有人点名了某几个库）。</summary>
     private bool HasNamedLibraries => !_pendingRetryLibs.IsEmpty;
 
@@ -557,13 +638,52 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         }
     }
 
+    private static string NormalizeDirForCompare(string? raw)
+    {
+        var t = (raw ?? "").Trim();
+        if (t.Length == 0) return "";
+        try { return Path.GetFullPath(t).TrimEnd('\\', '/').ToLowerInvariant(); } catch { return t.ToLowerInvariant(); }
+    }
+
+    /// <summary>单库自身的排除根（DataDir + MarkdownRootDir），保留给静态调用方与测试。</summary>
     private static string[] ExcludedRootsFor(LibraryIndex idx)
         => new[] { idx.Profile.DataDir, idx.MarkdownRootDir }.Where(r => !string.IsNullOrWhiteSpace(r)).Select(r => r!).ToArray();
 
+    /// <summary>
+    /// v1.3.2 #7：跨库全局排除——工作区内【所有库】的 DataDir、MarkdownRootDir、SourceMarkdownOutputDir。
+    /// 防止多库源目录重叠时互相扫入对方的 md 副本（自吞 / 链式吞）。.landocshare-md 隐藏子目录
+    /// 另由「点开头目录名」规则统一跳过（IsSkippedDirectoryName）。
+    /// </summary>
+    internal string[] ExcludedRootsForAll()
+    {
+        var roots = new List<string>();
+        foreach (var lib in _getConfig().Libraries)
+        {
+            if (!string.IsNullOrWhiteSpace(lib.DataDir)) roots.Add(lib.DataDir);
+            if (!string.IsNullOrWhiteSpace(lib.SourceMarkdownOutputDir)) roots.Add(lib.SourceMarkdownOutputDir);
+        }
+        foreach (var idx in _indices.Values)
+        {
+            if (!string.IsNullOrWhiteSpace(idx.MarkdownRootDir)) roots.Add(idx.MarkdownRootDir);
+        }
+        return roots
+            .Select(r =>
+            {
+                try { return Path.GetFullPath(r.Trim()); } catch { return r.Trim(); }
+            })
+            .Where(r => r.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
+
     /// <summary>监听器收到的事件是否应当完全忽略（D-8 自吞、D-15 目录规则、D-7 链接）。</summary>
     public static bool ShouldIgnoreWatchedPath(LibraryIndex idx, string fullPath)
+        => ShouldIgnoreWatchedPath(idx, fullPath, null);
+
+    /// <summary>带跨库全局排除根的完整判定（协调器实例调用方传入 ExcludedRootsForAll()；两参重载保留兼容）。</summary>
+    public static bool ShouldIgnoreWatchedPath(LibraryIndex idx, string fullPath, IReadOnlyList<string>? allOwnedRoots)
     {
-        if (IsUnderAnyRoot(fullPath, ExcludedRootsFor(idx))) return true;
+        if (IsUnderAnyRoot(fullPath, allOwnedRoots ?? ExcludedRootsFor(idx))) return true;
         var baseFolder = TryGetBaseFolder(idx.Profile, fullPath);
         if (baseFolder is null) return true;
         if (HasSkippedPathSegment(baseFolder, fullPath)) return true;
@@ -707,8 +827,9 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             {
                 if (name.StartsWith("~$") || name.StartsWith('.')) return;
                 if (!deleted && !AppConstants.SupportedDocExtensions.Contains(Path.GetExtension(name))) return;
-                // D-8/D-15/D-7：监听器与全量扫描共用同一份规则（DataDir 自吞、node_modules 等、junction）
-                if (_indices.TryGetValue(libId, out var index) && ShouldIgnoreWatchedPath(index, fullPath)) return;
+                // D-8/D-15/D-7：监听器与全量扫描共用同一份规则（DataDir 自吞、node_modules 等、junction）；
+                // v1.3.2 #7：跨库全局排除（所有库的 DataDir / md 副本 / SourceMarkdownOutputDir）
+                if (_indices.TryGetValue(libId, out var index) && ShouldIgnoreWatchedPath(index, fullPath, ExcludedRootsForAll())) return;
             }
             // 过滤之后才置脏：临时文件（~$…、点开头）、不支持的扩展名、数据目录里的自产文件都不算「有变动」
             // P2-1：两个标记必须分开——挂载库的变动只该让挂载同步跑，不该顺带把自建库整轮 diff 一遍；
@@ -815,7 +936,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         try
         {
             if (!File.Exists(fullPath)) return false;
-            if (ShouldIgnoreWatchedPath(idx, fullPath)) return false;
+            if (ShouldIgnoreWatchedPath(idx, fullPath, ExcludedRootsForAll())) return false;
             var baseFolder = TryGetBaseFolder(idx.Profile, fullPath);
             if (baseFolder is null) return false;
 
@@ -825,8 +946,12 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             var relDocForIgnore = $"{topForIgnore}/{Path.GetRelativePath(baseFolder, fullPath).Replace('\\', '/')}.md";
             if (idx.IsFailureIgnored(relDocForIgnore)) return false;
 
+            // v1.3.2 #4：明文快速通道同样吃「大文件转换上限」；单篇放宽覆盖在此一并消费（与主队列同一把 key）
+            _relaxedOverrides.TryRemove(RelaxedOverrideKey(idx.Profile.Id, relDocForIgnore), out var relaxed);
+            var limits = relaxed ?? ConversionLimits.FromConfig(_getConfig());
+
             var ext = Path.GetExtension(fullPath).ToLowerInvariant();
-            EnsureWithinInputLimit(fullPath, ext);
+            EnsureWithinInputLimit(fullPath, ext, limits);
 
             var kind = FileProbe.Classify(fullPath);
             if (kind != FileContentKind.Plain) return false;
@@ -846,7 +971,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             }
             else if (ext == ".pdf")
             {
-                var pdfRes = PdfAndOcrEngine.ExtractPdf(fullPath, new WorkspaceConfig { OcrScannedPdfs = false });
+                var pdfRes = PdfAndOcrEngine.ExtractPdf(fullPath, new WorkspaceConfig { OcrScannedPdfs = false }, limits: limits);
                 if (!string.IsNullOrEmpty(pdfRes.ErrorReason) && pdfRes.ErrorReason != "no_text_layer" && pdfRes.ErrorReason != "no_ocr")
                 {
                     RecordRejection(idx, fullPath, baseFolder, pdfRes.ErrorReason);
@@ -1172,7 +1297,8 @@ public sealed class LibraryIndexingCoordinator : IDisposable
     {
         var profile = idx.Profile;
         var structureFingerprint = ComputeScanStructureFingerprint(profile);
-        var scan = ScanCandidateFilesEx(profile.SourceFolders, ExcludedRootsFor(idx));
+        // v1.3.2 #7：排除根升级为跨库全局（所有库的 DataDir / md 副本 / SourceMarkdownOutputDir）
+        var scan = ScanCandidateFilesEx(profile.SourceFolders, ExcludedRootsForAll());
         var candidates = scan.Files;
         var known = idx.ReadKnownStates();
         var failures = idx.ReadFailuresMap();
@@ -1235,6 +1361,8 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         StaComSession? pdfCom = null;
         int converted = 0;
         var sw = Stopwatch.StartNew();
+        // v1.3.2 #4：本轮生效的分类型限额（设置里可配）；单篇放宽覆盖在其转换时临时替换
+        var passLimits = ConversionLimits.FromConfig(cfg);
         // P2-10：默认按「被中断」记，完整跑完才改回 Completed/PartialUnreachable。
         // 循环里任何一处提前 break（停止/暂停/空闲门/Office 卡死/取消）都保持 Interrupted。
         var outcome = SourcePassOutcome.Interrupted;
@@ -1263,9 +1391,13 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                 double avgSec = converted > 0 ? sw.Elapsed.TotalSeconds / (i + 1) : 1.5;
                 UpdateProgress(idx, "converting", converted, remaining, (int)(remaining * avgSec), Path.GetFileName(item.FullPath), "");
 
+                // v1.3.2 #4：取走（消费）本篇的一次性放宽覆盖。「提高限额并重试」只生效一次。
+                _relaxedOverrides.TryRemove(RelaxedOverrideKey(idx.Profile.Id, item.RelMd), out var relaxed);
+                var limits = relaxed ?? passLimits;
+
                 try
             {
-                    var md = ConvertSingleDocument(item.FullPath, item.Ext, cfg, ct, ref writerCom, ref pptCom, ref pdfCom);
+                    var md = ConvertSingleDocumentWithFailover(idx, item, cfg, ct, limits, ref writerCom, ref pptCom, ref pdfCom);
                     if (string.IsNullOrWhiteSpace(md))
                     {
                         idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, "empty_text");
@@ -1276,32 +1408,36 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                             item.Size, item.Mtime, md, writeMarkdownCopy: true))
                         converted++;
                 }
-                catch (PasswordProtectedDocumentException)
+                catch (PasswordProtectedDocumentException ex)
                 {
-                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, "password_protected");
+                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, "password_protected",
+                        DetailFromException(ex, item.Ext));
                     ResetDeadComSessions(ref writerCom, ref pptCom, ref pdfCom);
                 }
                 catch (DocumentConversionTimeoutException ex)
                 {
                     // 原因写清楚是哪一种（卡在弹窗 / 没响应 / 文档太大），不再只有一句「超过 120 秒」
-                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, $"timeout: {ex.Message}");
+                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, $"timeout: {ex.Message}",
+                        DetailFromException(ex, item.Ext));
                     ResetDeadComSessions(ref writerCom, ref pptCom, ref pdfCom);
                 }
                 catch (OfficeComStuckException ex)
                 {
                     // Office 实例附着在用户已开的 WPS / Word 上并且卡住了：杀不掉，后面每一篇都会白等一个超时。
-                    // 这一篇记失败并说明原因，本轮其余需要 Office 的文档先不碰（没记失败，下次扫描自动再试）。
-                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, ex.Message);
+                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, ex.Message,
+                        DetailFromException(ex, item.Ext));
                     _passAbortedReason = ex.Message;
                     LastScanError = ex.Message;
                     ResetDeadComSessions(ref writerCom, ref pptCom, ref pdfCom);
                     completedAll = false;
                     break;   // P2-10：提前结束 → 保持 Interrupted，不能报 ok
                 }
-                catch (OfficeComCrashedException)
+                catch (OfficeComCrashedException ex)
                 {
                     // D-6：Office 进程崩溃 → 本篇记失败，会话已作废，下一篇自动重建实例
-                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, "office_crashed: Office 服务进程中途崩溃，本篇跳过，会话已重建");
+                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime,
+                        "office_crashed: Office 服务进程中途崩溃，本篇跳过，会话已重建",
+                        DetailFromException(ex, item.Ext));
                     ResetDeadComSessions(ref writerCom, ref pptCom, ref pdfCom);
                 }
                 catch (ConverterUnavailableException ex)
@@ -1310,13 +1446,15 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                     idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime,
                         ex.Message.StartsWith(StaComSession.MacroGuardUnavailablePrefix, StringComparison.Ordinal)
                             ? ex.Message
-                            : "no_office");
+                            : "no_office",
+                        DetailFromException(ex, item.Ext));
                     ResetDeadComSessions(ref writerCom, ref pptCom, ref pdfCom);
                 }
                 catch (DocumentRejectedException ex)
                 {
                     // too_large / zip_limits_exceeded / macro_suspicious / too_many_pages…：可读原因直接进失败清单
-                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, ex.Message);
+                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, ex.Message,
+                        DetailFromException(ex, item.Ext));
                 }
                 catch (OperationCanceledException)
                 {
@@ -1327,7 +1465,13 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                 }
                 catch (Exception ex)
                 {
-                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime, ex.Message.Length > 60 ? ex.GetType().Name : ex.Message);
+                    // v1.3.2 #4：COM 相关异常会毒化后面复用的会话实例（后续每篇都在同一个坏实例上失败）——
+                    // 通用异常分支同样重置会话，防一篇坏文档拖死整轮。
+                    if (ComFailureDiagnostics.IsRetryableComCompatibilityFailure(ex))
+                        ResetDeadComSessions(ref writerCom, ref pptCom, ref pdfCom);
+                    idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime,
+                        ex.Message.Length > 60 ? ex.GetType().Name : ex.Message,
+                        DetailFromException(ex, item.Ext));
                 }
             }
             // P2-10：完整跑完队列才叫 Completed；有目录没访问到就降级为 PartialUnreachable（扫完了但有盲区）；
@@ -1359,12 +1503,140 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         Interrupted
     }
 
-    private static void EnsureWithinInputLimit(string fullPath, string ext)
+    private static void EnsureWithinInputLimit(string fullPath, string ext, ConversionLimits limits)
     {
         var size = new FileInfo(fullPath).Length;
-        var max = MaxInputBytesFor(ext);
+        var max = limits.MaxInputBytesFor(ext);
         if (size > max)
-            throw new DocumentRejectedException("too_large", $"{Path.GetFileName(fullPath)} 为 {size / (1024 * 1024)} MB，超过 {ext} 文档上限 {max / (1024 * 1024)} MB");
+            throw new DocumentRejectedException("too_large",
+                $"{Path.GetFileName(fullPath)} 为 {size / (1024 * 1024)} MB，超过 {ext} 文档上限 {max / (1024 * 1024)} MB（可在设置「大文件转换上限」里调整，或对这一篇用「提高本篇限额并重试」）");
+    }
+
+    /// <summary>
+    /// v1.3.2 #4：单篇 COM 兼容失败自动切换另一可用组件重试一次。
+    /// WPS「命令失败」等 COMException（非口令/非超时/非取消/非崩溃）时，若候选里还有没试过的组件
+    ///（KWPS.Application → Word.Application / KWPP.Application → PowerPoint.Application），
+    /// 对该篇用备选组件新会话重试——新会话构造时同样强制验证宏禁用通过（fail-closed，验不过直接报
+    /// macro_guard_unavailable，绝不送文档）。
+    /// </summary>
+    private string ConvertSingleDocumentWithFailover(
+        LibraryIndex idx,
+        (string FullPath, string RelMd, string Ext, long Size, double Mtime) item,
+        WorkspaceConfig cfg,
+        CancellationToken ct,
+        ConversionLimits limits,
+        ref StaComSession? writerSession,
+        ref StaComSession? pptSession,
+        ref StaComSession? pdfSession)
+    {
+        try
+        {
+            return ConvertSingleDocument(item.FullPath, item.Ext, cfg, ct, limits, ref writerSession, ref pptSession, ref pdfSession);
+        }
+        catch (Exception ex) when (ComFailureDiagnostics.IsRetryableComCompatibilityFailure(ex))
+        {
+            bool isPresentation = item.Ext is ".ppt" or ".pptx" or ".dps";
+            var failedSession = isPresentation ? pptSession : writerSession;
+            var candidates = isPresentation
+                ? new[] { "KWPP.Application", "PowerPoint.Application" }   // 保持 WPS 优先
+                : new[] { "KWPS.Application", "Word.Application" };
+            var tried = failedSession?.TriedProgIds ?? (IReadOnlyCollection<string>)Array.Empty<string>();
+            string? alternate = ComFailureDiagnostics.SelectAlternateProgId(
+                candidates.Where(c => !tried.Contains(c, StringComparer.OrdinalIgnoreCase)).ToList(),
+                failedSession?.ActiveProgId);
+            if (alternate is null)
+                throw;   // 没有未试过的备选组件：原样抛出（原 catch 分支记失败）
+
+            // 原始失败先落一条（带诊断）；重试成功后 UpsertDocument 会自动清掉它
+            idx.RecordFailure(item.RelMd, item.FullPath, item.Size, item.Mtime,
+                ex.Message.Length > 60 ? ex.GetType().Name : ex.Message,
+                ComFailureDiagnostics.BuildDetail(ex, "open", "com_error", failedSession?.ActiveProgId ?? ""));
+
+            // 换备选组件：旧会话（含可能已毒化的实例）一并作废；新会话在 EnsureApp 里重新验证宏禁用
+            var procNames = isPresentation ? new[] { "wpp", "POWERPNT" } : new[] { "wps", "WINWORD" };
+            ResetOneSession(ref writerSession, ref pptSession, ref pdfSession, isPresentation);
+            StaComSession fallback = ComSessionFactoryForTests is not null
+                ? ComSessionFactoryForTests([alternate], procNames)
+                : new StaComSession([alternate], procNames);
+            if (isPresentation) pptSession = fallback; else writerSession = fallback;
+
+            try
+            {
+                return ConvertSingleDocument(item.FullPath, item.Ext, cfg, ct, limits, ref writerSession, ref pptSession, ref pdfSession);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (ConverterUnavailableException)
+            {
+                // 备选组件验不过「强制禁用宏」（fail-closed）：原样抛出，由循环的对应分支按 macro_guard_unavailable/no_office 记录
+                throw;
+            }
+            catch (Exception ex2)
+            {
+                // 备选组件也失败：合并两段诊断（HRESULT 取备选组件的），信息里说清两个组件都试过
+                var detail = ComFailureDiagnostics.BuildDetail(ex2, "open", "com_error", alternate);
+                throw new DocumentConversionDetailException(
+                    $"主组件 {failedSession?.ActiveProgId ?? "（未启动）"} 与备选组件 {alternate} 都无法转换这篇文档：{ex2.Message}",
+                    detail, ex2);
+            }
+        }
+    }
+
+    /// <summary>只重置 failover 那一路的会话，另一路（如 PDF 会话）不动。</summary>
+    private static void ResetOneSession(ref StaComSession? writerSession, ref StaComSession? pptSession, ref StaComSession? pdfSession, bool presentation)
+    {
+        if (presentation)
+        {
+            try { pptSession?.Dispose(); } catch { }
+            pptSession = null;
+        }
+        else
+        {
+            try { writerSession?.Dispose(); } catch { }
+            writerSession = null;
+        }
+    }
+
+    /// <summary>
+    /// v1.3.2 #4：从异常推导结构化诊断（阶段 / 原因码）。组件与 HRESULT 在 COM 路径上由
+    /// <see cref="ComFailureDiagnostics.BuildDetail"/> 补齐；这里只给可从异常类型推出的部分。
+    /// </summary>
+    private static DocumentConversionDetail? DetailFromException(Exception ex, string ext)
+    {
+        string stage = ext == ".pdf" ? "ocr" : "open";
+        switch (ex)
+        {
+            case DocumentConversionDetailException d:
+                return d.Detail;
+            case PasswordProtectedDocumentException:
+                return new DocumentConversionDetail(stage, "password_protected", "", "");
+            case DocumentConversionTimeoutException:
+                return new DocumentConversionDetail(stage, "timeout", "", "");
+            case OfficeComStuckException:
+                return new DocumentConversionDetail(stage, "office_stuck", "", "");
+            case OfficeComCrashedException:
+                return new DocumentConversionDetail(stage, "office_crashed", "", "");
+            case DocumentRejectedException dre:
+            {
+                var st = dre.Token switch
+                {
+                    "flat_opc_too_large" => "rebuild",
+                    "zip_limits_exceeded" => "open",
+                    "ocr_too_large" => "ocr",
+                    _ => ext == ".pdf" && dre.Token.StartsWith("ocr", StringComparison.Ordinal) ? "ocr" : "export"
+                };
+                return new DocumentConversionDetail(st, dre.Token, "", "");
+            }
+            case ConverterUnavailableException:
+                return new DocumentConversionDetail("",
+                    ex.Message.StartsWith(StaComSession.MacroGuardUnavailablePrefix, StringComparison.Ordinal)
+                        ? "macro_guard_unavailable"
+                        : "no_office", "", "");
+            default:
+            {
+                string reason = ComFailureDiagnostics.IsRetryableComCompatibilityFailure(ex) ? "com_error" : "internal_error";
+                return ComFailureDiagnostics.BuildDetail(ex, stage, reason, "");
+            }
+        }
     }
 
     private static string ConvertSingleDocument(
@@ -1372,6 +1644,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         string ext,
         WorkspaceConfig cfg,
         CancellationToken ct,
+        ConversionLimits limits,
         ref StaComSession? writerSession,
         ref StaComSession? pptSession,
         ref StaComSession? pdfSession)
@@ -1380,7 +1653,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         if (kind == FileContentKind.Blocked)
             throw new IOException("unreadable");
 
-        EnsureWithinInputLimit(fullPath, ext);
+        EnsureWithinInputLimit(fullPath, ext, limits);
 
         if (ext is ".md" or ".txt")
         {
@@ -1388,9 +1661,9 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             {
                 // 含宏不再跳过（见 DescribeMacroBearing 的说明）：只记下命中的存储名，正文照常提取
                 NoteMacroBearing(fullPath);
-                writerSession ??= new StaComSession(["KWPS.Application", "Word.Application"], ["wps", "WINWORD"]);
+                writerSession ??= CreateComSession(["KWPS.Application", "Word.Application"], ["wps", "WINWORD"]);
                 var xml = writerSession.ExtractWordFlatOpcXml(fullPath, TimeSpan.FromSeconds(60), ct);
-                return OpenXmlConverters.ConvertDocxBytesToMarkdown(OpenXmlConverters.RebuildDocxFromFlatOpcXml(xml));
+                return OpenXmlConverters.ConvertDocxBytesToMarkdown(OpenXmlConverters.RebuildDocxFromFlatOpcXml(xml, limits.FlatOpcChars));
             }
             return ReadTextAutoEncoding(fullPath);
         }
@@ -1399,13 +1672,13 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         {
             bool needCom = kind == FileContentKind.Encrypted || !FileProbe.IsOoxmlZip(fullPath);
             if (!needCom)
-                return OpenXmlConverters.ConvertDocxBytesToMarkdown(File.ReadAllBytes(fullPath));
+                return OpenXmlConverters.ConvertDocxBytesToMarkdown(File.ReadAllBytes(fullPath));   // 内部自带 zip 限额校验
 
             NoteMacroBearing(fullPath);
-            writerSession ??= new StaComSession(["KWPS.Application", "Word.Application"], ["wps", "WINWORD"]);
+            writerSession ??= CreateComSession(["KWPS.Application", "Word.Application"], ["wps", "WINWORD"]);
             var flatXml = writerSession.ExtractWordFlatOpcXml(fullPath, TimeSpan.FromSeconds(120), ct);
-            var docxBytes = OpenXmlConverters.RebuildDocxFromFlatOpcXml(flatXml);
-            return OpenXmlConverters.ConvertDocxBytesToMarkdown(docxBytes);
+            var rebuilt = OpenXmlConverters.RebuildDocxFromFlatOpcXml(flatXml, limits.FlatOpcChars);
+            return OpenXmlConverters.ConvertDocxBytesToMarkdown(rebuilt);
         }
 
         if (ext is ".ppt" or ".pptx" or ".dps")
@@ -1415,7 +1688,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                 return OpenXmlConverters.ConvertPlainPptxToMarkdown(fullPath);
 
             NoteMacroBearing(fullPath);
-            pptSession ??= new StaComSession(["KWPP.Application", "PowerPoint.Application"], ["wpp", "POWERPNT"]);
+            pptSession ??= CreateComSession(["KWPP.Application", "PowerPoint.Application"], ["wpp", "POWERPNT"]);
             return pptSession.ExtractPresentationMarkdown(fullPath, TimeSpan.FromSeconds(120), ct);
         }
 
@@ -1430,7 +1703,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                 }
                 pdfSession ??= new StaComSession(["AcroExch.App"], ["Acrobat", "AcroRd32"]);
             }
-            var res = PdfAndOcrEngine.ExtractPdf(fullPath, cfg, pdfSession, ct);
+            var res = PdfAndOcrEngine.ExtractPdf(fullPath, cfg, pdfSession, ct, limits);
             if (!string.IsNullOrEmpty(res.ErrorReason))
                 throw PdfAndOcrEngine.ToRejection(res.ErrorReason);   // 原因与细节原样进失败清单，不再被截成一个类型名
             return res.Text;

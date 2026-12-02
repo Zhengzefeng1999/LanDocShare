@@ -31,6 +31,15 @@ public static class PdfiumText
     [DllImport("pdfium", ExactSpelling = true)]
     private static extern IntPtr FPDF_LoadMemDocument64(IntPtr data, nuint size, string? password);
 
+    /// <summary>
+    /// v1.3.2 #4：文件路径版打开（FPDF_LoadDocument，file_path 为 UTF-16、password 为 UTF-8，逐参 MarshalAs）。
+    /// 大 PDF 不再 File.ReadAllBytes 整文件读进内存：PDFium 自己按需读文件。
+    /// </summary>
+    [DllImport("pdfium", ExactSpelling = true)]
+    private static extern IntPtr FPDF_LoadDocument(
+        [MarshalAs(UnmanagedType.LPWStr)] string file_path,
+        [MarshalAs(UnmanagedType.LPStr)] string? password);
+
     [DllImport("pdfium", ExactSpelling = true)]
     private static extern void FPDF_CloseDocument(IntPtr document);
 
@@ -87,19 +96,58 @@ public static class PdfiumText
     /// <summary>
     /// 取整份 PDF 的文字。失败时 Text 为空、Error 写可读原因（给失败清单用）。
     /// 页数超过 <paramref name="maxPages"/> 的只取前 maxPages 页（与文字层抽取的页数上限一致）。
+    /// v1.3.2 #4：磁盘文件改走 FPDF_LoadDocument（PDFium 按需读文件），不再无条件 ReadAllBytes；
+    /// 打不开（文件被占 / 消失）时才退回内存版。
     /// </summary>
     public static Outcome Extract(string filePath, int maxPages, CancellationToken ct)
     {
-        byte[] bytes;
+        EnsureInitialized();
+        IntPtr document = IntPtr.Zero;
         try
         {
-            bytes = File.ReadAllBytes(filePath);
+            document = FPDF_LoadDocument(filePath, null);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch
         {
-            return new Outcome("", 0, "unreadable");
+            // 路径编不过（非法字符等）：走内存版
         }
-        return Extract(bytes, maxPages, ct);
+        if (document == IntPtr.Zero)
+        {
+            uint err = 0;
+            try { err = FPDF_GetLastError(); } catch { }
+            if (err == 4) return new Outcome("", 0, "password_protected");   // FPDF_ERR_PASSWORD = 4：带打开口令
+            byte[] bytes;
+            try
+            {
+                bytes = File.ReadAllBytes(filePath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return new Outcome("", 0, "unreadable");
+            }
+            return Extract(bytes, maxPages, ct);
+        }
+
+        lock (PdfiumGate.Sync)
+        {
+            var text = new StringBuilder();
+            try
+            {
+                var (pageCount, truncated) = RunPageLoop(text, document, maxPages, ct);
+                return new Outcome(text.ToString(), pageCount, truncated
+                    ? $"pdfium_text_truncated: 文字超过 {MaxCharsPerDocument:N0} 字符上限，已截断"
+                    : null);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                return new Outcome(text.ToString(), 0, $"pdfium_text_failed: PDFium 取字中断（{ex.GetType().Name}）");
+            }
+            finally
+            {
+                FPDF_CloseDocument(document);
+            }
+        }
     }
 
     /// <summary>取内存里这份 PDF 的文字。整个调用都在 PdfiumGate 里（pdfium 不是线程安全的）。</summary>
@@ -108,6 +156,7 @@ public static class PdfiumText
         lock (PdfiumGate.Sync)
         {
         var text = new StringBuilder();
+        bool truncated = false;
         int pageCount;
         EnsureInitialized();
         var pin = GCHandle.Alloc(bytes, GCHandleType.Pinned);
@@ -124,46 +173,7 @@ public static class PdfiumText
                     : $"pdfium_open_failed: PDFium 无法打开（错误码 {err}）");
             }
 
-            pageCount = FPDF_GetPageCount(document);
-            int limit = Math.Min(pageCount, Math.Max(1, maxPages));
-            for (int i = 0; i < limit; i++)
-            {
-                ct.ThrowIfCancellationRequested();
-                // P2-15：整档截断 —— 已到 5,000,000 字符上限就停止循环（后面页不再取）。
-                // 说明文字写进错误位，调用方知道这是「截断」而不是「完整提取」。
-                if (text.Length >= MaxCharsPerDocument)
-                {
-                    text.Append("\n\n[文档过长，已截断]");
-                    return new Outcome(text.ToString(), pageCount, "pdfium_text_truncated: 文字超过 5,000,000 字符上限，已截断");
-                }
-                var page = FPDF_LoadPage(document, i);
-                if (page == IntPtr.Zero) continue;
-                try
-                {
-                    var textPage = FPDFText_LoadPage(page);
-                    if (textPage == IntPtr.Zero) continue;
-                    try
-                    {
-                        int count = FPDFText_CountChars(textPage);
-                        if (count <= 0) continue;
-                        // P2-15：单页截断 —— 一页最多取 200,000 字符
-                        if (count > MaxCharsPerPage) count = MaxCharsPerPage;
-                        var buffer = new ushort[count + 1];
-                        int written = FPDFText_GetText(textPage, 0, count, buffer);
-                        if (written <= 1) continue;
-                        var pageText = Encoding.Unicode.GetString(MemoryMarshal.AsBytes(buffer.AsSpan(0, written - 1)).ToArray());
-                        pageText = Tidy(pageText);
-                        if (pageText.Length == 0) continue;
-                        // P2-15：追加前再看一眼整档余量，最多截到 MaxCharsPerDocument 为止
-                        if (text.Length + pageText.Length > MaxCharsPerDocument)
-                            pageText = pageText[..(MaxCharsPerDocument - text.Length)];
-                        if (text.Length > 0) text.Append("\n\n");
-                        text.Append(pageText);
-                    }
-                    finally { FPDFText_ClosePage(textPage); }
-                }
-                finally { FPDF_ClosePage(page); }
-            }
+            (pageCount, truncated) = RunPageLoop(text, document, maxPages, ct);
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
@@ -176,8 +186,56 @@ public static class PdfiumText
             if (document != IntPtr.Zero) FPDF_CloseDocument(document);
             pin.Free();
         }
-        return new Outcome(text.ToString(), pageCount, null);
+        return new Outcome(text.ToString(), pageCount, truncated
+            ? $"pdfium_text_truncated: 文字超过 {MaxCharsPerDocument:N0} 字符上限，已截断"
+            : null);
         }
+    }
+
+    /// <summary>按已打开的文档句柄逐页取字（调用方负责关句柄与拿锁）。取到多少算多少；返回是否触发整档截断。</summary>
+    private static (int PageCount, bool Truncated) RunPageLoop(StringBuilder text, IntPtr document, int maxPages, CancellationToken ct)
+    {
+        int pageCount = FPDF_GetPageCount(document);
+        int limit = Math.Min(pageCount, Math.Max(1, maxPages));
+        for (int i = 0; i < limit; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            // P2-15：整档截断 —— 已到 5,000,000 字符上限就停止循环（后面页不再取）。
+            // 说明文字写进错误位，调用方知道这是「截断」而不是「完整提取」。
+            if (text.Length >= MaxCharsPerDocument)
+            {
+                text.Append("\n\n[文档过长，已截断]");
+                return (pageCount, true);
+            }
+            var page = FPDF_LoadPage(document, i);
+            if (page == IntPtr.Zero) continue;
+            try
+            {
+                var textPage = FPDFText_LoadPage(page);
+                if (textPage == IntPtr.Zero) continue;
+                try
+                {
+                    int count = FPDFText_CountChars(textPage);
+                    if (count <= 0) continue;
+                    // P2-15：单页截断 —— 一页最多取 200,000 字符
+                    if (count > MaxCharsPerPage) count = MaxCharsPerPage;
+                    var buffer = new ushort[count + 1];
+                    int written = FPDFText_GetText(textPage, 0, count, buffer);
+                    if (written <= 1) continue;
+                    var pageText = Encoding.Unicode.GetString(MemoryMarshal.AsBytes(buffer.AsSpan(0, written - 1)).ToArray());
+                    pageText = Tidy(pageText);
+                    if (pageText.Length == 0) continue;
+                    // P2-15：追加前再看一眼整档余量，最多截到 MaxCharsPerDocument 为止
+                    if (text.Length + pageText.Length > MaxCharsPerDocument)
+                        pageText = pageText[..(MaxCharsPerDocument - text.Length)];
+                    if (text.Length > 0) text.Append("\n\n");
+                    text.Append(pageText);
+                }
+                finally { FPDFText_ClosePage(textPage); }
+            }
+            finally { FPDF_ClosePage(page); }
+        }
+        return (pageCount, false);
     }
 
     /// <summary>去掉汉字之间的空白、多余空行；ASCII 单词之间保留一个空格。</summary>

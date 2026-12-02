@@ -42,6 +42,27 @@ public static class OpenXmlConverters
     }
 
     /// <summary>
+    /// 二进制媒体条目（word/media/、ppt/media/、xl/media/ 等目录，以及常见图片/音视频/内嵌对象扩展名）。
+    /// 正文提取器根本不读它们：跳过全量解压字节计数与解压比校验（v1.3.2 #4：几张大图就误拒整份 PPT/Word 的日子结束了）；
+    /// 条目数上限仍然生效。所有 .xml / .rels / [Content_Types].xml 继续严格执行单条 / 总计 / 压缩比 zip bomb 校验。
+    /// </summary>
+    public static bool IsSkippedMediaEntry(string entryName)
+    {
+        var name = (entryName ?? "").Replace('\\', '/');
+        foreach (var seg in name.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (seg.Equals("media", StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        var ext = Path.GetExtension(name);
+        return ext.ToLowerInvariant() is
+            ".png" or ".jpg" or ".jpeg" or ".jpe" or ".gif" or ".bmp" or ".dib" or
+            ".tif" or ".tiff" or ".wmf" or ".emf" or ".pict" or
+            ".mp3" or ".wav" or ".wma" or ".m4a" or ".aac" or
+            ".avi" or ".wmv" or ".mp4" or ".m4v" or ".mov" or
+            ".odttf" or ".odtf" or ".vml" or ".bin";
+    }
+
+    /// <summary>
     /// 不信任中央目录里声明的解压后大小（可伪造）：逐条目实际解压计数，一旦越线立即停止读取。
     /// 代价是每篇文档多解压一次（正常文档 ≤ 200 MB，秒级），换来的是 zip bomb 无法把 OpenXml SDK 的 DOM 撑爆。
     /// </summary>
@@ -55,6 +76,11 @@ public static class OpenXmlConverters
             count++;
             if (count > MaxZipEntries)
                 throw new DocumentRejectedException("zip_limits_exceeded", $"{fileNameForMessage}：压缩包条目 {count} 个，超过上限 {MaxZipEntries}");
+
+            // 媒体条目：正文提取器不读它们，只数条目数，不做解压计数与解压比校验（含声明大小）——
+            // 不误拒「带几张大图」的正常文档，也不会真的解压它们（零内存代价）。
+            if (IsSkippedMediaEntry(entry.FullName))
+                continue;
 
             long declared = entry.Length;
             if (declared > MaxZipEntryBytes)
@@ -308,11 +334,15 @@ public static class OpenXmlConverters
     }
 
     /// <summary>
-    /// 把 Office COM 内存取回的 Flat OPC XML 重建为标准 .docx 字节流（纯内存合成 [Content_Types].xml，零明文落盘）
+    /// 把 Office COM 内存取回的 Flat OPC XML 重建为标准 .docx 字节流（纯内存合成 [Content_Types].xml，零明文落盘）。
+    /// v1.3.2 #4：不再删除 comments.xml —— 临时内存 zip 绝不落盘，正文提取器本来就只读 MainDocumentPart.Document.Body
+    /// 和 StyleDefinitionsPart，不会读 CommentsPart，且 AppendVisibleTextRecursive 持续过滤 w:del / MoveFromRun。
+    /// 此前删掉它反而把 document.xml.rels 里指向 comments.xml 的关系变成悬空引用，OpenXml SDK 直接抛
+    /// 「Specified part does not exist in the package.」。现在重建所有部件后统一做 .rels 悬空目标清洗兜底。
     /// </summary>
-    public static byte[] RebuildDocxFromFlatOpcXml(string flatOpcXml)
+    public static byte[] RebuildDocxFromFlatOpcXml(string flatOpcXml, long? maxFlatOpcChars = null)
     {
-        var root = ParseFlatOpcStrict(flatOpcXml);
+        var root = ParseFlatOpcStrict(flatOpcXml, maxFlatOpcChars);
         var parts = new List<(string Name, byte[] Payload)>();
         var overrides = new List<(string Name, string ContentType)>();
         var defaults = new SortedSet<(string Ext, string ContentType)>();
@@ -321,9 +351,6 @@ public static class OpenXmlConverters
         {
             var name = (part.Attribute(PkgNs + "name")?.Value ?? "").TrimStart('/');
             if (string.IsNullOrEmpty(name)) continue;
-            // 绝不打包 comments.xml，防止内部评审批注进入索引
-            if (name.EndsWith("comments.xml", StringComparison.OrdinalIgnoreCase))
-                continue;
 
             var ctype = part.Attribute(PkgNs + "contentType")?.Value ?? "";
             var xmlData = part.Element(PkgNs + "xmlData");
@@ -358,6 +385,11 @@ public static class OpenXmlConverters
         if (parts.Count == 0)
             throw new InvalidOperationException("Flat OPC XML 中未包含任何有效 pkg:part");
 
+        // v1.3.2 #4：悬空关系清洗。源包里本来就有指向上游已丢部件的关系（另存/脱密过程常见），
+        // OpenXml SDK 打开时直接抛 "Specified part does not exist in the package."。
+        // 对每个 *.rels 部件解析 <Relationship>：TargetMode 非 External 且目标不在已打包部件集合里的关系一律移除。
+        CleanDanglingRelationships(parts);
+
         var contentTypesBytes = BuildContentTypesXml(overrides, defaults);
         using var zipBuf = new MemoryStream();
         using (var archive = new ZipArchive(zipBuf, ZipArchiveMode.Create, leaveOpen: true))
@@ -370,18 +402,138 @@ public static class OpenXmlConverters
     }
 
     /// <summary>
-    /// 解析 COM 返回的 Flat OPC（复审第十轮 D-13）：显式禁止 DTD、不解析外部实体、限制字符数，超限给出可读原因。
+    /// v1.3.2 #4：.rels 悬空目标清洗（就地替换 parts 里的字节）。
+    /// 规则：对每个 *.rels XML 部件解析 <Relationship>；TargetMode 非 "External" 的关系按其基准目录计算目标包内路径
+    ///（_rels/x.rels → 基准目录是 x 的父目录；_rels/.rels → 包根；Target 以 / 开头则直接是包内绝对路径）；
+    /// 目标不在已打包部件集合中的关系移除，其余原样保留。彻底消除 Specified part does not exist。
     /// </summary>
-    public static XElement ParseFlatOpcStrict(string flatOpcXml)
+    internal static void CleanDanglingRelationships(List<(string Name, byte[] Payload)> parts)
+    {
+        var partNames = new HashSet<string>(parts.Select(p => NormalizePartName(p.Name)), StringComparer.Ordinal);
+        XNamespace relsNs = "http://schemas.openxmlformats.org/package/2006/relationships";
+        for (int i = 0; i < parts.Count; i++)
+        {
+            var (name, payload) = parts[i];
+            var norm = NormalizePartName(name);
+            if (!norm.EndsWith(".rels", StringComparison.OrdinalIgnoreCase)) continue;
+
+            XDocument doc;
+            try
+            {
+                using var ms = new MemoryStream(payload, writable: false);
+                doc = XDocument.Load(ms, LoadOptions.PreserveWhitespace);
+            }
+            catch
+            {
+                continue;   // 坏的 .rels 由后续包读取自然报错，这里不添乱
+            }
+
+            var relsRoot = doc.Root;
+            if (relsRoot is null) continue;
+            bool changed = false;
+            var baseDir = ResolveRelsBaseDirectory(norm);
+            foreach (var rel in relsRoot.Elements(relsNs + "Relationship").ToList())
+            {
+                var mode = rel.Attribute("TargetMode")?.Value;
+                if (string.Equals(mode, "External", StringComparison.OrdinalIgnoreCase)) continue;
+                var target = rel.Attribute("Target")?.Value ?? "";
+                if (string.IsNullOrWhiteSpace(target)) continue;
+                var resolved = ResolvePackagePath(baseDir, target);
+                if (resolved is null || partNames.Contains(resolved)) continue;
+                rel.Remove();
+                changed = true;
+            }
+            if (!changed) continue;
+
+            try
+            {
+                using var ms = new MemoryStream();
+                using (var xw = System.Xml.XmlWriter.Create(ms, new System.Xml.XmlWriterSettings
+                {
+                    Encoding = new UTF8Encoding(false),
+                    Indent = false
+                }))
+                {
+                    doc.Save(xw);
+                }
+                parts[i] = (name, ms.ToArray());
+            }
+            catch
+            {
+                // 序列化失败时保持原字节（宁可不清洗也不能把好的 .rels 写坏）
+            }
+        }
+    }
+
+    private static string NormalizePartName(string name)
+    {
+        var n = name.Replace('\\', '/').TrimStart('/');
+        return n;
+    }
+
+    /// <summary>word/_rels/document.xml.rels → "word/"；_rels/.rels → ""（包根）。</summary>
+    private static string ResolveRelsBaseDirectory(string relsPartName)
+    {
+        var slash = relsPartName.LastIndexOf('/');
+        if (slash < 0) return "";
+        var parentDir = relsPartName[..slash];                        // word/_rels
+        var baseSlash = parentDir.LastIndexOf('/');
+        return baseSlash < 0 ? "" : parentDir[..(baseSlash + 1)];     // word/
+    }
+
+    /// <summary>把 OPC 关系的 Target 解析成包内路径；解析不出来返回 null（保留原关系，交给包读取器判）。</summary>
+    private static string? ResolvePackagePath(string baseDir, string target)
+    {
+        try
+        {
+            var t = target.Replace('\\', '/');
+            // 去掉 OPC 特有的 /xxx.xml 后可能带的定位段（极少见）：Target 不应包含查询/片段，有也按段前处理
+            int hash = t.IndexOf('#');
+            if (hash >= 0) t = t[..hash];
+            string combined = t.StartsWith('/')
+                ? t.TrimStart('/')
+                : CombineRelative(baseDir, t);
+            return combined.Length == 0 ? null : combined;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string CombineRelative(string baseDir, string target)
+    {
+        var segments = new List<string>();
+        if (baseDir.Length > 0)
+            segments.AddRange(baseDir.Split('/', StringSplitOptions.RemoveEmptyEntries));
+        foreach (var seg in target.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (seg == ".") continue;
+            if (seg == "..")
+            {
+                if (segments.Count > 0) segments.RemoveAt(segments.Count - 1);
+                continue;
+            }
+            segments.Add(seg);
+        }
+        return string.Join('/', segments);
+    }
+
+    /// <summary>
+    /// 解析 COM 返回的 Flat OPC（复审第十轮 D-13）：显式禁止 DTD、不解析外部实体、限制字符数，超限给出可读原因。
+    /// v1.3.2 #4：maxFlatOpcChars 可由「大文件转换上限」设置注入（默认沿用 MaxFlatOpcChars = 64M 字符）。
+    /// </summary>
+    public static XElement ParseFlatOpcStrict(string flatOpcXml, long? maxFlatOpcChars = null)
     {
         if (flatOpcXml is null) throw new ArgumentNullException(nameof(flatOpcXml));
-        if (flatOpcXml.Length > MaxFlatOpcChars)
-            throw new DocumentRejectedException("flat_opc_too_large", $"Word 返回的内容 {flatOpcXml.Length / 1_000_000}M 字符，超过上限 {MaxFlatOpcChars / 1_000_000}M");
+        long limit = Math.Max(1_000_000, maxFlatOpcChars ?? MaxFlatOpcChars);
+        if (flatOpcXml.Length > limit)
+            throw new DocumentRejectedException("flat_opc_too_large", $"Word 返回的内容 {flatOpcXml.Length / 1_000_000}M 字符，超过上限 {limit / 1_000_000}M");
         var settings = new XmlReaderSettings
         {
             DtdProcessing = DtdProcessing.Prohibit,
             XmlResolver = null,
-            MaxCharactersInDocument = MaxFlatOpcChars,
+            MaxCharactersInDocument = limit,
             IgnoreComments = true,
             IgnoreProcessingInstructions = true,
             IgnoreWhitespace = false
@@ -393,7 +545,7 @@ public static class OpenXmlConverters
         }
         catch (XmlException ex) when (ex.Message.Contains("MaxCharactersInDocument", StringComparison.OrdinalIgnoreCase))
         {
-            throw new DocumentRejectedException("flat_opc_too_large", $"Word 返回的内容超过 {MaxFlatOpcChars / 1_000_000}M 字符上限");
+            throw new DocumentRejectedException("flat_opc_too_large", $"Word 返回的内容超过 {limit / 1_000_000}M 字符上限");
         }
         catch (XmlException ex) when (ex.Message.Contains("DTD", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("实体", StringComparison.Ordinal))
         {

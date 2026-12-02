@@ -499,6 +499,13 @@ export const SettingsAndFencePanel: React.FC<{
   const [deniedCidrs, setDeniedCidrs] = useState((cfg.fence?.deniedCidrs ?? []).join(', '));
   const [ocrScanned, setOcrScanned] = useState(cfg.ocrScannedPdfs);
   const [idleOnly, setIdleOnly] = useState(cfg.idleOnlyHeavyConversion);
+  // v1.3.2 #4：大文件转换上限（分类型可配；普通成员作为本机库主也可修改，不要求中心管理员）
+  const [maxPdfTextMb, setMaxPdfTextMb] = useState(String(cfg.maxPdfTextMb ?? 200));
+  const [maxPdfOcrMb, setMaxPdfOcrMb] = useState(String(cfg.maxPdfOcrMb ?? 100));
+  const [maxOfficeDocMb, setMaxOfficeDocMb] = useState(String(cfg.maxOfficeDocMb ?? 100));
+  const [maxLegacyOfficeMb, setMaxLegacyOfficeMb] = useState(String(cfg.maxLegacyOfficeMb ?? 200));
+  const [maxPlainTextMb, setMaxPlainTextMb] = useState(String(cfg.maxPlainTextMb ?? 20));
+  const [maxFlatOpcMillionChars, setMaxFlatOpcMillionChars] = useState(String(cfg.maxFlatOpcMillionChars ?? 64));
   const [autostart, setAutostart] = useState(dashboard.autostartEnabled);
   const [enableHub, setEnableHub] = useState(cfg.enableHubServer);
   const [hubPort, setHubPort] = useState(String(cfg.hubPort));
@@ -523,6 +530,12 @@ export const SettingsAndFencePanel: React.FC<{
     backupRegistryUrlsText: (d.config.backupRegistryUrls || []).join(', '),
     ocrScannedPdfs: d.config.ocrScannedPdfs,
     idleOnlyHeavyConversion: d.config.idleOnlyHeavyConversion,
+    maxPdfTextMb: String(d.config.maxPdfTextMb ?? 200),
+    maxPdfOcrMb: String(d.config.maxPdfOcrMb ?? 100),
+    maxOfficeDocMb: String(d.config.maxOfficeDocMb ?? 100),
+    maxLegacyOfficeMb: String(d.config.maxLegacyOfficeMb ?? 200),
+    maxPlainTextMb: String(d.config.maxPlainTextMb ?? 20),
+    maxFlatOpcMillionChars: String(d.config.maxFlatOpcMillionChars ?? 64),
     autostart: d.autostartEnabled,
     enableHubServer: d.config.enableHubServer,
     hubPort: String(d.config.hubPort),
@@ -542,6 +555,12 @@ export const SettingsAndFencePanel: React.FC<{
     backupRegistryUrlsText: () => backupRegistryUrls,
     ocrScannedPdfs: () => ocrScanned,
     idleOnlyHeavyConversion: () => idleOnly,
+    maxPdfTextMb: () => maxPdfTextMb,
+    maxPdfOcrMb: () => maxPdfOcrMb,
+    maxOfficeDocMb: () => maxOfficeDocMb,
+    maxLegacyOfficeMb: () => maxLegacyOfficeMb,
+    maxPlainTextMb: () => maxPlainTextMb,
+    maxFlatOpcMillionChars: () => maxFlatOpcMillionChars,
     autostart: () => autostart,
     enableHubServer: () => enableHub,
     hubPort: () => String(hubPort),
@@ -561,6 +580,12 @@ export const SettingsAndFencePanel: React.FC<{
     backupRegistryUrlsText: setBackupRegistryUrls,
     ocrScannedPdfs: setOcrScanned,
     idleOnlyHeavyConversion: setIdleOnly,
+    maxPdfTextMb: setMaxPdfTextMb,
+    maxPdfOcrMb: setMaxPdfOcrMb,
+    maxOfficeDocMb: setMaxOfficeDocMb,
+    maxLegacyOfficeMb: setMaxLegacyOfficeMb,
+    maxPlainTextMb: setMaxPlainTextMb,
+    maxFlatOpcMillionChars: setMaxFlatOpcMillionChars,
     autostart: setAutostart,
     enableHubServer: setEnableHub,
     hubPort: setHubPort,
@@ -601,6 +626,12 @@ export const SettingsAndFencePanel: React.FC<{
         backupRegistryUrlsText: backupRegistryUrls,
         ocrScannedPdfs: ocrScanned,
         idleOnlyHeavyConversion: idleOnly,
+        maxPdfTextMb,
+        maxPdfOcrMb,
+        maxOfficeDocMb,
+        maxLegacyOfficeMb,
+        maxPlainTextMb,
+        maxFlatOpcMillionChars,
         autostart,
         enableHubServer: enableHub,
         hubPort: String(hubPort),
@@ -626,6 +657,14 @@ export const SettingsAndFencePanel: React.FC<{
       }
       if (Object.keys(fencePatch).length > 0) patch.fence = fencePatch;
       if (patch.hubPort !== undefined) patch.hubPort = Number(patch.hubPort);
+      // v1.3.2 #4：限额字段是数字型，字符串输入转成数字再提交（服务端再做范围裁剪）
+      for (const k of ['maxPdfTextMb', 'maxPdfOcrMb', 'maxOfficeDocMb', 'maxLegacyOfficeMb', 'maxPlainTextMb', 'maxFlatOpcMillionChars'] as const) {
+        if (patch[k] !== undefined) {
+          const n = Number(patch[k]);
+          if (!Number.isFinite(n)) delete (patch as Record<string, unknown>)[k];
+          else patch[k] = n;
+        }
+      }
       if (Object.keys(patch).length === 0) {
         onNotify('没有需要保存的改动');
         setSaving(false);
@@ -911,6 +950,40 @@ export const SettingsAndFencePanel: React.FC<{
                 />
                 随 Windows 开机自动后台驻留托盘运行
               </label>
+            </div>
+
+            {/* v1.3.2 #4：大文件转换上限（分类型可配；普通成员作为本机库主也可修改） */}
+            <div className="mt-3 rounded-xl border border-slate-200/80 bg-slate-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-800/40">
+              <div className="mb-1 text-xs font-semibold text-slate-700 dark:text-zinc-200">大文件转换上限</div>
+              <p className="mb-2 text-[11px] leading-relaxed text-slate-500 dark:text-zinc-400">
+                超过上限的文档会记入失败清单（不会卡住整轮扫描）。调高后保存，之前被上限拦住的文档会自动重新排队；也可以在知识库卡片里对单篇用「提高本篇限额并重试」。
+              </p>
+              <div className="grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-3">
+                {([
+                  ['maxPdfTextMb', setMaxPdfTextMb, maxPdfTextMb, 'PDF 明文（文字层）', 20, 2048],
+                  ['maxPdfOcrMb', setMaxPdfOcrMb, maxPdfOcrMb, 'PDF 扫描件 OCR', 10, 1024],
+                  ['maxOfficeDocMb', setMaxOfficeDocMb, maxOfficeDocMb, 'Word/PPT OOXML', 10, 1024],
+                  ['maxLegacyOfficeMb', setMaxLegacyOfficeMb, maxLegacyOfficeMb, 'doc/wps/ppt/dps', 10, 1024],
+                  ['maxPlainTextMb', setMaxPlainTextMb, maxPlainTextMb, 'txt/md 纯文本', 1, 256],
+                  ['maxFlatOpcMillionChars', setMaxFlatOpcMillionChars, maxFlatOpcMillionChars, '加密 Word 内容（百万字符）', 16, 512],
+                ] as const).map(([key, setter, value, label, min, max]) => (
+                  <label key={key} htmlFor={'limit-' + key} className="block text-[11px] font-medium text-slate-600 dark:text-zinc-400">
+                    {label}
+                    <div className="mt-0.5 flex items-center gap-1">
+                      <input
+                        id={'limit-' + key}
+                        type="number"
+                        min={min}
+                        max={max}
+                        value={value}
+                        onChange={(e) => setter(e.target.value)}
+                        className="w-full rounded-lg border border-slate-200 px-2 py-1 font-mono text-xs focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900"
+                      />
+                      <span className="shrink-0 text-slate-400">{key === 'maxFlatOpcMillionChars' ? '百万字' : 'MB'}</span>
+                    </div>
+                  </label>
+                ))}
+              </div>
             </div>
           </div>
         </div>

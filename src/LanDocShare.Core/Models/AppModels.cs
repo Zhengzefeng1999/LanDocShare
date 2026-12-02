@@ -498,6 +498,213 @@ public sealed class IntranetFenceConfig
     }
 }
 
+/// <summary>
+/// v1.3.2 第二批（反馈 #4）：分类型的「大文件转换上限」。
+/// 全部默认沿用既有硬编码常量（升级前后行为一致），保存设置时按合法范围裁剪；
+/// 单篇「提高限额并重试」用 <see cref="Relax"/> 派生一次性放宽覆盖（当前值 ×3 且至少 500 MB / 200M 字符）。
+/// </summary>
+public sealed record ConversionLimits(
+    long PdfTextBytes,
+    long PdfOcrBytes,
+    long OfficeBytes,
+    long LegacyOfficeBytes,
+    long PlainTextBytes,
+    long FlatOpcChars)
+{
+    // 各字段的合法范围（MB / 百万字符）。0 或负值按缺省处理。
+    public const int PdfTextMbMin = 20, PdfTextMbMax = 2048;
+    public const int PdfOcrMbMin = 10, PdfOcrMbMax = 1024;
+    public const int OfficeMbMin = 10, OfficeMbMax = 1024;
+    public const int LegacyMbMin = 10, LegacyMbMax = 1024;
+    public const int PlainMbMin = 1, PlainMbMax = 256;
+    public const int FlatOpcMillionMin = 16, FlatOpcMillionMax = 512;
+
+    public const long DefaultPdfTextBytes = 200L << 20;
+    public const long DefaultPdfOcrBytes = 100L << 20;
+    public const long DefaultOfficeBytes = 100L << 20;
+    public const long DefaultLegacyOfficeBytes = 200L << 20;
+    public const long DefaultPlainTextBytes = 20L << 20;
+    public const long DefaultFlatOpcChars = 64_000_000;
+
+    /// <summary>单篇放宽的底线：字节类至少 500 MB，Flat OPC 至少 2 亿字符。</summary>
+    public const long RelaxedMinBytes = 500L << 20;
+    public const long RelaxedMinFlatOpcChars = 200_000_000;
+
+    public static int ClampMb(int value, int min, int max)
+        => value <= 0 ? min : Math.Clamp(value, min, max);
+
+    public static ConversionLimits Default { get; } = new(
+        DefaultPdfTextBytes, DefaultPdfOcrBytes, DefaultOfficeBytes,
+        DefaultLegacyOfficeBytes, DefaultPlainTextBytes, DefaultFlatOpcChars);
+
+    public static ConversionLimits FromConfig(WorkspaceConfig? cfg) => cfg is null
+        ? Default
+        : new ConversionLimits(
+            (long)ClampMb(cfg.MaxPdfTextMb, PdfTextMbMin, PdfTextMbMax) << 20,
+            (long)ClampMb(cfg.MaxPdfOcrMb, PdfOcrMbMin, PdfOcrMbMax) << 20,
+            (long)ClampMb(cfg.MaxOfficeDocMb, OfficeMbMin, OfficeMbMax) << 20,
+            (long)ClampMb(cfg.MaxLegacyOfficeMb, LegacyMbMin, LegacyMbMax) << 20,
+            (long)ClampMb(cfg.MaxPlainTextMb, PlainMbMin, PlainMbMax) << 20,
+            (long)ClampMb(cfg.MaxFlatOpcMillionChars, FlatOpcMillionMin, FlatOpcMillionMax) * 1_000_000L);
+
+    /// <summary>「提高本篇限额并重试」的一次性放宽：各字节上限 ×3 且至少 500 MB；Flat OPC ×3 且至少 2 亿字符。</summary>
+    public ConversionLimits Relax() => new(
+        Math.Max(PdfTextBytes * 3, RelaxedMinBytes),
+        Math.Max(PdfOcrBytes * 3, RelaxedMinBytes),
+        Math.Max(OfficeBytes * 3, RelaxedMinBytes),
+        Math.Max(LegacyOfficeBytes * 3, RelaxedMinBytes),
+        Math.Max(PlainTextBytes * 3, RelaxedMinBytes),
+        Math.Max(FlatOpcChars * 3, RelaxedMinFlatOpcChars));
+
+    /// <summary>该扩展名的输入上限（字节）。未知扩展名按旧版规则落到「旧 Office 二进制」一档。</summary>
+    public long MaxInputBytesFor(string ext) => (ext ?? "").ToLowerInvariant() switch
+    {
+        ".docx" or ".pptx" => OfficeBytes,
+        ".pdf" => PdfTextBytes,
+        ".md" or ".txt" => PlainTextBytes,
+        _ => LegacyOfficeBytes
+    };
+
+    /// <summary>提高后的新限额是否放行此前被门槛挡住的失败（reason 命中限额类、size 在新上限内）。</summary>
+    public bool UnblocksLimitFailure(string reasonCode, long srcSize)
+        => reasonCode switch
+        {
+            "too_large" => srcSize <= Math.Max(Math.Max(Math.Max(PdfTextBytes, OfficeBytes), LegacyOfficeBytes), PlainTextBytes),
+            "ocr_too_large" => srcSize <= PdfOcrBytes,
+            "flat_opc_too_large" => true,   // 字符数不在行里存，放宽后一律重试（正文长度由转换器再次把关）
+            _ => false
+        };
+}
+
+/// <summary>
+/// v1.3.2 第二批（反馈 #4）：转换失败的结构化诊断，落 failures 表的 stage / reason_code / engine_info 列。
+/// Stage = open / export / rebuild / ocr；EngineInfo 形如「KWPS.Application hresult=0x800A175D」。
+/// </summary>
+public sealed record DocumentConversionDetail(string Stage, string ReasonCode, string ProgId, string HResult)
+{
+    public string EngineInfo()
+    {
+        var parts = new List<string>(2);
+        if (!string.IsNullOrWhiteSpace(ProgId)) parts.Add(ProgId);
+        if (!string.IsNullOrWhiteSpace(HResult)) parts.Add("hresult=" + HResult);
+        return string.Join(" ", parts);
+    }
+}
+
+/// <summary>
+/// v1.3.2 第二批（反馈 #7）：自建库 Markdown 副本输出目录的路径安全守卫。
+/// SourceMarkdownOutputDir 对所有本机库主开放配置与迁移，因此必须独立于 DataDir 再设一道硬校验：
+/// 禁止 UNC / 设备路径、禁止符号链接 / 目录联接、禁止系统目录与驱动器根目录、禁止落进任何挂载只读库目录。
+/// </summary>
+public static class SourceMarkdownDirPolicy
+{
+    /// <summary>源目录隐藏子目录的固定名称（Windows 上创建时会尝试加 Hidden 属性；扫描与监听按「点开头目录」规则天然跳过）。</summary>
+    public const string HiddenSubDirName = ".landocshare-md";
+
+    /// <summary>单源库的默认副本目录：&lt;源目录&gt;\.landocshare-md\&lt;库ID&gt;。</summary>
+    public static string DefaultHiddenDirFor(string sourceFolder, string libId)
+        => Path.Combine(sourceFolder, HiddenSubDirName, libId);
+
+    /// <summary>
+    /// 校验用户选择的副本目录。返回 null 表示合法；否则返回给界面展示的中文原因。
+    /// <paramref name="forbiddenRoots"/> 是额外的禁落区（工作区里所有挂载库的 index.db / Markdown 目录等）。
+    /// </summary>
+    public static string? Validate(string? rawPath, IEnumerable<string>? forbiddenRoots = null)
+    {
+        var p = (rawPath ?? "").Trim();
+        if (p.Length == 0) return "请填写 Markdown 副本保存目录";
+        if (p.StartsWith("\\\\") || p.StartsWith("//")) return "不支持网络共享路径（UNC），请选择本机硬盘目录";
+        if (p.StartsWith(@"\\?\") || p.StartsWith(@"\\.\")) return "不支持设备路径，请选择普通本机目录";
+        string full;
+        try { full = Path.GetFullPath(p); }
+        catch
+        {
+            return "目录路径无效，请重新选择";
+        }
+        if (string.IsNullOrWhiteSpace(Path.GetFileName(full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))))
+            return "不能使用驱动器根目录，请在同盘选择一个子目录";
+
+        // 系统目录（Windows / Program Files / Program Files (x86) / ProgramData / 用户目录下的 WindowsApps）
+        foreach (var protectedDir in new[]
+                 {
+                     Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                     Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                     Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                     Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData)
+                 })
+        {
+            if (string.IsNullOrWhiteSpace(protectedDir)) continue;
+            if (IsSameOrUnder(full, protectedDir))
+                return "不能使用 Windows / Program Files 等系统目录";
+        }
+
+        // 已存在的路径不允许是符号链接 / 目录联接（既有的任何一级都不行）
+        var probe = full;
+        for (int guard = 0; guard < 24 && probe.Length > 3; guard++)
+        {
+            try
+            {
+                if (Directory.Exists(probe) && new DirectoryInfo(probe).LinkTarget is not null)
+                    return "不能使用符号链接或目录联接（junction），请选择普通目录";
+                if (File.Exists(probe) && new FileInfo(probe).LinkTarget is not null)
+                    return "不能使用符号链接，请选择普通目录";
+            }
+            catch { }
+            var parent = Path.GetDirectoryName(probe);
+            if (parent is null || parent.Equals(probe, StringComparison.OrdinalIgnoreCase)) break;
+            probe = parent;
+        }
+
+        foreach (var root in forbiddenRoots ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(root)) continue;
+            string fr;
+            try { fr = Path.GetFullPath(root); } catch { continue; }
+            if (IsSameOrUnder(full, fr))
+                return "该目录在挂载库（只读）目录之内，请另选位置";
+        }
+        return null;
+    }
+
+    /// <summary>目录可写吗（真实建一个临时子文件试写，失败返回 false）。</summary>
+    public static bool IsWritable(string dir)
+    {
+        try
+        {
+            Directory.CreateDirectory(dir);
+            var probe = Path.Combine(dir, $".landoc-write-probe-{Guid.NewGuid():N}.tmp");
+            File.WriteAllText(probe, "1");
+            File.Delete(probe);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>创建源目录隐藏子目录；Windows 上尽力加上 Hidden 属性（失败不阻断）。</summary>
+    public static void CreateHidden(string dir)
+    {
+        Directory.CreateDirectory(dir);
+        try
+        {
+            if (OperatingSystem.IsWindows())
+                new DirectoryInfo(dir).Attributes |= FileAttributes.Hidden;
+        }
+        catch { }
+    }
+
+    private static bool IsSameOrUnder(string full, string root)
+    {
+        root = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (full.Equals(root, StringComparison.OrdinalIgnoreCase)) return true;
+        if (full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) return true;
+        // root 是盘根（如 C:\）时上面两种都覆盖不到吗？full.StartsWith("C:\") 已经被根目录检查拦下；这里补一层防御
+        return root.Length <= 3 && full.StartsWith(root, StringComparison.OrdinalIgnoreCase);
+    }
+}
+
 public sealed class LibraryProfile
 {
     public string Id { get; set; } = Guid.NewGuid().ToString("N")[..8];
@@ -506,6 +713,13 @@ public sealed class LibraryProfile
 
     /// <summary>自建库的索引与 md 存放目录；挂载模式下用于存放非侵入式旁路索引</summary>
     public string DataDir { get; set; } = "";
+
+    /// <summary>
+    /// v1.3.2 第二批（反馈 #7）：自建库 Markdown 副本的保存目录。
+    /// 空 = 兼容沿用 DataDir/md（老库完全不动）；新建单源库默认 &lt;源目录&gt;\.landocshare-md\&lt;库ID&gt;。
+    /// 对所有本机库主开放配置与迁移（DataDir 仍保持管理员/安全默认限制）。
+    /// </summary>
+    public string? SourceMarkdownOutputDir { get; set; } = "";
 
     /// <summary>SourceFolders 模式下要扫描转换的本地文档目录</summary>
     public List<string> SourceFolders { get; set; } = [];
@@ -614,6 +828,20 @@ public sealed class WorkspaceConfig
     public int IdleMinutes { get; set; } = 5;
     public string AcrobatToolDir { get; set; } = "";
 
+    // v1.3.2 第二批（反馈 #4）：分类型的「大文件转换上限」。默认值与旧硬编码常量一致（升级前后行为不变）。
+    /// <summary>PDF 明文（文字层）输入上限，MB，范围 20..2048。</summary>
+    public int MaxPdfTextMb { get; set; } = 200;
+    /// <summary>PDF 扫描件 OCR 输入上限，MB，范围 10..1024。</summary>
+    public int MaxPdfOcrMb { get; set; } = 100;
+    /// <summary>OOXML 文档（.docx/.pptx）输入上限，MB，范围 10..1024。</summary>
+    public int MaxOfficeDocMb { get; set; } = 100;
+    /// <summary>旧 Office 二进制（.doc/.wps/.ppt/.dps）输入上限，MB，范围 10..1024。</summary>
+    public int MaxLegacyOfficeMb { get; set; } = 200;
+    /// <summary>纯文本（.txt/.md）输入上限，MB，范围 1..256。</summary>
+    public int MaxPlainTextMb { get; set; } = 20;
+    /// <summary>Flat OPC XML 字符数上限（百万字符），范围 16..512。</summary>
+    public int MaxFlatOpcMillionChars { get; set; } = 64;
+
     public IntranetFenceConfig Fence { get; set; } = new();
 
     /// <summary>工作区级“我授权给谁查”名单（与全院通讯录严格分离，默认 0 人！）</summary>
@@ -697,6 +925,7 @@ public sealed class WorkspaceConfig
         MountedIndexDbPath = src.MountedIndexDbPath,
         MountedMarkdownDir = src.MountedMarkdownDir,
         MountedMarkdownDirSource = src.MountedMarkdownDirSource,
+        SourceMarkdownOutputDir = src.SourceMarkdownOutputDir,
         Enabled = src.Enabled,
         Scope = src.Scope,
         UseCustomAccess = src.UseCustomAccess,

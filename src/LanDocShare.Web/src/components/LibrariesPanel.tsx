@@ -59,6 +59,72 @@ function describeFailureReason(reason: string | null | undefined): string {
   return detail ? `${label}：${detail}` : label;
 }
 
+/**
+ * v1.3.2 #4：中文分类徽章 —— 按结构化诊断（stage/reasonCode，老库可能为空则从 reason 前缀推断）把失败归类，
+ * 一眼看懂卡在哪一步：文件打不开 / 无法导出正文 / 格式部件缺失 / 超过体积上限 / 口令保护等。
+ */
+const FAILURE_BADGES: { code: string; label: string; tone: 'rose' | 'amber' | 'slate' }[] = [
+  { code: 'password_protected', label: '口令保护', tone: 'rose' },
+  { code: 'unreadable', label: '文件打不开', tone: 'rose' },
+  { code: 'pdf_parse_failed', label: '文件打不开', tone: 'rose' },
+  { code: 'too_large', label: '超过体积上限', tone: 'amber' },
+  { code: 'ocr_too_large', label: '超过体积上限', tone: 'amber' },
+  { code: 'flat_opc_too_large', label: '超过体积上限', tone: 'amber' },
+  { code: 'too_many_pages', label: '超过页数上限', tone: 'amber' },
+  { code: 'zip_limits_exceeded', label: '格式部件缺失', tone: 'rose' },
+  { code: 'macro_suspicious', label: '格式部件缺失', tone: 'rose' },
+  { code: 'ocr_render_failed', label: '无法导出正文', tone: 'amber' },
+  { code: 'ocr_failed', label: '无法导出正文', tone: 'amber' },
+  { code: 'empty_text', label: '无有效正文', tone: 'slate' },
+  { code: 'no_text_layer', label: '无文字层', tone: 'slate' },
+  { code: 'no_ocr', label: '缺 OCR 引擎', tone: 'slate' },
+  { code: 'no_office', label: '缺转换组件', tone: 'slate' },
+  { code: 'macro_guard_unavailable', label: '宏禁用不可用', tone: 'slate' },
+  { code: 'no_reader', label: '无法解密', tone: 'rose' },
+  { code: 'com_error', label: '组件不兼容', tone: 'amber' },
+  { code: 'timeout', label: '转换超时', tone: 'amber' },
+  { code: 'office_stuck', label: 'Office 卡住', tone: 'amber' },
+  { code: 'office_crashed', label: '组件崩溃', tone: 'rose' },
+];
+
+const FAILURE_LIMIT_CODES = new Set(['too_large', 'ocr_too_large', 'flat_opc_too_large']);
+
+function failureReasonCode(row: { reason?: string; reasonCode?: string }): string {
+  const explicit = String(row.reasonCode ?? '').trim();
+  if (explicit) return explicit;
+  const raw = String(row.reason ?? '');
+  const colon = raw.indexOf(': ');
+  return colon > 0 ? raw.slice(0, colon) : raw;
+}
+
+function failureBadge(row: FailureRow): { label: string; cls: string } | null {
+  const code = failureReasonCode(row);
+  const found = FAILURE_BADGES.find((b) => b.code === code);
+  if (!found) return null;
+  const toneCls = found.tone === 'rose'
+    ? 'bg-rose-50 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300'
+    : found.tone === 'amber'
+      ? 'bg-amber-50 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
+      : 'bg-slate-100 text-slate-600 dark:bg-zinc-800 dark:text-zinc-400';
+  return { label: found.label, cls: toneCls };
+}
+
+const STAGE_LABELS: Record<string, string> = {
+  open: '打开阶段',
+  export: '导出阶段',
+  rebuild: '重建阶段',
+  ocr: 'OCR 阶段',
+};
+
+function failureStageHint(row: FailureRow): string {
+  const stage = String(row.stage ?? '').trim();
+  if (!stage) return '';
+  const stageLabel = lookupOwn(STAGE_LABELS, stage, '');
+  const engine = String(row.engineInfo ?? '').trim();
+  const parts = [stageLabel, engine].filter(Boolean);
+  return parts.length > 0 ? `（${parts.join(' · ')}）` : '';
+}
+
 const SCOPE_LABELS: Record<'Department' | 'LocalOnly', string> = {
   LocalOnly: '仅本机自用',
   Department: '部门共享（中心名单全员可查）',
@@ -118,6 +184,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
       scope: defaultScope,
       useCustomAccess: false,
       customAllowedPeers: [],
+      sourceMarkdownOutputDir: '',
     });
   };
 
@@ -423,7 +490,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
 
   const handleFailureAction = async (
     libId: string,
-    action: 'retry' | 'retry-all' | 'ignore' | 'unignore' | 'restore-retry',
+    action: 'retry' | 'retry-all' | 'ignore' | 'unignore' | 'restore-retry' | 'retry-relaxed',
     relPath?: string
   ) => {
     try {
@@ -436,6 +503,8 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
         onNotify('已忽略该文件：后续扫描将持续跳过，可在「已忽略」列表里恢复并重试');
       } else if (action === 'restore-retry') {
         onNotify('已恢复并重试该文件（只重试「' + (dashboard.libraries.find((x) => x.profile.id === libId)?.profile.name ?? '这个知识库') + '」这一个库）');
+      } else if (action === 'retry-relaxed') {
+        onNotify('已按放宽后的限额（约 ×3，不低于 500 MB / 2 亿字符）重新加入转换队列（只重试这一个库）');
       } else if (action === 'unignore') {
         onNotify('已取消忽略（同一版本仍会按失败记录跳过，需要真正重试请点「恢复并重试」）');
       } else {
@@ -458,6 +527,53 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '定位原文件失败');
     }
+  };
+
+  // ---------------- v1.3.2 #7：Markdown 副本目录迁移 ----------------
+  const [migratingLib, setMigratingLib] = useState<DashboardLibraryItem | null>(null);
+  const [migrateTarget, setMigrateTarget] = useState('');
+  const [migrateCleanup, setMigrateCleanup] = useState(false);
+  const [migratingBusy, setMigratingBusy] = useState(false);
+
+  const openMigrateModal = (item: DashboardLibraryItem) => {
+    setMigrateTarget(item.profile.sourceMarkdownOutputDir || '');
+    setMigrateCleanup(false);
+    setMigratingLib(item);
+  };
+
+  const handleBrowseMigrateTarget = async () => {
+    const picked = await pickNativePath('folder', '选择迁移后的 Markdown 副本保存目录');
+    if (picked) setMigrateTarget(picked);
+  };
+
+  const submitMigrate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!migratingLib) return;
+    setMigratingBusy(true);
+    try {
+      const res = await apiFetch<{ migratedFiles?: number; newDir?: string; note?: string }>('/api/v2/admin/libraries/migrate-markdown', {
+        method: 'POST',
+        body: JSON.stringify({
+          libId: migratingLib.profile.id,
+          targetDir: migrateTarget,
+          cleanupOld: migrateCleanup,
+        }),
+      });
+      onNotify(
+        `副本迁移完成：${res.migratedFiles ?? 0} 篇已搬至 ${res.newDir}（索引零重转）${res.note ? '；' + res.note : ''}`
+      );
+      setMigratingLib(null);
+      onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '迁移失败（旧路径未变）');
+    } finally {
+      setMigratingBusy(false);
+    }
+  };
+
+  const handleBrowseMdOutputDir = async () => {
+    const picked = await pickNativePath('folder', '选择 Markdown 副本保存目录（留空则默认保存在源目录隐藏子目录）');
+    if (picked && editing) setEditing({ ...editing, sourceMarkdownOutputDir: picked });
   };
 
   return (
@@ -590,6 +706,16 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                   >
                     修改配置
                   </button>
+                  {profile.mode === 'SourceFolders' && (
+                    <button
+                      type="button"
+                      onClick={() => openMigrateModal(item)}
+                      className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                      title="把 Markdown 副本搬到另一个目录（索引零重转）"
+                    >
+                      迁移副本目录
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => removeLibrary(item)}
@@ -690,12 +816,21 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                     </button>
                   </div>
                   <div className="max-h-60 divide-y divide-amber-100 overflow-y-auto px-4 text-xs dark:divide-zinc-800">
-                    {failures.map((f, fi) => (
+                    {failures.map((f, fi) => {
+                      const badge = failureBadge(f);
+                      const overLimit = FAILURE_LIMIT_CODES.has(failureReasonCode(f));
+                      const stageHint = failureStageHint(f);
+                      return (
                       <div key={fi} className="flex flex-wrap items-center justify-between gap-2 py-2">
                         <div className="min-w-0 flex-1">
                           <div className="truncate font-mono text-slate-800 dark:text-zinc-200">{f.relPath}</div>
-                          <div className="text-amber-700 dark:text-amber-400">
-                            原因：{describeFailureReason(f.reason)}（已试 {f.attempts} 次 · {f.lastTry}）
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                            {badge && (
+                              <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${badge.cls}`}>{badge.label}</span>
+                            )}
+                            <span className="text-amber-700 dark:text-amber-400">
+                              原因：{describeFailureReason(f.reason)}{stageHint}（已试 {f.attempts} 次 · {f.lastTry}）
+                            </span>
                           </div>
                         </div>
                         <div className="flex items-center gap-2">
@@ -707,6 +842,16 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                             >
                               <FolderOpen className="h-3 w-3" />
                               定位
+                            </button>
+                          )}
+                          {overLimit && (
+                            <button
+                              type="button"
+                              onClick={() => handleFailureAction(profile.id, 'retry-relaxed', f.relPath)}
+                              className="rounded border border-emerald-200 bg-white px-2 py-1 text-emerald-700 hover:bg-emerald-50"
+                              title="只放宽这一篇：按当前上限约 ×3（不低于 500 MB / 2 亿字符）重新尝试，不影响全局设置与其它文档"
+                            >
+                              提高本篇限额并重试
                             </button>
                           )}
                           <button
@@ -725,7 +870,8 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                           </button>
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -1003,6 +1149,34 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                       </div>
                     ))}
                   </div>
+
+                  {/* v1.3.2 #7：Markdown 副本保存位置（留空 = 默认源目录隐藏子目录 .landocshare-md\库ID） */}
+                  <div className="mt-3">
+                    <label htmlFor="library-md-output-path" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                      Markdown 副本保存位置（可选；检索索引与打开副本用的就是它）
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        id="library-md-output-path"
+                        value={editing.sourceMarkdownOutputDir ?? ''}
+                        onChange={(e) => setEditing({ ...editing, sourceMarkdownOutputDir: e.target.value })}
+                        placeholder="默认：第一个源目录\.landocshare-md\本库ID（隐藏目录）"
+                        className="min-w-0 flex-1 rounded-xl border border-slate-200 px-3 py-1.5 font-mono text-xs focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleBrowseMdOutputDir}
+                        className="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-zinc-700"
+                      >
+                        选择目录…
+                      </button>
+                    </div>
+                    <p className="mt-1.5 text-xs text-slate-500 dark:text-zinc-400">
+                      默认保存在源目录的隐藏子目录「.landocshare-md\本库ID」里；多源目录时保存在第一个可写源目录下。
+                      若源目录对同事开放读写（共享盘），建议改选同盘的私有目录；已有副本也可在卡片上用「迁移副本目录」搬移（索引零重转）。
+                    </p>
+                  </div>
                 </div>
               )}
 
@@ -1037,6 +1211,92 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                 className="rounded-xl bg-blue-600 px-5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
               >
                 {saving ? '保存中…' : '保存配置'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* v1.3.2 #7：迁移 Markdown 副本目录弹窗 */}
+      {migratingLib && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[1px]">
+          <form
+            onSubmit={submitMigrate}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="migrate-md-title"
+            className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl sm:p-6 dark:border-zinc-800 dark:bg-zinc-900"
+          >
+            <div className="mb-4 flex items-center justify-between">
+              <h3 id="migrate-md-title" className="text-base font-semibold text-slate-900 dark:text-zinc-100">
+                迁移副本目录 — {migratingLib.profile.name}
+              </h3>
+              <button
+                type="button"
+                aria-label="关闭迁移弹窗"
+                onClick={() => setMigratingLib(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="space-y-4 text-sm">
+              <div className="rounded-xl bg-slate-50/80 p-3 text-xs text-slate-600 dark:bg-zinc-800/50 dark:text-zinc-300">
+                <div>当前副本目录：<span className="font-mono">{migratingLib.profile.sourceMarkdownOutputDir || migratingLib.markdownRootDir || '（DataDir/md）'}</span></div>
+                <div className="mt-1">迁移过程：先复制并校验文件数与字节数，再原子切换索引指向；任何一步失败都保持旧路径，已入库内容零重转。</div>
+              </div>
+              <div>
+                <label htmlFor="migrate-md-target" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                  新的保存目录（本机硬盘，不能是网络盘 / 系统目录 / 挂载库目录内）
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    id="migrate-md-target"
+                    required
+                    value={migrateTarget}
+                    onChange={(e) => setMigrateTarget(e.target.value)}
+                    placeholder="例如：D:\我的副本\知识库A"
+                    className="min-w-0 flex-1 rounded-xl border border-slate-200 px-3.5 py-2 font-mono text-xs focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleBrowseMigrateTarget}
+                    className="rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-medium hover:bg-slate-50 dark:border-zinc-700"
+                  >
+                    浏览选择…
+                  </button>
+                </div>
+              </div>
+              <label className="flex items-start gap-2 text-xs text-slate-600 dark:text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={migrateCleanup}
+                  onChange={(e) => setMigrateCleanup(e.target.checked)}
+                  className="mt-0.5 h-3.5 w-3.5"
+                />
+                迁移校验通过后清理旧副本目录（不勾选则旧副本保留在原地）
+              </label>
+              {migratingLib.progress.phase === 'converting' && (
+                <p className="rounded-lg bg-amber-50 px-2.5 py-1.5 text-xs text-amber-700 dark:bg-amber-950/40 dark:text-amber-300">
+                  该库正在扫描：提交后会等待当前扫描结束（最多 90 秒），建议先点「停止扫描」再迁移。
+                </p>
+              )}
+            </div>
+            <div className="mt-6 flex justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setMigratingLib(null)}
+                className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-300"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={migratingBusy || !migrateTarget.trim()}
+                className="rounded-xl bg-blue-600 px-5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+              >
+                {migratingBusy ? '迁移中…' : '开始迁移'}
               </button>
             </div>
           </form>

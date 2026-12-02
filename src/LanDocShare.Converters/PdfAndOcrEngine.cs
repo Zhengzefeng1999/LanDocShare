@@ -54,7 +54,8 @@ public static class PdfAndOcrEngine
         string filePath,
         WorkspaceConfig cfg,
         StaComSession? acrobatSession = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        ConversionLimits? limits = null)
     {
         if (!File.Exists(filePath))
             return new PdfExtractResult("", "skipped", "unreadable");
@@ -64,7 +65,7 @@ public static class PdfAndOcrEngine
             return new PdfExtractResult("", "skipped", "unreadable");
 
         if (kind == FileContentKind.Plain)
-            return ExtractPlainPdf(filePath, cfg, ct);
+            return ExtractPlainPdf(filePath, cfg, limits, ct);
 
         // 透明加密 PDF：优先复用 Acrobat COM 会话（内存取字，不落明文临时文件）
         if (FileProbe.HasAdobeAcrobat())
@@ -96,7 +97,7 @@ public static class PdfAndOcrEngine
         var helperExe = FileProbe.FindDisguiseAcrobatTool(cfg.AcrobatToolDir);
         if (helperExe is not null)
         {
-            var helperResult = ExtractWithAcrobatHelper(filePath, helperExe, cfg, ct);
+            var helperResult = ExtractWithAcrobatHelper(filePath, helperExe, cfg, limits, ct);
             if (helperResult is not null)
                 return helperResult;
         }
@@ -111,7 +112,7 @@ public static class PdfAndOcrEngine
     /// 辅助阅读器（复审第十轮 D-14）：解密后的明文副本只在临时目录存在到本函数返回——finally 里先结束进程再删目录；
     /// 超时直接 Kill 整个进程树，绝不让 120 秒后还挂着一个占用明文副本的进程。
     /// </summary>
-    private static PdfExtractResult? ExtractWithAcrobatHelper(string filePath, string helperExe, WorkspaceConfig cfg, CancellationToken ct)
+    private static PdfExtractResult? ExtractWithAcrobatHelper(string filePath, string helperExe, WorkspaceConfig cfg, ConversionLimits? limits, CancellationToken ct)
     {
         var tempDir = Path.Combine(Path.GetTempPath(), $"landoc_pdf_{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
@@ -153,7 +154,7 @@ public static class PdfAndOcrEngine
                 byte[] plainBytes;
                 try { plainBytes = File.ReadAllBytes(plainCopy); }
                 finally { if (!WipeFile(plainCopy)) NotePlaintextLeftover(plainCopy); }
-                return ExtractPlainPdf(plainBytes, cfg, ct);
+                return ExtractPlainPdf(plainBytes, cfg, limits, ct);
             }
             return new PdfExtractResult("", "skipped", "helper_no_output: 辅助阅读器未产出可读副本");
         }
@@ -409,19 +410,55 @@ public static class PdfAndOcrEngine
     }
 
     /// <summary>
-    /// 明文 PDF 的取字顺序：
-    ///   1) PdfPig（快，保留版面换行）。某一页字体有问题只丢那一页，不再把整份文档判成空白。
-    ///   2) PdfPig 出过错、或取到的字太少 → 再用 PDFium 取一遍，谁取到的字多用谁。两步都不落临时文件。
-    ///   3) 还不够 → 扫描件 OCR（开启时）。此前只有「前 3 页有图片」才肯做 OCR，
-    ///      文字转曲的 PDF、字体损坏的 PDF 因此被直接判成「空白或纯图形」。
+    /// 磁盘上的明文 PDF（没加密、直接读得到的那种）。
+    /// v1.3.2 #4：改流式 —— PdfPig 直接开 FileStream、PDFium 走 FPDF_LoadDocument 文件句柄、OCR 本来就是流式渲染，
+    /// 不再无条件 File.ReadAllBytes 把 200+ MB 整文件一次性读进内存。页数上限、单页尺寸上限、耗时预算与取消全部保留。
     /// </summary>
-    /// <summary>磁盘上的明文 PDF（没加密、直接读得到的那种）。</summary>
-    private static PdfExtractResult ExtractPlainPdf(string filePath, WorkspaceConfig cfg, CancellationToken ct)
-        => ExtractPlainPdf(File.ReadAllBytes(filePath), cfg, ct);
-
-    private static PdfExtractResult ExtractPlainPdf(byte[] pdfBytes, WorkspaceConfig cfg, CancellationToken ct)
+    private static PdfExtractResult ExtractPlainPdf(string filePath, WorkspaceConfig cfg, ConversionLimits? limits, CancellationToken ct)
     {
-        var pig = ExtractTextWithPdfPig(pdfBytes, ct);
+        var max = limits ?? ConversionLimits.FromConfig(cfg);
+        var size = new FileInfo(filePath).Length;
+        if (size > max.PdfTextBytes)
+            return new PdfExtractResult("", "skipped",
+                $"too_large: PDF {size / (1024 * 1024)} MB 超过文字层抽取上限 {max.PdfTextBytes / (1024 * 1024)} MB（可在设置「大文件转换上限」里调整，或对这一篇用「提高限额并重试」）");
+
+        PdfPigScan pig;
+        using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            pig = ExtractTextWithPdfPig(fs, max.PdfTextBytes, ct);
+        }
+        return FinishPlainPdf(pig, max,
+            // PDFium 文件句柄版：不把整份文件读进内存
+            () => PdfiumText.Extract(filePath, MaxPdfPages, ct),
+            cfg, ct,
+            // OCR 走文件流式渲染（不再整文件读内存）
+            () => RunScannedPdfOcrAsync(filePath, cfg.OcrDpi, cfg.OcrMaxPages, ct, hintHasImages: pig.HasImages, maxOcrBytes: max.PdfOcrBytes).GetAwaiter().GetResult());
+    }
+
+    /// <summary>内存里的明文 PDF：解密出来的副本读进内存之后，磁盘上就不留了（见 ExtractWithAcrobatHelper）。</summary>
+    private static PdfExtractResult ExtractPlainPdf(byte[] pdfBytes, WorkspaceConfig cfg, ConversionLimits? limits, CancellationToken ct)
+    {
+        var max = limits ?? ConversionLimits.FromConfig(cfg);
+        if (pdfBytes.Length > max.PdfTextBytes)
+            return new PdfExtractResult("", "skipped",
+                $"too_large: PDF {pdfBytes.Length / (1024 * 1024)} MB 超过文字层抽取上限 {max.PdfTextBytes / (1024 * 1024)} MB");
+
+        var pig = ExtractTextWithPdfPig(new MemoryStream(pdfBytes, writable: false), max.PdfTextBytes, ct);
+        return FinishPlainPdf(pig, max,
+            () => PdfiumText.Extract(pdfBytes, MaxPdfPages, ct),
+            cfg, ct,
+            () => RunScannedPdfOcrAsync(pdfBytes, cfg.OcrDpi, cfg.OcrMaxPages, ct, hintHasImages: pig.HasImages, maxOcrBytes: max.PdfOcrBytes).GetAwaiter().GetResult());
+    }
+
+    /// <summary>明文 PDF 的两段式取字流程（PdfPig → PDFium → OCR）。磁盘 / 内存两个入口共用。</summary>
+    private static PdfExtractResult FinishPlainPdf(
+        PdfPigScan pig,
+        ConversionLimits max,
+        Func<PdfiumText.Outcome> runPdfium,
+        WorkspaceConfig cfg,
+        CancellationToken ct,
+        Func<PdfAndOcrEngine.OcrOutcome> runOcr)
+    {
         if (pig.LimitReason is not null)
             return new PdfExtractResult("", "skipped", pig.LimitReason);
 
@@ -432,7 +469,7 @@ public static class PdfAndOcrEngine
 
         if (pig.HadError || pig.Text.Trim().Length < MinPdfTextChars)
         {
-            var alternative = PdfiumText.Extract(pdfBytes, MaxPdfPages, ct);
+            var alternative = runPdfium();
             alternativeError = alternative.Error;
             if (pageCount <= 0 && alternative.PageCount > 0) pageCount = alternative.PageCount;
             if (alternative.Text.Trim().Length > best.Trim().Length)
@@ -450,7 +487,7 @@ public static class PdfAndOcrEngine
 
         if (cfg.OcrScannedPdfs && pageCount > 0)
         {
-            var (ocrText, ocrSkip) = RunScannedPdfOcrAsync(pdfBytes, cfg.OcrDpi, cfg.OcrMaxPages, ct, hintHasImages: pig.HasImages).GetAwaiter().GetResult();
+            var (ocrText, ocrSkip) = runOcr();
             if (!string.IsNullOrWhiteSpace(ocrText))
                 return new PdfExtractResult(ocrText!, "ocr");
             if (ocrSkip is not null)
@@ -491,16 +528,17 @@ public static class PdfAndOcrEngine
 
     private sealed record PdfPigScan(string Text, bool HasImages, int PageCount, string? LimitReason, bool HadError);
 
-    private static PdfPigScan ExtractTextWithPdfPig(byte[] pdfBytes, CancellationToken ct)
+    /// <summary>PdfPig 直接读流（v1.3.2 #4：不再先 ReadAllBytes）。大小门槛由调用方在开流前把关，这里再校一次真实长度。</summary>
+    private static PdfPigScan ExtractTextWithPdfPig(Stream pdfStream, long maxInputBytes, CancellationToken ct)
     {
         try
         {
-            var size = pdfBytes.Length;
-            if (size > MaxPdfInputBytes)
-                return new PdfPigScan("", false, 0, $"too_large: PDF {size / (1024 * 1024)} MB 超过文字层抽取上限 {MaxPdfInputBytes / (1024 * 1024)} MB", false);
+            var size = pdfStream.Length;
+            if (size > maxInputBytes)
+                return new PdfPigScan("", false, 0, $"too_large: PDF {size / (1024 * 1024)} MB 超过文字层抽取上限 {maxInputBytes / (1024 * 1024)} MB", false);
 
-            using var fs = new MemoryStream(pdfBytes, writable: false);
-            using var doc = PdfDocument.Open(fs);
+            pdfStream.Position = 0;
+            using var doc = PdfDocument.Open(pdfStream);
             if (doc.NumberOfPages > MaxPdfPages)
                 return new PdfPigScan("", false, doc.NumberOfPages, $"too_many_pages: PDF 共 {doc.NumberOfPages} 页，超过上限 {MaxPdfPages} 页", false);
 
@@ -547,20 +585,23 @@ public static class PdfAndOcrEngine
     /// <param name="hintHasImages">
     /// 文字层探测时前几页有没有图片。没有图片且前两页都识别不出字，就不再把剩下的页都渲染一遍（多半是空白页或纯线条图）。
     /// </param>
-    public static async Task<OcrOutcome> RunScannedPdfOcrAsync(string pdfPath, int dpi = 250, int maxPages = 60, CancellationToken ct = default, bool hintHasImages = true)
+    /// <param name="maxOcrBytes">OCR 输入大小上限（v1.3.2 #4 可配限额）；null 沿用默认常量。</param>
+    public static async Task<OcrOutcome> RunScannedPdfOcrAsync(string pdfPath, int dpi = 250, int maxPages = 60, CancellationToken ct = default, bool hintHasImages = true, long? maxOcrBytes = null)
     {
+        var limit = Math.Max(1L << 20, maxOcrBytes ?? MaxOcrInputBytes);
         var size = new FileInfo(pdfPath).Length;
-        if (size > MaxOcrInputBytes)
-            return new OcrOutcome(null, $"ocr_too_large: 扫描件 {size / (1024 * 1024)} MB 超过 OCR 上限 {MaxOcrInputBytes / (1024 * 1024)} MB");
+        if (size > limit)
+            return new OcrOutcome(null, $"ocr_too_large: 扫描件 {size / (1024 * 1024)} MB 超过 OCR 上限 {limit / (1024 * 1024)} MB（可在设置「大文件转换上限」里调整，或对这一篇用「提高限额并重试」）");
         using var fileStream = new FileStream(pdfPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         return await RunScannedPdfOcrCoreAsync(fileStream, dpi, maxPages, ct, hintHasImages).ConfigureAwait(false);
     }
 
     /// <summary>内存里的明文 PDF：解密出来的副本读进内存之后，磁盘上就不留了（见 ExtractWithAcrobatHelper）。</summary>
-    public static async Task<OcrOutcome> RunScannedPdfOcrAsync(byte[] pdfBytes, int dpi = 250, int maxPages = 60, CancellationToken ct = default, bool hintHasImages = true)
+    public static async Task<OcrOutcome> RunScannedPdfOcrAsync(byte[] pdfBytes, int dpi = 250, int maxPages = 60, CancellationToken ct = default, bool hintHasImages = true, long? maxOcrBytes = null)
     {
-        if (pdfBytes.Length > MaxOcrInputBytes)
-            return new OcrOutcome(null, $"ocr_too_large: 扫描件 {pdfBytes.Length / (1024 * 1024)} MB 超过 OCR 上限 {MaxOcrInputBytes / (1024 * 1024)} MB");
+        var limit = Math.Max(1L << 20, maxOcrBytes ?? MaxOcrInputBytes);
+        if (pdfBytes.Length > limit)
+            return new OcrOutcome(null, $"ocr_too_large: 扫描件 {pdfBytes.Length / (1024 * 1024)} MB 超过 OCR 上限 {limit / (1024 * 1024)} MB");
         using var memStream = new MemoryStream(pdfBytes, writable: false);
         return await RunScannedPdfOcrCoreAsync(memStream, dpi, maxPages, ct, hintHasImages).ConfigureAwait(false);
     }
@@ -568,7 +609,9 @@ public static class PdfAndOcrEngine
     private static async Task<OcrOutcome> RunScannedPdfOcrCoreAsync(Stream pdfStream, int dpi, int maxPages, CancellationToken ct, bool hintHasImages)
     {
         OcrEngine? winOcr = TryCreateWindowsChineseOcr();
-        string? tessExe = winOcr is null ? FileProbe.FindTesseractExe() : null;
+        // v1.3.2 #4：Tesseract 不只是「没有 Windows OCR 时的唯一引擎」，也是 Windows OCR 的退路
+        //（某页报 ArgumentException 时按 MaxImageDimension 缩小重试，仍失败就降级 Tesseract）。
+        string? tessExe = FileProbe.FindTesseractExe();
         if (winOcr is null && tessExe is null)
             return new OcrOutcome(null, null);
         if (winOcr is null && tessExe is not null && TessdataUnusable(tessExe, out string brokenModels))
@@ -676,7 +719,7 @@ public static class PdfAndOcrEngine
                         try
                         {
                             recognized = winOcr is not null
-                                ? await RecognizePngWithWinRtAsync(winOcr, pngBytes)
+                                ? await RecognizeWithOcrFallbacksAsync(winOcr, pngBytes, bmp, tessExe)
                                 : RecognizePngWithTesseract(tessExe!, pngBytes);
                         }
                         catch (OperationCanceledException) { throw; }
@@ -814,6 +857,71 @@ public static class PdfAndOcrEngine
         var result = await engine.RecognizeAsync(softwareBitmap);
         if (result?.Lines is null || result.Lines.Count == 0) return "";
         return string.Join("\n", result.Lines.Select(l => l.Text));
+    }
+
+    /// <summary>
+    /// v1.3.2 #4：Windows OCR 的 ArgumentException 兕底 —— 先按 OcrEngine.MaxImageDimension（静态上限）
+    /// 二次缩放重试一次；仍失败且本机可用 Tesseract 时降级 Tesseract。
+    /// 此前这一页直接记「引擎出错」，其实只是图片超出识别引擎的尺寸上限，把可识别的大页白白丢掉。
+    /// 其余异常类型（非尺寸类错误）不兕底，交给上层记「引擎出错」。
+    /// </summary>
+    private static async Task<string> RecognizeWithOcrFallbacksAsync(OcrEngine winOcr, byte[] pngBytes, SKBitmap bmp, string? tessExe)
+    {
+        try
+        {
+            return await RecognizePngWithWinRtAsync(winOcr, pngBytes);
+        }
+        catch (ArgumentException)
+        {
+        }
+        catch (OperationCanceledException) { throw; }
+
+        // 二次缩放重试：超过识别引擎尺寸上限的大页缩到 MaxImageDimension 以内再试一次
+        try
+        {
+            int maxDim;
+            try { maxDim = unchecked((int)OcrEngine.MaxImageDimension); }
+            catch { maxDim = 1800; }   // 取不到属性时用保守值（WinRT 默认约 2064）
+            if (maxDim <= 0) maxDim = 1800;
+            if (bmp.Width > maxDim || bmp.Height > maxDim)
+            {
+                using var resized = ResizeForOcr(bmp, maxDim);
+                var resizedPng = EncodePng(resized);
+                return await RecognizePngWithWinRtAsync(winOcr, resizedPng);
+            }
+        }
+        catch (ArgumentException)
+        {
+            // 二次缩放后仍报尺寸错：继续走下面的 Tesseract 降级
+        }
+        catch (OperationCanceledException) { throw; }
+        catch
+        {
+            // 缩放 / 二次识别失败：继续走下面的 Tesseract 降级
+        }
+
+        if (!string.IsNullOrWhiteSpace(tessExe))
+            return RecognizePngWithTesseract(tessExe, pngBytes);
+
+        // 没有 Tesseract 可降级：原样抛出，让上层按「引擎在这一页出错」记录（与旧行为一致）
+        throw new ArgumentException("Windows OCR 无法识别该页（含二次缩放重试）");
+    }
+
+    /// <summary>按最长边缩放到 maxDim 以内（白底，双线性采样）。</summary>
+    internal static SKBitmap ResizeForOcr(SKBitmap src, int maxDim)
+    {
+        double scale = Math.Min((double)maxDim / Math.Max(1, src.Width), (double)maxDim / Math.Max(1, src.Height));
+        if (scale > 1) scale = 1;
+        int w = Math.Max(1, (int)Math.Round(src.Width * scale));
+        int h = Math.Max(1, (int)Math.Round(src.Height * scale));
+        var resized = new SKBitmap(w, h);
+        using (var canvas = new SKCanvas(resized))
+        {
+            canvas.Clear(SKColors.White);
+            canvas.DrawBitmap(src, new SKRect(0, 0, w, h), SKSamplingOptions.Default);
+            canvas.Flush();
+        }
+        return resized;
     }
 
     /// <summary>Tesseract 兜底：结果写 stdout；超时 Kill 进程树；stdout/stderr 异步读空防管道阻塞；临时目录 finally 删除。</summary>

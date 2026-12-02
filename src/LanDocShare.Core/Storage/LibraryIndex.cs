@@ -25,7 +25,10 @@ public sealed record TreeNodeDto(string Name, int Count, string Path);
 /// B 库更新的文档永远进不了第一页。</param>
 public sealed record FileRowDto(string Path, string Title, string Ext, long Size, int TableCount, bool Withdrawn, string? IndexedAt = null);
 public sealed record TableBlockDto(int Index, string Kind, string Context, string Markdown, bool Truncated);
-public sealed record FailureRowDto(string RelPath, string SourcePath, string Reason, int Attempts, string LastTry, bool SourceMissing);
+    /// <summary>自建库统一失败行 DTO。v1.3.2 #4：新增可选诊断字段（老库无这些列时为空）。</summary>
+    public sealed record FailureRowDto(
+        string RelPath, string SourcePath, string Reason, int Attempts, string LastTry, bool SourceMissing,
+        string Stage = "", string ReasonCode = "", string EngineInfo = "", bool Ignored = false);
 /// <summary>
 /// 一条检索审计记录。
 /// Scope = 调用方明确指定的库（/api/search?...&amp;lib=xxx 时的 lib 参数），空表示泛搜（搜了本机所有可读库）。
@@ -157,12 +160,33 @@ public sealed class LibraryIndex : IDisposable
         else
         {
             PrimaryDbPath = Path.Combine(baseDataDir, "library.db");
-            MarkdownRootDir = Path.Combine(baseDataDir, "md");
+            // v1.3.2 #7：Markdown 副本目录优先用库配置的 SourceMarkdownOutputDir（&lt;源目录&gt;\.landocshare-md\&lt;库ID&gt;）；
+            // 老库该字段为空 → 兼容沿用 DataDir/md，完全不动已有副本。
+            MarkdownRootDir = string.IsNullOrWhiteSpace(profile.SourceMarkdownOutputDir)
+                ? Path.Combine(baseDataDir, "md")
+                : profile.SourceMarkdownOutputDir.Trim();
             Directory.CreateDirectory(MarkdownRootDir);
             EnsureManagedLibrarySchema(PrimaryDbPath);
             MountStatusNote = "自建知识库（实时监听 + 智能转换）";
             if (Profile.SourceFolders.Count > 0)
                 WithdrawUnconfiguredSources(Profile.SourceFolders);
+        }
+    }
+
+    /// <summary>
+    /// v1.3.2 #7：热切换 Markdown 副本目录（安全迁移用）。索引 rel_path 不变、零重转；
+    /// 目录必须已存在（迁移接口先完成复制再切换）。只对自建库生效。
+    /// </summary>
+    public void SwitchMarkdownRootDir(string newRootDir)
+    {
+        if (Profile.Mode != LibraryMode.SourceFolders) return;
+        if (string.IsNullOrWhiteSpace(newRootDir)) return;
+        var full = Path.GetFullPath(newRootDir.Trim());
+        Directory.CreateDirectory(full);
+        lock (_writeLock)
+        {
+            MarkdownRootDir = full;
+            InvalidateShortCache();
         }
     }
 
@@ -1121,7 +1145,10 @@ public sealed class LibraryIndex : IDisposable
                 attempts       INTEGER NOT NULL DEFAULT 1,
                 last_try       TEXT NOT NULL,
                 ignored        INTEGER NOT NULL DEFAULT 0,
-                source_missing INTEGER NOT NULL DEFAULT 0
+                source_missing INTEGER NOT NULL DEFAULT 0,
+                stage          TEXT NOT NULL DEFAULT '',
+                reason_code    TEXT NOT NULL DEFAULT '',
+                engine_info    TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS meta (
                 key   TEXT PRIMARY KEY,
@@ -1139,6 +1166,22 @@ public sealed class LibraryIndex : IDisposable
         }
         if (!cols.Contains("source_missing"))
             ExecuteNonQuery(conn, "ALTER TABLE documents ADD COLUMN source_missing INTEGER NOT NULL DEFAULT 0;");
+
+        // v1.3.2 #4：老库 failures 表无损迁移诊断列（stage / reason_code / engine_info）
+        var failCols = GetColumns(conn, "failures");
+        foreach (var (col, ddl) in new[]
+                 {
+                     ("stage", "ALTER TABLE failures ADD COLUMN stage TEXT NOT NULL DEFAULT '';"),
+                     ("reason_code", "ALTER TABLE failures ADD COLUMN reason_code TEXT NOT NULL DEFAULT '';"),
+                     ("engine_info", "ALTER TABLE failures ADD COLUMN engine_info TEXT NOT NULL DEFAULT '';")
+                 })
+        {
+            if (!failCols.Contains(col))
+            {
+                try { ExecuteNonQuery(conn, ddl); }
+                catch { /* 并发迁移 / 只读库：读取处已兼容空列 */ }
+            }
+        }
 
         // 注意：优化 UPDATE 触发器只监听 OF title, content！修改 withdrawn 或 source_missing 再也不会触发全表 FTS 重写（根治原版 2.1 WAL 暴涨 Bug）！
         if (hadOldNonExternalFts)
@@ -1342,7 +1385,9 @@ public sealed class LibraryIndex : IDisposable
         cmd.ExecuteNonQuery();
     }
 
-    public void RecordFailure(string relPath, string sourcePath, long size, double mtime, string reason)
+    /// <summary>记一条转换失败。v1.3.2 #4：可选携带结构化诊断（stage / reason_code / engine_info 列，老库自动迁移无损兼容）。</summary>
+    public void RecordFailure(string relPath, string sourcePath, long size, double mtime, string reason,
+        DocumentConversionDetail? detail = null)
     {
         if (IsReadOnlyDirectTrigramMount) return;
         var cleanRel = NormalizeRelPath(relPath);
@@ -1352,11 +1397,12 @@ public sealed class LibraryIndex : IDisposable
             using var conn = OpenPrimaryConnection(readOnly: false);
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
-                INSERT INTO failures (rel_path, source_path, src_size, src_mtime, reason, attempts, last_try, ignored, source_missing)
-                VALUES ($rel, $src, $sz, $mt, $reason, 1, $now, 0, 0)
+                INSERT INTO failures (rel_path, source_path, src_size, src_mtime, reason, attempts, last_try, ignored, source_missing, stage, reason_code, engine_info)
+                VALUES ($rel, $src, $sz, $mt, $reason, 1, $now, 0, 0, $stage, $rcode, $einfo)
                 ON CONFLICT(rel_path) DO UPDATE SET
                     source_path=excluded.source_path, src_size=excluded.src_size, src_mtime=excluded.src_mtime,
-                    reason=excluded.reason, attempts=failures.attempts + 1, last_try=excluded.last_try, source_missing=0;
+                    reason=excluded.reason, attempts=failures.attempts + 1, last_try=excluded.last_try, source_missing=0,
+                    stage=excluded.stage, reason_code=excluded.reason_code, engine_info=excluded.engine_info;
                 """;
             cmd.Parameters.AddWithValue("$rel", cleanRel);
             cmd.Parameters.AddWithValue("$src", sourcePath);
@@ -1364,6 +1410,9 @@ public sealed class LibraryIndex : IDisposable
             cmd.Parameters.AddWithValue("$mt", mtime);
             cmd.Parameters.AddWithValue("$reason", reason);
             cmd.Parameters.AddWithValue("$now", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            cmd.Parameters.AddWithValue("$stage", detail?.Stage ?? "");
+            cmd.Parameters.AddWithValue("$rcode", detail?.ReasonCode ?? "");
+            cmd.Parameters.AddWithValue("$einfo", detail?.EngineInfo() ?? "");
             cmd.ExecuteNonQuery();
         }
     }
@@ -1625,13 +1674,12 @@ public sealed class LibraryIndex : IDisposable
         using var conn = OpenPrimaryConnection(readOnly: true);
         if (!HasTable(conn, "failures")) return rows;
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT rel_path, COALESCE(source_path,''), reason, attempts, last_try, source_missing FROM failures WHERE ignored = 1 ORDER BY last_try DESC LIMIT $lim";
+        cmd.CommandText = "SELECT rel_path, COALESCE(source_path,''), reason, attempts, last_try, source_missing, COALESCE(stage,''), COALESCE(reason_code,''), COALESCE(engine_info,'') FROM failures WHERE ignored = 1 ORDER BY last_try DESC LIMIT $lim";
         cmd.Parameters.AddWithValue("$lim", Math.Max(1, limit));
         using var r = cmd.ExecuteReader();
         while (r.Read())
         {
-            rows.Add(new FailureRowDto(
-                r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt32(3), r.GetString(4), r.GetInt32(5) != 0));
+            rows.Add(ReadFailureRow(r, ignored: true));
         }
         return rows;
     }
@@ -1652,6 +1700,47 @@ public sealed class LibraryIndex : IDisposable
             int affected = ExecuteNonQuery(conn, "DELETE FROM failures WHERE rel_path = $r", ("$r", cleanRel));
             InvalidateShortCache();
             return affected > 0;
+        }
+    }
+
+    /// <summary>
+    /// v1.3.2 #4：用户调高任一转换上限后，自动清理被旧门槛拦截的 too_large / ocr_too_large / flat_opc_too_large 失败记录，
+    /// 返回被清理的 rel_path 清单（调用方据此把对应库排进增量扫）。同一失败重试后若仍超限，会重新记一条失败，不丢信息。
+    /// </summary>
+    public List<string> ClearFailuresUnblockedByLimits(ConversionLimits limits)
+    {
+        var cleared = new List<string>();
+        if (IsReadOnlyDirectTrigramMount) return cleared;
+        lock (_writeLock)
+        {
+            using var conn = OpenPrimaryConnection(readOnly: false);
+            if (!HasTable(conn, "failures")) return cleared;
+            var toDelete = new List<string>();
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "SELECT rel_path, reason, src_size, COALESCE(reason_code,'') FROM failures";
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    var reasonCode = r.IsDBNull(3) ? "" : r.GetString(3);
+                    var reason = r.GetString(1);
+                    if (string.IsNullOrWhiteSpace(reasonCode))
+                    {
+                        int split = reason.IndexOf(": ", StringComparison.Ordinal);
+                        reasonCode = split > 0 ? reason[..split] : reason;
+                    }
+                    // ocr_too_large 记录的文件可能同时超过新的文字层上限吗？可能性极低（OCR 上限 ≤ 文字层上限），重试后自然再判
+                    if (limits.UnblocksLimitFailure(reasonCode, r.GetInt64(2)))
+                        toDelete.Add(r.GetString(0));
+                }
+            }
+            foreach (var rel in toDelete)
+            {
+                if (ExecuteNonQuery(conn, "DELETE FROM failures WHERE rel_path = $r", ("$r", rel)) > 0)
+                    cleared.Add(rel);
+            }
+            if (cleared.Count > 0) InvalidateShortCache();
+            return cleared;
         }
     }
 
@@ -1720,12 +1809,11 @@ public sealed class LibraryIndex : IDisposable
         if (!IsReadOnlyDirectTrigramMount && HasTable(conn, "failures"))
         {
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT rel_path, COALESCE(source_path,''), reason, attempts, last_try, source_missing FROM failures WHERE ignored = 0 AND source_missing = 0 ORDER BY last_try DESC LIMIT 200";
+            cmd.CommandText = "SELECT rel_path, COALESCE(source_path,''), reason, attempts, last_try, source_missing, COALESCE(stage,''), COALESCE(reason_code,''), COALESCE(engine_info,'') FROM failures WHERE ignored = 0 AND source_missing = 0 ORDER BY last_try DESC LIMIT 200";
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
-                failRows.Add(new FailureRowDto(
-                    r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt32(3), r.GetString(4), r.GetInt32(5) != 0));
+                failRows.Add(ReadFailureRow(r, ignored: false));
             }
         }
         int ignoredFailed = 0;
@@ -1734,15 +1822,32 @@ public sealed class LibraryIndex : IDisposable
         {
             ignoredFailed = Convert.ToInt32(ExecuteScalar(conn, "SELECT COUNT(*) FROM failures WHERE ignored = 1") ?? 0);
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT rel_path, COALESCE(source_path,''), reason, attempts, last_try, source_missing FROM failures WHERE ignored = 1 ORDER BY last_try DESC LIMIT 200";
+            cmd.CommandText = "SELECT rel_path, COALESCE(source_path,''), reason, attempts, last_try, source_missing, COALESCE(stage,''), COALESCE(reason_code,''), COALESCE(engine_info,'') FROM failures WHERE ignored = 1 ORDER BY last_try DESC LIMIT 200";
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
-                ignoredRows.Add(new FailureRowDto(
-                    r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt32(3), r.GetString(4), r.GetInt32(5) != 0));
+                ignoredRows.Add(ReadFailureRow(r, ignored: true));
             }
         }
         return (total, visible, Math.Max(0, total - visible), gone, failRows.Count, ignoredFailed, failRows, ignoredRows);
+    }
+
+    /// <summary>读一行失败记录（含 v1.3.2 #4 诊断列；老库无列时 COALESCE 返回空串）。reason_code 为空时从 reason 前缀推断。</summary>
+    private static FailureRowDto ReadFailureRow(SqliteDataReader r, bool ignored)
+    {
+        var reason = r.GetString(2);
+        var reasonCode = r.IsDBNull(7) ? "" : r.GetString(7);
+        if (string.IsNullOrWhiteSpace(reasonCode))
+        {
+            int split = reason.IndexOf(": ", StringComparison.Ordinal);
+            reasonCode = split > 0 ? reason[..split] : reason;
+        }
+        return new FailureRowDto(
+            r.GetString(0), r.GetString(1), reason, r.GetInt32(3), r.GetString(4), r.GetInt32(5) != 0,
+            r.IsDBNull(6) ? "" : r.GetString(6),
+            reasonCode,
+            r.IsDBNull(8) ? "" : r.GetString(8),
+            ignored);
     }
 
     public sealed record ParsedSearchQuery(IReadOnlyList<string> IncludeTerms, IReadOnlyList<string> ExcludeTerms);

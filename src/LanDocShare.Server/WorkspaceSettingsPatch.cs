@@ -18,6 +18,15 @@ internal sealed class WorkspaceSettingsPatch
     public bool? OcrScannedPdfs { get; init; }
     public bool? IdleOnlyHeavyConversion { get; init; }
     public string? AcrobatToolDir { get; init; }
+
+    // v1.3.2 #4：「大文件转换上限」（普通成员作为本机库主也可以修改自己的本机转换上限，不要求中心管理员）。
+    // 非法值按合法范围裁剪（不是报错）：设置页输入任意数字都能落回合法区间。
+    public int? MaxPdfTextMb { get; init; }
+    public int? MaxPdfOcrMb { get; init; }
+    public int? MaxOfficeDocMb { get; init; }
+    public int? MaxLegacyOfficeMb { get; init; }
+    public int? MaxPlainTextMb { get; init; }
+    public int? MaxFlatOpcMillionChars { get; init; }
     public bool? Autostart { get; init; }
     public FenceSettingsPatch? Fence { get; init; }
     public bool? EnableHubServer { get; init; }
@@ -113,6 +122,13 @@ internal sealed class WorkspaceSettingsPatch
         next.OcrScannedPdfs = OcrScannedPdfs ?? current.OcrScannedPdfs;
         next.IdleOnlyHeavyConversion = IdleOnlyHeavyConversion ?? current.IdleOnlyHeavyConversion;
         next.AcrobatToolDir = AcrobatToolDir?.Trim() ?? current.AcrobatToolDir;
+        // v1.3.2 #4：分类型转换上限（普通成员可改；范围裁剪）
+        next.MaxPdfTextMb = MaxPdfTextMb is { } pdfText ? ConversionLimits.ClampMb(pdfText, ConversionLimits.PdfTextMbMin, ConversionLimits.PdfTextMbMax) : current.MaxPdfTextMb;
+        next.MaxPdfOcrMb = MaxPdfOcrMb is { } pdfOcr ? ConversionLimits.ClampMb(pdfOcr, ConversionLimits.PdfOcrMbMin, ConversionLimits.PdfOcrMbMax) : current.MaxPdfOcrMb;
+        next.MaxOfficeDocMb = MaxOfficeDocMb is { } office ? ConversionLimits.ClampMb(office, ConversionLimits.OfficeMbMin, ConversionLimits.OfficeMbMax) : current.MaxOfficeDocMb;
+        next.MaxLegacyOfficeMb = MaxLegacyOfficeMb is { } legacyMb ? ConversionLimits.ClampMb(legacyMb, ConversionLimits.LegacyMbMin, ConversionLimits.LegacyMbMax) : current.MaxLegacyOfficeMb;
+        next.MaxPlainTextMb = MaxPlainTextMb is { } plain ? ConversionLimits.ClampMb(plain, ConversionLimits.PlainMbMin, ConversionLimits.PlainMbMax) : current.MaxPlainTextMb;
+        next.MaxFlatOpcMillionChars = MaxFlatOpcMillionChars is { } flatOpc ? ConversionLimits.ClampMb(flatOpc, ConversionLimits.FlatOpcMillionMin, ConversionLimits.FlatOpcMillionMax) : current.MaxFlatOpcMillionChars;
         next.Fence.EnforceIntranetOnly = !isSuperAdmin ? true : (Fence?.EnforceIntranetOnly ?? current.Fence.EnforceIntranetOnly);
         next.Fence.RequireAnchorProbe = (!isSuperAdmin && !string.IsNullOrWhiteSpace(next.RegistryUrl))
             ? true

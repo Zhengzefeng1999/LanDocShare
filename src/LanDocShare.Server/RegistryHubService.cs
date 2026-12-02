@@ -1438,7 +1438,12 @@ public sealed class RegistryHubStore
         return true;
     }
 
-    public List<Dictionary<string, object>> GetOnlineLibrariesForSkill(int max = 200)
+    /// <param name="verifiedSelfName">
+    /// v1.3.2 #5：中心**已验真**的查询人姓名（<c>id.Name</c>，来自只读凭据或花名册静态 IP），
+    /// 不是客户端自报的名字。每条库附 is_self，Skill 据此把结果分进「我的知识库」/「同事共享知识库」。
+    /// 空串 = 不区分（全部按 false），并**不**回落到客户端传入名。
+    /// </param>
+    public List<Dictionary<string, object>> GetOnlineLibrariesForSkill(int max = 200, string verifiedSelfName = "")
     {
         if (PruneExpired() > 0) SaveToDisk();
         double now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -1456,7 +1461,8 @@ public sealed class RegistryHubStore
                 ["lib_name"] = e.LibName,
                 ["doc_count"] = e.DocCount,
                 ["online"] = online,
-                ["age_seconds"] = Math.Round(age, 1)
+                ["age_seconds"] = Math.Round(age, 1),
+                ["is_self"] = IsSelfLibraryName(e.Name, verifiedSelfName)
             });
         }
         return list
@@ -1464,6 +1470,26 @@ public sealed class RegistryHubStore
             .ThenBy(x => (string)x["lib_name"], StringComparer.OrdinalIgnoreCase)
             .Take(Math.Clamp(max, 1, 1000))
             .ToList();
+    }
+
+    /// <summary>
+    /// v1.3.2 #5：这条登记条目是不是「查询人自己的库」。
+    /// verifiedSelf 必须已由中心验真（令牌 / 花名册静态 IP）；空串时一律 false（fail-closed）。
+    /// 比较时忽略大小写与全半角空白，且容忍“姓名（备注）”这类历史写法。
+    /// </summary>
+    internal static bool IsSelfLibraryName(string? entryOwnerName, string? verifiedSelf)
+    {
+        var self = (verifiedSelf ?? "").Trim();
+        if (self.Length == 0) return false;
+        var owner = (entryOwnerName ?? "").Trim();
+        if (owner.Length == 0) return false;
+        if (owner.Equals(self, StringComparison.OrdinalIgnoreCase)) return true;
+        static string BaseName(string s)
+        {
+            int idx = s.IndexOfAny(['(', '（']);
+            return idx > 0 ? s[..idx].Trim() : s;
+        }
+        return BaseName(owner).Equals(BaseName(self), StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -3196,14 +3222,15 @@ public static class RegistryHubServerHost
             if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
             var id = ResolveSkillIdentity(ctx, ip);
             if (id.Fail is not null) return id.Fail;
-            var libs = store.GetOnlineLibrariesForSkill();
+            var libs = store.GetOnlineLibrariesForSkill(200, id.Name);
             return Results.Json(new
             {
                 ok = true,
                 username = id.Name,
                 authMode = id.Mode,
                 count = libs.Count,
-                libraries = libs          // 只有 lib_key / name / lib_name / doc_count / online / age_seconds
+                // v1.3.2 #5：每条附 is_self（按中心已验真身份 id.Name 判定）；其余字段不变
+                libraries = libs
             });
         });
 
@@ -3253,7 +3280,7 @@ public static class RegistryHubServerHost
                 try
                 {
                     var hits = await ProxyPeerSearchAsync(store, e, query, extFilter, limit, cts.Token,
-                        libSelector.Length > 0 ? libSelector : null, id.Name).ConfigureAwait(false);
+                        libSelector.Length > 0 ? libSelector : null, id.Name, id.Name).ConfigureAwait(false);
                     return ((RegisteredLibraryEntry?)e, hits);
                 }
                 catch (OperationCanceledException)
@@ -3518,7 +3545,7 @@ public static class RegistryHubServerHost
     private static async Task<List<Dictionary<string, object>>?> ProxyPeerSearchAsync(
         RegistryHubStore store, RegisteredLibraryEntry entry,
         string query, string extFilter, int limit, CancellationToken ct,
-        string? libSelector = null, string? onBehalfUser = null)
+        string? libSelector = null, string? onBehalfUser = null, string? verifiedSelfName = null)
     {
         if (!RegistryHubStore.SkillVisibleLibrary(entry)) return null;
         var scheme = entry.Https ? "https" : "http";
@@ -3571,6 +3598,9 @@ public static class RegistryHubServerHost
                     ["lib_key"] = PeerAuthService.MakePublicLibKey(entry.Key),
                     // P2-1：透传目标库自己标的 lib_id，取表时据此带 &lib= 消除多库歧义
                     ["lib_id"] = row.TryGetProperty("lib_id", out var libIdP) && libIdP.ValueKind == JsonValueKind.String ? libIdP.GetString() ?? "" : "",
+                    // v1.3.2 #5：按中心已验真身份（id.Name）判定这条命中是不是用户自己的库，
+                    // Skill 据此分入「我的知识库」/「同事共享知识库」；绝不拿客户端自报名字判。
+                    ["is_self"] = RegistryHubStore.IsSelfLibraryName(entry.Name, verifiedSelfName),
                     ["lib_owner"] = entry.Name,
                     ["lib_name"] = entry.LibName,
                     ["doc_ref"] = docRef,

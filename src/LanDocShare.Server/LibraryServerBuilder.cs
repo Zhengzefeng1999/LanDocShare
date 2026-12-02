@@ -335,9 +335,12 @@ public static class LibraryServerBuilder
             var libFilter = q.GetValueOrDefault("lib", "");
             var strictParam = q.GetValueOrDefault("strict", "").Trim();
             bool strictAnd = strictParam is "1" or "true" or "yes";
+            // v1.3.2 #2：field=all|title（默认 all）——「仅标题」模式绝不扫路径与正文。
+            var fieldMode = LibraryIndex.NormalizeSearchField(q.GetValueOrDefault("field", ""));
             // 第二批 P1-9：普通成员（非本人、非管理员）查同事库 → 忽略 dir=，路径只给纯文件名
             bool fullPaths = dec.IsOwner || dec.IsAdmin;
             if (!fullPaths) dirFilter = "";
+            var searchSw = System.Diagnostics.Stopwatch.StartNew();
 
             var libs = GetAuthorizedLocalLibraries(ctx, libFilter);
             bool multiLibPrefix = libs.Count > 1 && string.IsNullOrEmpty(libFilter);
@@ -358,7 +361,7 @@ public static class LibraryServerBuilder
                     subDir = parts.Length > 1 ? parts[1] : "";
                 }
 
-                var (rows, fellBack) = idx.Search(queryText, subDir, limit, includeWithdrawn: dec.IsOwner, extFilter: q.GetValueOrDefault("ext", ""), strictAnd: strictAnd);
+                var (rows, fellBack) = idx.Search(queryText, subDir, limit, includeWithdrawn: dec.IsOwner, extFilter: q.GetValueOrDefault("ext", ""), strictAnd: strictAnd, field: fieldMode, ct: ctx.RequestAborted);
                 if (fellBack) anyFallback = true;
 
                 foreach (var r in rows)
@@ -407,12 +410,17 @@ public static class LibraryServerBuilder
             foreach (var item in scoredRows.OrderBy(x => x.Score).Take(limit))
                 combined.Add(item.Payload);
 
-            libs.FirstOrDefault().Index?.RecordAudit(ip, dec.AuditName, "/api/search", 200, queryText, dirFilter, combined.Count, anyFallback, libFilter);
+            searchSw.Stop();
+            double elapsedMs = Math.Round(searchSw.Elapsed.TotalMilliseconds, 1);
+            libs.FirstOrDefault().Index?.RecordAudit(ip, dec.AuditName, "/api/search", 200, queryText, dirFilter, combined.Count, anyFallback, libFilter, elapsedMs);
             return Results.Json(new
             {
                 query = queryText,
                 count = combined.Count,
                 fallback = anyFallback,
+                // v1.3.2 #2：声明本节点支持仅标题检索（旧节点无此字段 → 联合检索侧据此做客户端标题过滤）
+                field = fieldMode,
+                title_mode_supported = true,
                 // 普通成员拿到的是「只给文件名 + doc_ref」的受限视图，前端据此调整展示口径
                 path_mode = fullPaths ? "full" : "filename",
                 results = combined
@@ -740,11 +748,18 @@ public static class LibraryServerBuilder
             var query = q.GetValueOrDefault("q", "").Trim();
             if (string.IsNullOrEmpty(query))
                 return Results.Json(new { error = "q required" }, statusCode: 400);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             var libsParam = q.GetValueOrDefault("libs", "");
             var ownersParam = q.GetValueOrDefault("owners", "");
             var extFilter = q.GetValueOrDefault("ext", "");
             var strictParam = q.GetValueOrDefault("strict", "").Trim();
             bool strictAnd = strictParam is "1" or "true" or "yes";
+            // v1.3.2 #2：field=all|title，向下游远端库透传 field=title（旧节点忽略，由本机二次过滤）。
+            var fieldMode = LibraryIndex.NormalizeSearchField(q.GetValueOrDefault("field", ""));
+            // v1.3.2 #5：scope=all|department。department = 本机只纳入「已启用的部门共享库」（排除仅本机自用私库），
+            // 同时仍联合查询所有可访问的同事部门共享库。Paused / 围栏锁定 → 本机共享库为空。
+            var scopeParam = (q.GetValueOrDefault("scope", "") ?? "").Trim();
+            bool departmentOnly = scopeParam.Equals("department", StringComparison.OrdinalIgnoreCase);
             var filterTokens = new List<string>();
             if (!string.IsNullOrWhiteSpace(libsParam))
                 filterTokens.AddRange(libsParam.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
@@ -752,25 +767,52 @@ public static class LibraryServerBuilder
                 filterTokens.AddRange(ownersParam.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
             IReadOnlyCollection<string>? filter = filterTokens.Count == 0 ? null : filterTokens;
 
+            // v1.3.2 #11：「仅补查超时库」——retryTimedOut=1 + retryTargets=<逗号分隔 LibKey/库主姓名>
+            // + originalBroadcast=1（原查询是泛搜 → 补查也不得按点名记审计）。
+            bool retryTimedOut = q.GetValueOrDefault("retryTimedOut", "").Trim() is "1" or "true" or "yes";
+            var retryParam = q.GetValueOrDefault("retryTargets", "").Trim();
+            List<string>? retryTargets = null;
+            if (retryTimedOut)
+            {
+                retryTargets = retryParam.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+                // 没给目标等于什么都没补——宁可当普通查询跑，也不能静默返回空。
+                if (retryTargets.Count == 0) retryTimedOut = false;
+            }
+            bool originalBroadcast = q.GetValueOrDefault("originalBroadcast", "").Trim() is "1" or "true" or "yes";
+
             if (query.Length > 200) query = query[..200];
             // 第二批 P1-9：普通成员（本人或管理员之外）→ 忽略 dir 过滤、只回纯文件名；
             // 且普通成员发起的联邦检索只查本机可读库（同事库由它们自己按自己的策略鉴权）。
             bool fullPaths = dec.IsOwner || dec.IsAdmin;
+            var allLocal = GetAuthorizedLocalLibraries(ctx);
+            var localForScope = allLocal;
+            if (departmentOnly)
+            {
+                // 已验真的本机身份口径：Paused / 围栏锁定 → 本机共享库为空（fail-closed）。
+                bool canShare = !host.Config.Paused && host.Fence.Current.IsAllowedToShare;
+                localForScope = canShare
+                    ? allLocal.Where(l => l.Profile.Enabled && l.Profile.Scope == ShareScope.Department).ToList()
+                    : [];
+            }
             var resp = await host.Federation.SearchAcrossLibrariesAsync(
-                GetCurrentNode(ctx, dec.IsOwner), GetAuthorizedLocalLibraries(ctx), dec.IsOwner, query, filter, extFilter, 10, 30, strictAnd, ctx.RequestAborted,
-                pathIsolation: !fullPaths);
+                GetCurrentNode(ctx, dec.IsOwner), localForScope, dec.IsOwner, query, filter, extFilter, 10, 30, strictAnd, ctx.RequestAborted,
+                pathIsolation: !fullPaths, field: fieldMode, retryTargets: retryTargets, originalBroadcast: originalBroadcast);
             // P1-7：非管理员（库主视角但不是管理员）→ 顶层 LibUrl 清空、LibKey 脱敏，
             // 并把 DuplicateSources 里非本机来源的 LibKey 一并脱敏（以前漏了这里，同事的内网 IP 会经联合检索响应泄露）
             if (dec.IsOwner && !host.IsCurrentUserAdmin || !fullPaths)
             {
                 resp = resp with { Results = MaskPeerHits(resp.Results) };
             }
+            sw.Stop();
             // 复审第十轮 T2（B-2）：联合检索落审计；scope 规则与 /api/search 一致（点名 lib 才记）
             // P2-17：libs 为空但 owners 非空时同样要点名（否则按 owner 定向的检索被当成泛搜，
             // 「是不是只搜我的库」的审计可见性会判错）。
-            GetAuthorizedLocalLibraries(ctx).FirstOrDefault().Index?.RecordAudit(
+            // v1.3.2 #11：泛搜补查（originalBroadcast）审计 scope 保持为空，绝不误记成首次点名查询。
+            bool suppressScope = retryTimedOut && originalBroadcast;
+            string auditScope = suppressScope ? "" : (!string.IsNullOrWhiteSpace(libsParam) ? libsParam : ownersParam);
+            allLocal.FirstOrDefault().Index?.RecordAudit(
                 ip, dec.AuditName, "/api/v2/federated/search", 200, query, "", resp.Results.Count, fallback: false,
-                scope: !string.IsNullOrWhiteSpace(libsParam) ? libsParam : ownersParam);
+                scope: auditScope, elapsedMs: Math.Round(sw.Elapsed.TotalMilliseconds, 1));
             return Results.Json(resp);
         });
 
@@ -1398,6 +1440,9 @@ public static class LibraryServerBuilder
 
             var env = FileProbe.InspectEnvironment(host.Config.AcrobatToolDir);
             var isAdminRole = host.IsCurrentUserAdmin;
+            // v1.3.2 #10：左上角与共享页统一口径——同一次 dashboard 里给出唯一一份库数汇总，
+            // 前端不得再各自按 profile.enabled/scope 数一遍（两处已经对不上过）。
+            var sharing = host.Coordinator.GetLibrarySharingSummary(host.Fence.Current.IsAllowedToShare);
             var deptSnap = host.GetDepartmentRosterSnapshot();
             // 证书私钥口令绝不随配置序列化下发（哪怕是管理员页面）：
             // 前端只需要知道「有没有配」，改密码时重新输入即可。
@@ -1433,6 +1478,17 @@ public static class LibraryServerBuilder
                     syncedAt = deptSnap.SyncedAt
                 },
                 update = host.Updater.CurrentStatus,
+                // v1.3.2 #10：部门共享 / 仅本机自用 / 停用 / 不可用的统一口径
+                sharingSummary = new
+                {
+                    deptSharedConfigured = sharing.DeptSharedConfigured,
+                    deptSharedActive = sharing.DeptSharedActive,
+                    localOnlyCount = sharing.LocalOnlyCount,
+                    disabledCount = sharing.DisabledCount,
+                    unavailableCount = sharing.UnavailableCount,
+                    sharingPaused = sharing.SharingPaused,
+                    totalConfigured = sharing.TotalConfigured
+                },
                 activePairingCodes = isAdminRole ? host.Auth.GetActivePairingCodes() : Array.Empty<PendingPairingCode>(),
                 libraries = states
             });

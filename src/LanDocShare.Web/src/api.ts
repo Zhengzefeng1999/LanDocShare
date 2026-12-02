@@ -202,6 +202,23 @@ export interface DashboardLibraryItem {
   ignoredFailedDocs?: number;
 }
 
+export interface LibrarySharingSummary {
+  /** 已配置且启用的部门共享库数（暂停/围栏锁定时仍保留真实配置数） */
+  deptSharedConfigured: number;
+  /** 实际对外共享中的库数（暂停 / 围栏锁定 → 0） */
+  deptSharedActive: number;
+  /** 已配置且启用的「仅本机自用」库数 */
+  localOnlyCount: number;
+  /** 已停用库数 */
+  disabledCount: number;
+  /** 已启用但打不开 / 索引异常的库数 */
+  unavailableCount: number;
+  /** 对外共享是否已被暂停（含围栏锁定） */
+  sharingPaused: boolean;
+  /** 已配置库总数（部门共享 + 仅本机自用 + 停用 + 不可用） */
+  totalConfigured: number;
+}
+
 export interface AdminDashboard {
   version: string;
   listeningPort: number;
@@ -209,6 +226,8 @@ export interface AdminDashboard {
   shareUsesHttps: boolean;
   mcpUrl: string;
   localMcpUrl: string;
+  /** v1.3.2 #10：部门共享 / 仅本机自用 / 停用 / 不可用的统一口径（旧服务端无此字段） */
+  sharingSummary?: LibrarySharingSummary;
   config: {
     ownerName: string;
     department: string;
@@ -293,6 +312,79 @@ export function getEffectiveShareScope(profile: LibraryProfile, dashboard: Admin
   if (!profile.enabled || config.paused || !fence?.isAllowedToShare ||
       profile.scope === 'LocalOnly') return 'LocalOnly';
   return 'Department';
+}
+
+/** v1.3.2 #10：左上面板与共享页统一使用的一份「库共享口径」文本。*/
+export interface SharingSummaryView {
+  /** 一行主文本，如「部门共享 1 库 · 仅本机自用 2 库」（已包含停用/异常库的附加说明） */
+  summary: string;
+  /** 状态标签：部门共享中 / 仅本机自用 / 共享状态待确认 等 */
+  status: string;
+  /** 副说明；正常态下为空 */
+  detail: string;
+  /** 是否真的在对外共享 */
+  sharingActive: boolean;
+  /** 附加说明（停用库 / 不可用库），没有则为空数组 */
+  extras: string[];
+}
+
+/**
+ * v1.3.2 #10：把 dashboard 汇总成统一口径。
+ * 左右两处必须都调它，不得各自再数一遍（以前左上角按界面可见库算、共享页按 profile 算，对不上）。
+ * 旧服务端没有 sharingSummary 时按 profile 现算一份，口径与后端一致（暂停/围栏一律记 0 个对外）。
+ */
+export function buildSharingSummary(dashboard: AdminDashboard, dashboardStale: boolean): SharingSummaryView {
+  const fenceOk = dashboard.fence?.isAllowedToShare ?? false;
+  const paused = dashboard.config.paused ?? false;
+  const s = dashboard.sharingSummary;
+
+  // 兜底口径（老服务端）：与后端 GetLibrarySharingSummary 保持同样算法
+  const configured = dashboard.libraries ?? [];
+  const deptConfigured = s?.deptSharedConfigured ?? configured.filter((x) => x.profile.enabled && x.profile.scope === 'Department').length;
+  const localOnly = s?.localOnlyCount ?? configured.filter((x) => x.profile.enabled && x.profile.scope === 'LocalOnly').length;
+  const disabled = s?.disabledCount ?? configured.filter((x) => !x.profile.enabled).length;
+  const unavailable = s?.unavailableCount ?? 0;
+  const pausedNow = s?.sharingPaused ?? (paused || !fenceOk);
+  const active = s?.deptSharedActive ?? (pausedNow ? 0 : deptConfigured);
+
+  const parts = [`部门共享 ${deptConfigured} 库`, `仅本机自用 ${localOnly} 库`];
+  const extras: string[] = [];
+  if (disabled > 0) extras.push(`已停用 ${disabled} 库`);
+  if (unavailable > 0) extras.push(`不可用 ${unavailable} 库`);
+
+  let status: string;
+  let detail = '';
+  let sharingActive = false;
+  if (dashboardStale) {
+    status = '共享状态待确认';
+    detail = '连接暂时中断，以下为上次获取的设置。';
+    sharingActive = active > 0;
+  } else if (!fenceOk) {
+    status = '仅本机自用';
+    detail = '内网围栏已锁定（对外 0 库）';
+  } else if (paused) {
+    status = '仅本机自用';
+    detail = '对外共享已暂停（对外 0 库）';
+  } else if (active > 0) {
+    status = '部门共享中';
+    const members = dashboard.departmentSync?.memberCount ?? 0;
+    detail = members > 0 ? `中心名单全员（${members} 人）可查` : '中心名单全员可查';
+    sharingActive = true;
+  } else if (configured.length === 0) {
+    status = '仅本机自用';
+    detail = '尚未创建知识库';
+  } else {
+    status = '仅本机自用';
+    detail = '当前资料库仅自己可见';
+  }
+
+  return {
+    summary: parts.join(' · '),
+    status,
+    detail,
+    sharingActive,
+    extras,
+  };
 }
 
 function resolveAdminToken(): string {

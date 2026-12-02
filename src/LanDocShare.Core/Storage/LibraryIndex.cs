@@ -101,8 +101,18 @@ public sealed class LibraryIndex : IDisposable
 
     private readonly string _adminDbPath;
     private readonly object _writeLock = new();
-    private readonly ConcurrentDictionary<(string Query, string Dir, int Limit, bool Withdrawn, string Ext, bool StrictAnd, long Version),
+    private readonly ConcurrentDictionary<(string Query, string Dir, int Limit, bool Withdrawn, string Ext, bool StrictAnd, string Field, long Version),
         (List<SearchHitDto> Rows, bool Fallback, long Tick)> _shortCache = new();
+
+    /// <summary>
+    /// v1.3.2 #11：挂载库（旁路 mounted_overlay.db 或原位只读 index.db）的短词检索结果缓存。
+    /// 挂载库正文由别人产出、我们只读；1.4 万篇的大库上每次 1~2 字查询都要全表扫 content，
+    /// 是「联合检索偶发响应超时」的主要来源。用 (mtime, 文件长度) 指纹做键：源库一变指纹就变，
+    /// 旧缓存自然失效，不会返回过期正文。TTL 30s 只是兜底。
+    /// </summary>
+    private readonly ConcurrentDictionary<(string Fingerprint, string Query, string Dir, int Limit, bool Withdrawn, string Ext, bool StrictAnd, string Field),
+        (List<SearchHitDto> Rows, bool Fallback, long Tick)> _mountedShortCache = new();
+    private const int MountedShortCacheTtlMs = 30_000;
     private long _searchVersion;
     private long _mountedSourceVersion;
     private long _validatedMountVersion;
@@ -1167,6 +1177,11 @@ public sealed class LibraryIndex : IDisposable
         if (!cols.Contains("source_missing"))
             ExecuteNonQuery(conn, "ALTER TABLE documents ADD COLUMN source_missing INTEGER NOT NULL DEFAULT 0;");
 
+        // v1.3.2 #2：仅标题检索（feedback #2）用不上 FTS 正文表，靠 documents.title 上的轻量索引加速。
+        // 放在补列之后：老库可能没有 withdrawn 列，先补再建联合索引。
+        try { ExecuteNonQuery(conn, "CREATE INDEX IF NOT EXISTS idx_documents_withdrawn_title ON documents(withdrawn, title);"); }
+        catch { /* 只读库 / 并发迁移：缺索引只是慢，不影响正确性 */ }
+
         // v1.3.2 #4：老库 failures 表无损迁移诊断列（stage / reason_code / engine_info）
         var failCols = GetColumns(conn, "failures");
         foreach (var (col, ddl) in new[]
@@ -1205,7 +1220,8 @@ public sealed class LibraryIndex : IDisposable
                 dir      TEXT NOT NULL DEFAULT '',
                 count    INTEGER NOT NULL DEFAULT 0,
                 fallback INTEGER NOT NULL DEFAULT 0,
-                scope    TEXT NOT NULL DEFAULT ''
+                scope    TEXT NOT NULL DEFAULT '',
+                elapsed_ms REAL NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_events(id DESC);
             CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_events(ts DESC);
@@ -1221,6 +1237,14 @@ public sealed class LibraryIndex : IDisposable
             catch { }
         }
         _hasAuditScopeColumn = GetColumns(conn, "audit_events").Contains("scope");
+
+        // v1.3.2 #11：单次检索耗时（毫秒）——定位“哪个库慢”靠它，旧库补列后为 0（未记录）。
+        if (!GetColumns(conn, "audit_events").Contains("elapsed_ms"))
+        {
+            try { ExecuteNonQuery(conn, "ALTER TABLE audit_events ADD COLUMN elapsed_ms REAL NOT NULL DEFAULT 0;"); }
+            catch { }
+        }
+        _hasAuditElapsedColumn = GetColumns(conn, "audit_events").Contains("elapsed_ms");
 
         PruneOldAuditRecords(AppConstants.AuditRetainDays);
     }
@@ -1919,19 +1943,41 @@ public sealed class LibraryIndex : IDisposable
     /// <summary>同一知识库同一时刻最多 2 个检索在跑：慢查询排队，而不是把 CPU 打满、拖垮建索引与工作台（复审第十轮 D-3）。</summary>
     private readonly SemaphoreSlim _searchGate = new(2, 2);
 
+    /// <summary>检索字段口径（v1.3.2 #2）：「all」= 标题 + 路径 + 正文（原有语义，缺省）；「title」= 仅标题。</summary>
+    public const string SearchFieldAll = "all";
+    public const string SearchFieldTitle = "title";
+
+    /// <summary>把外部传入的 field 参数收敛成受支持的两个值（非法值一律回落 all）。</summary>
+    public static string NormalizeSearchField(string? field)
+        => string.Equals((field ?? "").Trim(), SearchFieldTitle, StringComparison.OrdinalIgnoreCase)
+            ? SearchFieldTitle
+            : SearchFieldAll;
+
     public (List<SearchHitDto> Results, bool FellBack) Search(
         string query,
         string dirFilter = "",
         int limit = 20,
         bool includeWithdrawn = false,
         string? extFilter = null,
-        bool strictAnd = false)
+        bool strictAnd = false,
+        string field = SearchFieldAll,
+        CancellationToken ct = default)
     {
         if (!CanReadDocuments) return ([], false);
-        _searchGate.Wait();
+        // v1.3.2 #11：请求断开 / 超时立刻释放并发槽并停止 SQLite 扫描。
+        // 原来 _searchGate.Wait() 不看取消令牌，一个 1.4 万篇大库上的慢查询会把整个工作台拖住。
         try
         {
-            return SearchCore(query, dirFilter, limit, includeWithdrawn, extFilter, strictAnd);
+            _searchGate.Wait(ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return ([], false);
+        }
+
+        try
+        {
+            return SearchCore(query, dirFilter, limit, includeWithdrawn, extFilter, strictAnd, field, ct);
         }
         finally
         {
@@ -1945,27 +1991,32 @@ public sealed class LibraryIndex : IDisposable
         int limit = 20,
         bool includeWithdrawn = false,
         string? extFilter = null,
-        bool strictAnd = false)
+        bool strictAnd = false,
+        string field = SearchFieldAll,
+        CancellationToken ct = default)
     {
         if (!CanReadDocuments) return ([], false);
         limit = Math.Clamp(limit, 1, AppConstants.MaxSearchLimit);
         var extension = (extFilter ?? "").Trim().TrimStart('.').ToLowerInvariant();
+        var fieldMode = NormalizeSearchField(field);
+        bool titleOnly = fieldMode == SearchFieldTitle;
         var parsed = ParseSearchQuery(query);
         if (parsed.IncludeTerms.Count == 0) return ([], false);
 
         var include = parsed.IncludeTerms.ToArray();
         var exclude = parsed.ExcludeTerms.ToArray();
+        // 仅标题模式下长/短词划分不变，但所有 SQL 只碰 documents.title（绝不扫 rel_path / content）
         var longTerms = include.Where(t => t.Length >= 3).ToArray();
         var shortTerms = include.Where(t => t.Length < 3).ToArray();
 
         if (longTerms.Length == 0)
         {
-            bool useCache = Profile.Mode == LibraryMode.SourceFolders;
-            var cacheKey = ((query ?? "").Trim(), dirFilter, limit, includeWithdrawn, extension, strictAnd, Interlocked.Read(ref _searchVersion));
-            if (useCache && _shortCache.TryGetValue(cacheKey, out var cached) && Environment.TickCount64 - cached.Tick < 120_000)
-                return (cached.Rows, cached.Fallback);
+            var cacheKey = ((query ?? "").Trim(), dirFilter, limit, includeWithdrawn, extension, strictAnd, fieldMode, Interlocked.Read(ref _searchVersion));
+            var mountedKey = (MountedFingerprint(), cacheKey.Item1, dirFilter, limit, includeWithdrawn, extension, strictAnd, fieldMode);
+            if (TryGetShortCache(cacheKey, mountedKey, out var cachedRows, out var cachedFallback))
+                return (cachedRows, cachedFallback);
 
-            var andRows = RunSubstringSearch(include, exclude, dirFilter, limit, useOr: false, includeWithdrawn, extension);
+            var andRows = RunSubstringSearch(include, exclude, dirFilter, limit, useOr: false, includeWithdrawn, extension, titleOnly, ct);
             (List<SearchHitDto> Rows, bool Fallback) res;
             if (andRows.Count > 0 || include.Length == 1 || strictAnd)
             {
@@ -1973,39 +2024,37 @@ public sealed class LibraryIndex : IDisposable
             }
             else
             {
-                res = (RunSubstringSearch(include, exclude, dirFilter, limit, useOr: true, includeWithdrawn, extension), true);
+                res = (RunSubstringSearch(include, exclude, dirFilter, limit, useOr: true, includeWithdrawn, extension, titleOnly, ct), true);
             }
 
-            if (useCache)
-            {
-                if (_shortCache.Count > 128) _shortCache.Clear();
-                _shortCache[cacheKey] = (res.Rows, res.Fallback, Environment.TickCount64);
-            }
+            StoreShortCache(cacheKey, mountedKey, res.Rows, res.Fallback);
             return res;
         }
 
         int candidateCap = Math.Max(limit * 6, 120);
         var collected = new Dictionary<string, (string Title, string Ext, double Score, string Content, bool Withdrawn, int TableCount)>(StringComparer.OrdinalIgnoreCase);
 
-        static string FtsPhrase(string term) => $"\"{term.Replace("\"", "\"\"")}\"";
+        string FtsPhrase(string term)
+            => titleOnly ? $"title : \"{term.Replace("\"", "\"\"")}\"" : $"\"{term.Replace("\"", "\"\"")}\"";
 
         // 1) FTS5 主索引精确 AND 查询（并叠加短词、路径和排除词 SQL 精确过滤）
         var matchAnd = string.Join(" AND ", longTerms.Select(FtsPhrase));
-        foreach (var row in RunFtsCandidateQuery(matchAnd, include, exclude, dirFilter, candidateCap, includeWithdrawn, extension))
+        foreach (var row in RunFtsCandidateQuery(matchAnd, include, exclude, dirFilter, candidateCap, includeWithdrawn, extension, titleOnly, ct))
             collected.TryAdd(row.RelPath, (row.Title, row.Ext, row.Score, row.Content, row.Withdrawn, row.TableCount));
 
         // 2) 若有长词出现在文件夹路径（rel_path，不在 FTS 正文表里）中且命中不足，补跑一次 FTS5 OR 候选 + 全词（含路径）AND 过滤
-        if (collected.Count < limit && longTerms.Length >= 2)
+        //    仅标题模式跳过：标题模式下路径不是检索字段。
+        if (!titleOnly && collected.Count < limit && longTerms.Length >= 2)
         {
             var matchOrForAnd = string.Join(" OR ", longTerms.Select(FtsPhrase));
-            foreach (var row in RunFtsCandidateQuery(matchOrForAnd, include, exclude, dirFilter, Math.Max(limit * 20, 400), includeWithdrawn, extension))
+            foreach (var row in RunFtsCandidateQuery(matchOrForAnd, include, exclude, dirFilter, Math.Max(limit * 20, 400), includeWithdrawn, extension, titleOnly, ct))
                 collected.TryAdd(row.RelPath, (row.Title, row.Ext, row.Score, row.Content, row.Withdrawn, row.TableCount));
         }
 
         // 3) 即使已有正文命中但未达到 limit，仍需补查“长词仅命中文件夹路径(rel_path)”的文档（例如单/多词仅在目录名出现时，确保与正文命中一并召回！）
-        if (collected.Count < limit)
+        if (!titleOnly && collected.Count < limit)
         {
-            foreach (var row in RunPathMatchedCandidateQuery(longTerms, include, exclude, dirFilter, limit, includeWithdrawn, extension))
+            foreach (var row in RunPathMatchedCandidateQuery(longTerms, include, exclude, dirFilter, limit, includeWithdrawn, extension, ct))
                 collected.TryAdd(row.RelPath, (row.Title, row.Ext, row.Score, row.Content, row.Withdrawn, row.TableCount));
         }
 
@@ -2021,19 +2070,20 @@ public sealed class LibraryIndex : IDisposable
         // 4) 仅在非精确模式（strictAnd == false）且全命中为空时，允许放宽为任一词 OR 匹配（仍严格应用 -排除词）
         var fallbackCollected = new Dictionary<string, (string Title, string Ext, double Score, string Content, bool Withdrawn, int TableCount)>(StringComparer.OrdinalIgnoreCase);
         var matchOr = string.Join(" OR ", longTerms.Select(FtsPhrase));
-        foreach (var row in RunFtsCandidateQuery(matchOr, [], exclude, dirFilter, candidateCap, includeWithdrawn, extension))
+        foreach (var row in RunFtsCandidateQuery(matchOr, [], exclude, dirFilter, candidateCap, includeWithdrawn, extension, titleOnly, ct))
             fallbackCollected.TryAdd(row.RelPath, (row.Title, row.Ext, row.Score, row.Content, row.Withdrawn, row.TableCount));
         // 第九轮 #7a：放宽成「任一词」后，长词只出现在文件夹路径里的文档（rel_path 不在 FTS 正文表里）也要进来——
         // 否则「丰城河道 火星术语」返回了含「火星术语」的文档，却漏掉了精确搜「丰城河道」能命中的目录命中
-        if (longTerms.Length > 0 && fallbackCollected.Count < limit)
+        // v1.3.2 #2：仅标题模式下不补路径命中（那是全文口径的行为，不能混进标题结果）。
+        if (!titleOnly && longTerms.Length > 0 && fallbackCollected.Count < limit)
         {
-            foreach (var row in RunPathMatchedCandidateQuery(longTerms, [], exclude, dirFilter, limit, includeWithdrawn, extension))
+            foreach (var row in RunPathMatchedCandidateQuery(longTerms, [], exclude, dirFilter, limit, includeWithdrawn, extension, ct))
                 fallbackCollected.TryAdd(row.RelPath, (row.Title, row.Ext, row.Score, row.Content, row.Withdrawn, row.TableCount));
         }
 
         if (shortTerms.Length > 0 && fallbackCollected.Count < limit)
         {
-            foreach (var hit in RunSubstringSearch(shortTerms, exclude, dirFilter, limit, useOr: true, includeWithdrawn, extension))
+            foreach (var hit in RunSubstringSearch(shortTerms, exclude, dirFilter, limit, useOr: true, includeWithdrawn, extension, titleOnly, ct))
                 fallbackCollected.TryAdd(hit.Path, (hit.Title, hit.Ext, hit.Score, hit.Snippet, hit.Withdrawn, hit.TableCount));
         }
 
@@ -2048,7 +2098,8 @@ public sealed class LibraryIndex : IDisposable
         string dirFilter,
         int limit,
         bool includeWithdrawn,
-        string extension)
+        string extension,
+        CancellationToken ct = default)
     {
         var outList = new List<FtsCandidateRow>();
         if (longTerms.Length == 0) return outList;
@@ -2103,7 +2154,7 @@ public sealed class LibraryIndex : IDisposable
             """;
         cmd.Parameters.AddWithValue("$limit", Math.Max(limit * 4, 80));
 
-        using var r = cmd.ExecuteReader();
+        using var r = ExecuteReaderCancellable(cmd, ct);
         while (r.Read())
         {
             var rawContent = r.IsDBNull(3) ? "" : r.GetString(3);
@@ -2130,7 +2181,9 @@ public sealed class LibraryIndex : IDisposable
         string dirFilter,
         int limit,
         bool includeWithdrawn,
-        string extension)
+        string extension,
+        bool titleOnly = false,
+        CancellationToken ct = default)
     {
         var outList = new List<FtsCandidateRow>();
         try
@@ -2147,13 +2200,13 @@ public sealed class LibraryIndex : IDisposable
             for (int i = 0; i < requiredAllTerms.Length; i++)
             {
                 var p = $"$req{i}";
-                sbWhere.Append($" AND (instr(lower(documents.title), lower({p})) > 0 OR instr(lower(documents.rel_path), lower({p})) > 0 OR instr(lower(documents.content), lower({p})) > 0)");
+                sbWhere.Append($" AND {TermMatchClause(p, titleOnly)}");
                 cmd.Parameters.AddWithValue(p, requiredAllTerms[i]);
             }
             for (int i = 0; i < excludeTerms.Length; i++)
             {
                 var p = $"$exc{i}";
-                sbWhere.Append($" AND NOT (instr(lower(documents.title), lower({p})) > 0 OR instr(lower(documents.rel_path), lower({p})) > 0 OR instr(lower(documents.content), lower({p})) > 0)");
+                sbWhere.Append($" AND NOT ({TermMatchClause(p, titleOnly)})");
                 cmd.Parameters.AddWithValue(p, excludeTerms[i]);
             }
 
@@ -2184,7 +2237,7 @@ public sealed class LibraryIndex : IDisposable
                 """;
             cmd.Parameters.AddWithValue("$limit", limit);
 
-            using var r = cmd.ExecuteReader();
+            using var r = ExecuteReaderCancellable(cmd, ct);
             while (r.Read())
             {
                 var rawContent = r.IsDBNull(4) ? "" : r.GetString(4);
@@ -2287,7 +2340,8 @@ public sealed class LibraryIndex : IDisposable
     /// <summary>
     /// 1~2 字短词及路径子串检索：支持标题/文件夹路径/正文混合命中、-排除词过滤，以及同段共现与标题密度加权排序
     /// </summary>
-    private List<SearchHitDto> RunSubstringSearch(string[] terms, string[] excludeTerms, string dirFilter, int limit, bool useOr, bool includeWithdrawn, string extension)
+    private List<SearchHitDto> RunSubstringSearch(string[] terms, string[] excludeTerms, string dirFilter, int limit, bool useOr, bool includeWithdrawn, string extension,
+        bool titleOnly = false, CancellationToken ct = default)
     {
         using var conn = OpenPrimaryConnection(readOnly: true);
         var cols = GetColumns(conn, "documents");
@@ -2299,7 +2353,7 @@ public sealed class LibraryIndex : IDisposable
         for (int i = 0; i < terms.Length; i++)
         {
             var p = $"$t{i}";
-            termClauses.Add($"(instr(lower(documents.title), lower({p})) > 0 OR instr(lower(documents.rel_path), lower({p})) > 0 OR instr(lower(documents.content), lower({p})) > 0)");
+            termClauses.Add(TermMatchClause(p, titleOnly));
             cmd.Parameters.AddWithValue(p, terms[i]);
         }
 
@@ -2307,7 +2361,7 @@ public sealed class LibraryIndex : IDisposable
         for (int i = 0; i < excludeTerms.Length; i++)
         {
             var p = $"$ex{i}";
-            where.Append($" AND NOT (instr(lower(documents.title), lower({p})) > 0 OR instr(lower(documents.rel_path), lower({p})) > 0 OR instr(lower(documents.content), lower({p})) > 0)");
+            where.Append($" AND NOT ({TermMatchClause(p, titleOnly)})");
             cmd.Parameters.AddWithValue(p, excludeTerms[i]);
         }
         if (!string.IsNullOrWhiteSpace(dirFilter))
@@ -2334,7 +2388,7 @@ public sealed class LibraryIndex : IDisposable
         cmd.Parameters.AddWithValue("$scanCap", Math.Max(limit * 8, 200));
 
         var scored = new List<SearchHitDto>();
-        using var r = cmd.ExecuteReader();
+        using var r = ExecuteReaderCancellable(cmd, ct);
         while (r.Read())
         {
             var rel = r.GetString(0);
@@ -2350,16 +2404,23 @@ public sealed class LibraryIndex : IDisposable
             {
                 if (title.Equals(term, StringComparison.OrdinalIgnoreCase)) relevance += 18.0;
                 else if (title.Contains(term, StringComparison.OrdinalIgnoreCase)) relevance += 10.0;
-                else if (rel.Contains(term, StringComparison.OrdinalIgnoreCase)) relevance += 5.0;
-                int bodyHits = CountOccurrencesBounded(raw, term, maxCount: 25);
-                relevance += Math.Log2(1 + bodyHits) * 2.5;
+                else if (!titleOnly && rel.Contains(term, StringComparison.OrdinalIgnoreCase)) relevance += 5.0;
+                if (!titleOnly)
+                {
+                    int bodyHits = CountOccurrencesBounded(raw, term, maxCount: 25);
+                    relevance += Math.Log2(1 + bodyHits) * 2.5;
+                }
             }
-            int maxCooccur = ComputeMaxWindowDistinctTerms(raw, terms, windowChars: 220);
-            if (maxCooccur >= 2) relevance += 4.5 * (maxCooccur - 1);
+            // v1.3.2 #2：仅标题模式下不拿正文算共现/摘要，避免把正文内容当成“标题命中”的依据。
+            var snippets = titleOnly ? [$"<<{title}>>"] : BuildMultiWindowSnippets(raw, terms);
+            if (!titleOnly)
+            {
+                int maxCooccur = ComputeMaxWindowDistinctTerms(raw, terms, windowChars: 220);
+                if (maxCooccur >= 2) relevance += 4.5 * (maxCooccur - 1);
+            }
 
             double bm25LikeScore = -Math.Round(Math.Max(1.0, relevance), 2);
-            var snippets = BuildMultiWindowSnippets(raw, terms);
-            scored.Add(new SearchHitDto(rel, title, ext, bm25LikeScore, string.Join(" … ", snippets), snippets, tc, withdrawn));
+            scored.Add(new SearchHitDto(rel, title, ext, bm25LikeScore, titleOnly ? title : string.Join(" … ", snippets), snippets, tc, withdrawn));
         }
 
         return scored
@@ -2373,6 +2434,28 @@ public sealed class LibraryIndex : IDisposable
         if (extension.Length == 0) return;
         where.Append(" AND ltrim(lower(documents.ext), '.') = $ext");
         cmd.Parameters.AddWithValue("$ext", extension);
+    }
+
+    /// <summary>
+    /// v1.3.2 #2：词命中条件（全文 / 仅标题两种口径）。
+    /// 仅标题模式只碰 documents.title——路径与正文绝不参与，否则“仅标题”就成了摆设。
+    /// </summary>
+    private static string TermMatchClause(string param, bool titleOnly)
+        => titleOnly
+            ? $"instr(lower(documents.title), lower({param})) > 0"
+            : $"(instr(lower(documents.title), lower({param})) > 0 OR instr(lower(documents.rel_path), lower({param})) > 0 OR instr(lower(documents.content), lower({param})) > 0)";
+
+    /// <summary>
+    /// v1.3.2 #11：带取消令牌的读取。请求超时 / 客户端断开时 <paramref name="ct"/> 取消 → cmd.Cancel()，
+    /// SQLite 扫描立即中止（以前要等整表扫完，一个 1.4 万篇大库能把整个工作台拖住）。
+    /// 取消时返回空读取器（已释放），由 <see cref="ExecuteReader"/> 抛出 OperationCanceledException 的上层处理。
+    /// </summary>
+    private static SqliteDataReader ExecuteReaderCancellable(SqliteCommand cmd, CancellationToken ct)
+    {
+        if (!ct.CanBeCanceled) return cmd.ExecuteReader();
+        ct.ThrowIfCancellationRequested();
+        using var reg = ct.Register(() => { try { cmd.Cancel(); } catch { } });
+        return cmd.ExecuteReader();
     }
 
     /// <summary>
@@ -2710,7 +2793,8 @@ public sealed class LibraryIndex : IDisposable
 
     // ---------------- 审计日志与资料缺口统计 ----------------
 
-    public void RecordAudit(string ip, string name, string api, int status, string query = "", string dir = "", int count = 0, bool fallback = false, string scope = "")
+    /// <param name="elapsedMs">v1.3.2 #11：单次请求耗时（毫秒，&lt;0 表示未测）。仅落审计供排查“哪个库慢”，不影响业务语义。</param>
+    public void RecordAudit(string ip, string name, string api, int status, string query = "", string dir = "", int count = 0, bool fallback = false, string scope = "", double elapsedMs = -1)
     {
         var now = DateTime.Now;
         var ts = now.ToString("yyyy-MM-dd HH:mm:ss");
@@ -2734,6 +2818,8 @@ public sealed class LibraryIndex : IDisposable
             }
             if (!string.IsNullOrEmpty(scope))
                 payload["scope"] = scope;
+            if (elapsedMs >= 0)
+                payload["elapsed_ms"] = Math.Round(elapsedMs, 1);
             var line = JsonSerializer.Serialize(payload) + "\n";
             var logDir = Path.GetDirectoryName(_accessLogPath)!;
             var dailyPath = Path.Combine(logDir, $"access_log-{now:yyyyMMdd}.jsonl");
@@ -2763,6 +2849,12 @@ public sealed class LibraryIndex : IDisposable
                 columns += ", scope";
                 values += ", $scp";
                 args.Add(("$scp", scope ?? ""));
+            }
+            if (_hasAuditElapsedColumn)
+            {
+                columns += ", elapsed_ms";
+                values += ", $ms";
+                args.Add(("$ms", elapsedMs >= 0 ? Math.Round(elapsedMs, 1) : 0));
             }
             ExecuteNonQuery(conn, $"INSERT INTO audit_events ({columns}) VALUES ({values})", [.. args]);
         }
@@ -2818,6 +2910,9 @@ public sealed class LibraryIndex : IDisposable
 
     /// <summary>audit_events 是否已具备 scope 列（老库需迁移后才写）</summary>
     private bool _hasAuditScopeColumn = true;
+
+    /// <summary>audit_events 是否已具备 elapsed_ms 列（v1.3.2 #11 老库迁移后才写）</summary>
+    private bool _hasAuditElapsedColumn = true;
 
     public AuditQueryResult QueryAudit(AuditQueryFilter filter)
     {
@@ -3359,6 +3454,83 @@ public sealed class LibraryIndex : IDisposable
     {
         Interlocked.Increment(ref _searchVersion);
         _shortCache.Clear();
+        _mountedShortCache.Clear();
+    }
+
+    /// <summary>
+    /// v1.3.2 #11：挂载源库指纹（mtime + 文件长度）。源库一变指纹就变，短词缓存自然失效；
+    /// 纯 Markdown 目录挂载没有 index.db → 空串（不参与挂载缓存）。
+    /// </summary>
+    private string MountedFingerprint()
+    {
+        if (Profile.Mode != LibraryMode.MountedIndex) return "";
+        var db = (Profile.MountedIndexDbPath ?? "").Trim();
+        if (string.IsNullOrEmpty(db)) return "markdown:" + Interlocked.Read(ref _mountedSourceVersion).ToString();
+        try
+        {
+            var fi = new FileInfo(db);
+            if (!fi.Exists) return "missing";
+            return $"{fi.LastWriteTimeUtc.Ticks}:{fi.Length}";
+        }
+        catch
+        {
+            return "unreadable";
+        }
+    }
+
+    /// <summary>
+    /// 短词缓存读取：自建库用进程内版本号（<see cref="InvalidateShortCache"/> 时清），
+    /// 挂载库另外用 (mtime, 长度) 指纹 + 30 s TTL（不再每次 1~2 字查询都全表扫 1.4 万篇正文）。
+    /// </summary>
+    private bool TryGetShortCache(
+        (string Query, string Dir, int Limit, bool Withdrawn, string Ext, bool StrictAnd, string Field, long Version) key,
+        (string Fingerprint, string Query, string Dir, int Limit, bool Withdrawn, string Ext, bool StrictAnd, string Field) mountedKey,
+        out List<SearchHitDto> rows,
+        out bool fallback)
+    {
+        rows = [];
+        fallback = false;
+        if (Profile.Mode == LibraryMode.SourceFolders)
+        {
+            if (_shortCache.TryGetValue(key, out var cached) && Environment.TickCount64 - cached.Tick < 120_000)
+            {
+                rows = cached.Rows;
+                fallback = cached.Fallback;
+                return true;
+            }
+            return false;
+        }
+
+        if (mountedKey.Fingerprint.Length == 0) return false;
+        if (!_mountedShortCache.TryGetValue(mountedKey, out var mc)) return false;
+        if (Environment.TickCount64 - mc.Tick >= MountedShortCacheTtlMs)
+        {
+            _mountedShortCache.TryRemove(mountedKey, out _);
+            return false;
+        }
+        rows = mc.Rows;
+        fallback = mc.Fallback;
+        return true;
+    }
+
+    private void StoreShortCache(
+        (string Query, string Dir, int Limit, bool Withdrawn, string Ext, bool StrictAnd, string Field, long Version) key,
+        (string Fingerprint, string Query, string Dir, int Limit, bool Withdrawn, string Ext, bool StrictAnd, string Field) mountedKey,
+        List<SearchHitDto> rows,
+        bool fallback)
+    {
+        var tick = Environment.TickCount64;
+        if (Profile.Mode == LibraryMode.SourceFolders)
+        {
+            if (_shortCache.Count > 128) _shortCache.Clear();
+            _shortCache[key] = (rows, fallback, tick);
+            return;
+        }
+        if (mountedKey.Fingerprint.Length == 0) return;
+        // 指纹已变 = 上一轮缓存的条目全是过期数据，整批丢掉（挂载库的短词请求本来就很少）。
+        foreach (var stale in _mountedShortCache.Keys.Where(k => !string.Equals(k.Fingerprint, mountedKey.Fingerprint, StringComparison.Ordinal)).ToList())
+            _mountedShortCache.TryRemove(stale, out _);
+        _mountedShortCache[mountedKey] = (rows, fallback, tick);
     }
 
 

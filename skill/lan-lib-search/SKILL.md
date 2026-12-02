@@ -1,6 +1,6 @@
 ---
 name: lan-lib-search
-description: 检索院内同事们共享的个人资料库（LanDocShare）。当用户要查/搜/找院里的资料、历年报告、方案、规程、批复，问"谁那儿有…""院里有没有…的资料"，或提到共享资料库、同事的资料库、规划院资料库、规划院同事资料库、规划院库、lan-lib-search 时使用（这里的"院"指规划院=本院）。典型说法："查一下院里有没有马斯京根的资料""找找玉田水库的批复""全院搜一下水安全规划""规划院资料库里有没有…""我以前做过XX吗"。返回命中片段与表格数据，**不提供原文全文**。不适用：查实时水情用 realtime-hydro-query；查水文数值用 hydro-data-query；查本地 md 库用 my-kb-search；查数智水院的规划成果/审查报告用 design-query。
+description: 检索院内同事们共享的个人资料库与**部门共享知识库**（LanDocShare）。当用户要查/搜/找院里的资料、历年报告、方案、规程、批复、审查意见，问"谁那儿有…""院里有没有…的资料""从部门共享知识库/部门知识库/共享库/知识库检索…"，或提到共享资料库、共享知识库、共享库、部门知识库、部门共享知识库、同事的资料库、规划院资料库、规划院同事资料库、规划院库、lan-lib-search 时使用（这里的"院"指规划院=本院）。典型说法："查一下院里有没有马斯京根的资料""找找玉田水库的批复""全院搜一下水安全规划""从部门共享知识库检索水安全""规划院资料库里有没有…""我以前做过XX吗""只看我自己的资料""只查同事的、别查我的"。检索范围用 `--scope`：all（默认，本人全部库+同事共享库）/ department（本人已共享的部门共享库+同事共享库，不含本机私库）/ self（只看自己）/ others（只看同事，严格排除我的）。返回命中片段与表格数据，**不提供原文全文**。不适用：查实时水情用 realtime-hydro-query；查水文数值用 hydro-data-query；查本地 md 库用 my-kb-search；查数智水院的规划成果/审查报告用 design-query。
 ---
 
 # 查院里的共享资料库（lan-lib-search）
@@ -16,14 +16,36 @@ python scripts/query.py search 马斯京根
 python scripts/query.py search "太湖水库 特征库容"        # 多个词必须加引号
 python scripts/query.py search 马斯京根 --scope self      # 只想看自己库里有没有
 python scripts/query.py search 马斯京根 --scope others    # 只想看同事库里有没有
+python scripts/query.py search 水安全 --scope department  # 从部门共享知识库检索（本人共享库+同事共享库，不含本机私库）
 python scripts/query.py search 玉田水库 --lib 陈鋆        # 用户点名「只查陈鋆的库」
 python scripts/query.py search 批复 --lib 徐小雪          # 一条命令一个人；要查几个人就各跑一条
 python scripts/query.py search 审查意见 --dir 2026年项目   # 只在自己库里按子目录过滤
+python scripts/query.py search 调度规程 --field title     # 仅匹配文档标题（不扫目录与正文）
+python scripts/query.py whoami                            # 打印当前 Skill 版本号（v3.2）
 
 # 第二步：只要数值/表格时才取表（一次一篇，用 doc_ref）
 python scripts/query.py tables --lib 张三 --doc 3f2a91c47d0e5b88
 python scripts/query.py tables --doc 3f2a91c47d0e5b88      # --lib 可省略：自动从本机最近一次搜索缓存反查所属库（缓存未命中才报错，提示显式传 --lib）
 ```
+
+## 自然语言 → `--scope` 映射（v3.2，务必按此选）
+
+| 用户怎么说 | 该用哪个 scope | 含义 |
+|---|---|---|
+| "从**部门共享知识库** / 部门知识库 / 共享库 / 共享知识库**检索**…" | `--scope department` | 本人**已共享**的部门共享库 + 同事共享库；**不含**本机仅自用私库。**绝不能用 `--scope others`** |
+| "从**知识库**检索" / 没说范围 | `--scope all`（默认） | 本人全部库（含本机私库）+ 同事共享库 |
+| "**只查我自己的**资料 / 我有没有…" | `--scope self` | 只查本机自己的库（私库也能查到），查询词绝不出本机 |
+| "**只查同事，排除我的库** / 别看我的" | `--scope others` | 只查同事共享库，严格排除 `is_self == true` |
+
+补充：`--field title` 是**匹配范围**（只匹配标题），与 `--scope`（查谁的库）互不冲突，可同时用。
+
+## 三个概念别混（同事问得最多的就是这条）
+
+- **部门共享知识库（部门知识库 / 共享知识库 / 共享库）**：本机上「设为部门共享」的库 + 同事那边同样共享出来的库。
+  这是**部门范围内互相可查**的部分，用 `--scope department`。它**不包含**本机「仅本机自用」的私库。
+- **我的知识库**：你自己的全部库（含仅本机自用的私库）。`--scope self`、`--scope all`、`--scope department` 都会包含
+  其中的「已共享」部分；只有 `--scope self` 会额外包含私库。
+- **知识库 / 我的资料库 / 本机知识库**：产品里对上述库的泛称。用户说「从知识库检索」按默认 `--scope all` 处理。
 
 脚本只用标准库（Python 3.8+ 直接跑），不需要 pip 装任何东西。
 
@@ -39,9 +61,15 @@ python scripts/query.py tables --doc 3f2a91c47d0e5b88      # --lib 可省略：�
 
 本机通道的好处：能查到自己「仅本机自用」的私有库（这些库从不向中心登记），并且执行检索的是**你自己的** LanDocShare，脱敏规则与你在界面里看到的完全一致。
 
-`--scope self` 在不同通道上的语义（v3.1 起）：
-- **本机通道**：只请求本机 `/api/search`，查询词**绝不**经联邦检索向同事库广播；带 `--lib` 时按 `lib=`/`owners=` 定向，不再全院查完再丢。
-- **纯 Skill（hub/legacy）**：没有本机库 → 提示「本机未检测到 LanDocShare 桌面端，--scope self 无本机库可查」并返回空结果。
+`--scope self` 在不同通道上的语义（v3.1 起）由 `--scope self` 改为描述整个 `--scope` 语义（v3.2 补 department）：
+
+- **本机通道**
+  - `all`（默认）：本机全部库（含仅本机自用）+ 同事共享库；
+  - `department`：本机**已共享**的部门共享库 + 同事共享库，**不含**本机仅自用私库；
+  - `self`：只请求本机 `/api/search`，查询词**绝不**经联邦检索向同事库广播；带 `--lib` 时按 `lib=`/`owners=` 定向，不再全院查完再丢。
+  - `others`：只查同事共享库，结果里严格排除 `isSelf` 行。
+- **纯 Skill（hub/legacy）**：没有本机库 → `self` 提示「本机未检测到 LanDocShare 桌面端，--scope self 无本机库可查」并返回空结果；
+  `department` / `all` 都代理查中心登记的全部部门共享库，并按服务端验真返回的 `is_self` 分组；`others` 严格排除，`is_self` 为真的行。
 - **本机装了但探活不通** → 直接报错「本机 LanDocShare 桌面端未运行，请先启动桌面端」（退出码非 0），不静默装作 0 条；不带 `--scope self` 的普通检索仍会自动回退 hub 通道。
 纯 Skill 通道的好处：不用装程序，中心代你去问同事库，**回给你的只有「库主人 + 纯文件名 + doc_ref」，中心绝不下发任何同事的内网 IP、端口或目录结构**。
 
@@ -62,7 +90,9 @@ python scripts/query.py bind --name 张三 --code 123456     # 6 位码向管理
 1. **查一次**：`query.py search "<关键词>"`。查询词 **2–4 个字/词、越具体越好**
    （"马斯京根"而不是"马斯京根洪水演算方法"）。不要先跑 `libs`——`search` 自己会处理通道。
    **自然语言 → 参数**：用户说「只查 XX 的库」「XX 那里有没有」→ 加 `--lib XX`（名字的一部分也行）；
-   「只看我自己有没有」→ `--scope self`；「别查我的、只看同事」→ `--scope others`。
+   「只看我自己有没有」→ `--scope self`；「别查我的、只看同事」→ `--scope others`；
+   「从部门共享知识库 / 部门知识库 / 共享库检索」→ `--scope department`（含本人已共享库 + 同事共享库，**绝不用 `--scope others`**）；
+   「从知识库检索」且没说范围 → 默认 `--scope all`；「只匹配标题」→ 加 `--field title`。
    「某几个人」= 每人一条命令。注意点名会让那个库主看到你的姓名和查询词，不确定时先用泛搜。
    **--lib 目标解析规则（v3.1 起）**：先精确匹配（与库主人姓名/库名/lib_key 完全相等，
    大小写不敏感），无精确命中再回退子串模糊匹配；模糊命中**多个**候选时报错并列出候选
@@ -86,7 +116,17 @@ python scripts/query.py bind --name 张三 --code 123456     # 6 位码向管理
 ## 只在排障时才用
 
 - `python scripts/query.py libs`：看**谁对你开放**、各多少篇、谁离线、走的是哪条通道。
-- `python scripts/query.py whoami`：确认脚本认到的姓名、通道、以及中心是否认出了你。
+- `python scripts/query.py whoami`：确认脚本认到的姓名、通道、**当前 Skill 版本号（v3.2）**，以及中心是否认出了你。
+  同事反馈「我这儿好像还是旧的」时，让他跑一次 whoami；显示 `lan-lib-search Skill v3.2` 才是更新过的。
+
+## 我的库 / 同事库怎么分（v3.2）
+
+纯 Skill（中心代理）通道下，「哪些是我的」由**中心按已验真身份**下发 `is_self` 判定，不使用客户端自报的名字：
+
+- `is_self: true` → 输出到 `=== 我的知识库 ===`（显示完整相对路径）。
+- `is_self: false` → 输出到 `=== 同事共享知识库 ===`（只显示库主人 + 纯文件名 + `doc_ref`）。
+- 老中心不下发 `is_self` → 全部按 `false` 处理（即全部当同事库看），不会把别人的库误算成你的。
+- `--scope others` 在客户端再过滤一次 `is_self == true` 的行，双保险。
 
 ## 隐私与安全（脚本已经做了，别绕过）
 
@@ -138,6 +178,14 @@ python scripts/query.py bind --name 张三 --code 123456     # 6 位码向管理
 - 不要遍历、不要扫库、不要猜路径：`/api/tables` 只对索引里的文档生效（同事库靠 `doc_ref` 精确命中）。
 
 ## 版本记录
+
+- **v3.2（v1.3.2 第三批，院内反馈 #2/#5）**：
+  ① `--scope` 新增 `department`：本机通道调 `/api/v2/federated/search?scope=department`（本人已共享库 + 同事共享库，
+     不含本机私库）；纯 Skill 通道按中心验真下发的 `is_self` 正确分入「我的知识库」/「同事共享知识库」，
+     `--scope others` 严格排除 `is_self == true`；
+  ② 新增 `--field all|title`：仅标题检索（本机通道透传 `field=title`，老节点由服务端主程序做标题二次过滤）；
+  ③ 新增 `SKILL_VERSION = "3.2"`，`whoami` 首行打印版本号，便于同事核对是否已更新；
+  ④ SKILL.md 补齐「部门共享知识库 / 部门知识库 / 共享库 / 共享知识库 / 知识库」等说法与 `--scope` 映射表。
 
 - **v3.1（2026-12 第三阶段 P3-1/P3-7）**：修复/增强 6 项——
   ① `tables --doc` 缺 `--lib` 时自动从本机最近搜索缓存 `last_search_refs.json` 反查所属库（未命中报错提示显式传 `--lib`）；

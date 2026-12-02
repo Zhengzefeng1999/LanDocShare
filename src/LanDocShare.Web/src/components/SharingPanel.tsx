@@ -13,7 +13,7 @@ import {
   ArrowDown,
   ArrowUp
 } from 'lucide-react';
-import { AdminDashboard, apiFetch, DiscoveredLib } from '../api';
+import { AdminDashboard, apiFetch, buildSharingSummary, DiscoveredLib } from '../api';
 import { OrgUsersPanel } from './OrgUsersPanel';
 
 interface Props {
@@ -39,9 +39,13 @@ export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, 
   useEffect(() => () => discAbortRef.current?.abort(), []);
 
   const cfg = dashboard.config;
-  const deptLibCount = dashboard.libraries.filter((x) => x.profile.enabled && x.profile.scope === 'Department').length;
-  const localLibCount = dashboard.libraries.filter((x) => x.profile.enabled && x.profile.scope === 'LocalOnly').length;
-  const hasDeptShared = !cfg.paused && deptLibCount > 0;
+  // v1.3.2 #10：左上角与这里必须用同一口径——统一走 buildSharingSummary，不再各自按 profile 数一遍。
+  const sharingView = buildSharingSummary(dashboard, false);
+  const deptLibCount = dashboard.sharingSummary?.deptSharedConfigured
+    ?? dashboard.libraries.filter((x) => x.profile.enabled && x.profile.scope === 'Department').length;
+  const localLibCount = dashboard.sharingSummary?.localOnlyCount
+    ?? dashboard.libraries.filter((x) => x.profile.enabled && x.profile.scope === 'LocalOnly').length;
+  const hasDeptShared = !cfg.paused && (dashboard.sharingSummary?.deptSharedActive ?? deptLibCount) > 0;
 
   // 口径修正（fail-closed）：本机「有效共享篇数」统一按 dashboard 逐库计算求和 ——
   // 暂停共享 / 库未启用 / 非 Department(LocalOnly) 一律记 0，绝不把私有库篇数混入对外口径。
@@ -230,9 +234,10 @@ export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, 
               ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/40 dark:text-blue-300'
               : 'bg-slate-100 text-slate-600 dark:bg-zinc-800 dark:text-zinc-300'
           }`}>
-            {cfg.paused
-              ? '对外共享已暂停（左上角可恢复）'
-              : `已开部门共享 ${deptLibCount} 个库 · 仅本机自用 ${localLibCount} 个库`}
+            {sharingView.summary}
+            {sharingView.extras.length > 0 && ` · ${sharingView.extras.join(' · ')}`}
+            {!hasDeptShared && cfg.paused && ' · 对外共享已暂停（对外 0 库）'}
+            {!hasDeptShared && !cfg.paused && sharingView.status !== '部门共享中' && ` · ${sharingView.detail}`}
           </span>
         </div>
       </div>

@@ -68,7 +68,23 @@ public sealed record FederatedSearchResponse(
     IReadOnlyList<FederatedHitDto> Results,
     IReadOnlyList<string> UnreachableLibraries,
     double ElapsedMs,
-    bool AnyFallback = false);
+    bool AnyFallback = false,
+    /// <summary>
+    /// v1.3.2 #2：本次检索的字段口径（all / title）。前端据此保持切换状态。
+    /// </summary>
+    string Field = "all",
+    /// <summary>
+    /// v1.3.2 #2：本次被按「全文」返回、但已被本机按标题二次过滤的旧版节点（现网仍有 v1.2.x）。
+    /// 前端拿它做一句温和提示，用户就知道这些库的标题命中是客户端补算的。
+    /// </summary>
+    IReadOnlyList<string>? TitleModeUnsupportedLibraries = null,
+    /// <summary>
+    /// v1.3.2 #11：本轮没在预算内回来的库（可「仅补查超时库」）。LibKey 已按调用者身份脱敏。
+    /// </summary>
+    IReadOnlyList<FederatedTimedOutTarget>? TimedOutTargets = null);
+
+/// <summary>v1.3.2 #11：一轮联合检索里超时的目标库，供「仅补查超时库」使用。</summary>
+public sealed record FederatedTimedOutTarget(string OwnerName, string LibName, string LibKey);
 
 /// <summary>
 /// 自适应库延迟簿：睡着/关机的同事库预算自动降到 600ms，不拖慢全院联合检索
@@ -77,12 +93,17 @@ public sealed class LatencyBook
 {
     private readonly ConcurrentDictionary<string, (double EwmaMs, int Timeouts, int ConnectFails, long LastFailUnix)> _stats = new();
 
-    /// <summary>没打过交道的库的首次预算。1.2.26 及以前是 1.2 s：现网有一个库对普通查询稳定要 0.9 s，卡在预算边缘。</summary>
-    public const double InitialMs = 2000;
+    /// <summary>
+    /// 没打过交道的库的首次预算。v1.3.2 #11 从 2000 ms 上调到 2500 ms：现网「偶发响应超时」的库实测
+    /// 冷启动首查要 1.8~2.3 s（含 FTS 首建缓存），2.0 s 卡在边缘，用户侧表现为「有时报未响应」。
+    /// </summary>
+    public const double InitialMs = 2500;
     /// <summary>预算上限（整体预算见 OverallSearchBudget）。</summary>
-    public const double MaxMs = 2500;
+    public const double MaxMs = 4000;
     /// <summary>「连都连不上」的库（进程没起/端口不通）的最小预算：快速跳过，不拖慢整次检索。</summary>
     public const double MinMs = 600;
+    /// <summary>健康库（有历史成功记录）的下限：实测值的 3 倍，但不低于 2000 ms。</summary>
+    public const double HealthyFloorMs = 2000;
     private const double ResetAfterSeconds = 600;
 
     /// <summary>
@@ -96,13 +117,13 @@ public sealed class LatencyBook
             return TimeSpan.FromMilliseconds(InitialMs);
 
         if (entry.EwmaMs > 0 && entry.LastFailUnix == 0)
-            return TimeSpan.FromMilliseconds(Math.Clamp(entry.EwmaMs * 3.0, 1000.0, MaxMs));
+            return TimeSpan.FromMilliseconds(Math.Clamp(entry.EwmaMs * 3.0, HealthyFloorMs, MaxMs));
 
         if (entry.LastFailUnix > 0)
         {
             if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() - entry.LastFailUnix >= ResetAfterSeconds)
                 return entry.EwmaMs > 0
-                    ? TimeSpan.FromMilliseconds(Math.Clamp(entry.EwmaMs * 3.0, 1000.0, MaxMs))
+                    ? TimeSpan.FromMilliseconds(Math.Clamp(entry.EwmaMs * 3.0, HealthyFloorMs, MaxMs))
                     : TimeSpan.FromMilliseconds(InitialMs);
             if (entry.ConnectFails > 0)
                 return TimeSpan.FromMilliseconds(Math.Max(MinMs, InitialMs / Math.Pow(2, entry.ConnectFails)));
@@ -308,7 +329,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
         {
             if (_peerHttp is null)
             {
-                _peerHttp = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(5),
+                // v1.3.2 #11：单库预算上限 4 s → 传输层要留足余量，否则超时分类会混上一层“非我方预算造成的取消”。
+                _peerHttp = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(8),
                     maxConnectionsPerServer: 32, allowAutoRedirect: false);
                 // 只能在「尚未发起任何请求」时设置：HttpClient 一旦发过请求，
                 // 再改 MaxResponseContentBufferSize 会抛 InvalidOperationException。
@@ -1140,10 +1162,18 @@ public sealed class DiscoveryAndFederationService : IDisposable
         bool strictAnd = false,
         CancellationToken ct = default,
         TimeSpan? overallBudget = null,   // 仅供测试缩短总预算；正式调用不传
-        bool pathIsolation = false)      // 第二批 P1-9：普通成员查同事库 → 路径/raw_path 只留纯文件名
+        bool pathIsolation = false,       // 第二批 P1-9：普通成员查同事库 → 路径/raw_path 只留纯文件名
+        string field = LibraryIndex.SearchFieldAll,          // v1.3.2 #2：all | title
+        IReadOnlyCollection<string>? retryTargets = null,    // v1.3.2 #11：「仅补查超时库」的目标
+        bool originalBroadcast = false)                      // v1.3.2 #11：原查询是泛搜 → 补查也不得按点名记审计
     {
         var sw = Stopwatch.StartNew();
+        var fieldMode = LibraryIndex.NormalizeSearchField(field);
+        bool titleOnly = fieldMode == LibraryIndex.SearchFieldTitle;
         var filters = filterLibKeys?.ToHashSet(StringComparer.OrdinalIgnoreCase) ?? [];
+        // v1.3.2 #11：补查目标（LibKey / 公开 LibKey / 库主姓名 均可）+ 强制只查目标。
+        var retrySet = retryTargets?.ToHashSet(StringComparer.OrdinalIgnoreCase) ?? [];
+        bool isRetry = retrySet.Count > 0;
         static string BaseOwner(string? raw)
         {
             var s = (raw ?? "").Trim();
@@ -1156,24 +1186,34 @@ public sealed class DiscoveryAndFederationService : IDisposable
             filters.Contains(PeerAuthService.MakePublicLibKey(l.Key)) ||
             filters.Contains(l.OwnerName) ||
             filters.Contains(BaseOwner(l.OwnerName));
+        bool MatchesRetry(DiscoveredLibraryDto l) =>
+            !isRetry ||
+            retrySet.Contains(l.Key) ||
+            retrySet.Contains(PeerAuthService.MakePublicLibKey(l.Key)) ||
+            retrySet.Contains(l.OwnerName) ||
+            retrySet.Contains(BaseOwner(l.OwnerName));
         var remoteLibraries = isOwner
             ? await GetAccessibleLibrariesAsync(includeSelf: false, ct)
             : TestLibraryOverride ?? [];
         // 有中心花名册时，未验签的 UDP 条目不作为检索目标（复审 E-2）
-        var targets = remoteLibraries.Where(l => l.Online && MatchesNode(l) && IsSearchTarget(l)).ToList();
+        var targets = remoteLibraries.Where(l => l.Online && MatchesNode(l) && MatchesRetry(l) && IsSearchTarget(l)).ToList();
 
         var cfg = _getConfig();
         var bag = new ConcurrentBag<(DiscoveredLibraryDto Lib, bool Ok, bool Fallback, string Error, List<FederatedHitDto> Hits)>();
-        var localLibraries = MatchesNode(currentNode) || filters.Contains("self")
+        // 未声明 title_mode_supported 的旧节点（被本机按标题二次过滤过的）
+        var titleFallbackLibs = new ConcurrentBag<string>();
+        var localLibraries = (MatchesNode(currentNode) || filters.Contains("self"))
             ? readableLibraries
             : readableLibraries.Where(l => filters.Contains(l.Profile.Id) || filters.Contains(l.Profile.Name)).ToList();
+        // 补查轮只重查超时到的远端库，不重跑本机库（本机结果首轮已经拿到了）。
+        if (isRetry) localLibraries = [];
         if (localLibraries.Count > 0)
         {
             var showPrefix = readableLibraries.Count > 1;
             bool localFallback = false;
             var rows = localLibraries.SelectMany(l =>
             {
-                var r = l.Index.Search(query, "", perLibLimit, isOwner, extFilter, strictAnd: strictAnd);
+                var r = l.Index.Search(query, "", perLibLimit, isOwner, extFilter, strictAnd: strictAnd, field: fieldMode, ct: ct);
                 if (r.FellBack) localFallback = true;
                 return r.Results.Select(hit => (l.Profile, l.Index, Hit: hit));
             }).OrderBy(x => x.Hit.Score).Take(perLibLimit).ToList();
@@ -1208,7 +1248,12 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 // 向目标库 /api/search 传 &lib=<目标库能解析的选择器>（库主姓名；lib_key 目标库无法反解），
                 // 目标库据此按「点名我的库」落审计；泛搜（filters 空）不传，保持广播语义。
                 string libSelectorParam = filters.Count > 0 ? BaseOwner(lib.OwnerName) : "";
-                var pathAndQuery = $"/api/search?q={Uri.EscapeDataString(query)}&limit={perLibLimit}&name={Uri.EscapeDataString(cfg.OwnerName ?? "")}&ext={Uri.EscapeDataString(extFilter ?? "")}{strictParam}" +
+                // v1.3.2 #11：「仅补查超时库」时，若原查询是泛搜（filters 为空），补查也绝不得变成点名查询——
+                // 否则库主审计里会把一次泛搜补查记成「有人点名只搜我的库」，隐私口径就错了。
+                if (isRetry && originalBroadcast) libSelectorParam = "";
+                // v1.3.2 #2：向下游远端库透传 field=title（旧节点忽略未知参数，行为等价于全文 → 由本机二次过滤）。
+                var fieldParam = titleOnly ? "&field=title" : "";
+                var pathAndQuery = $"/api/search?q={Uri.EscapeDataString(query)}&limit={perLibLimit}&name={Uri.EscapeDataString(cfg.OwnerName ?? "")}&ext={Uri.EscapeDataString(extFilter ?? "")}{strictParam}{fieldParam}" +
                                    (libSelectorParam.Length == 0 ? "" : $"&lib={Uri.EscapeDataString(libSelectorParam)}");
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
                 timeoutCts.CancelAfter(_latency.GetTimeoutFor(lib.Url));
@@ -1242,6 +1287,12 @@ public sealed class DiscoveryAndFederationService : IDisposable
                         bag.Add((lib, true, false, "", []));
                         return;
                     }
+
+                    // v1.3.2 #2【新老节点混跑】现网仍有 v1.2.x 节点：它们不认识 field=title，会按全文返回。
+                    // 此时必须由本机按标题二次过滤，绝不能把纯正文命中的文档当作「标题命中」混进结果。
+                    bool remoteDeclaresTitle = doc.RootElement.TryGetProperty("title_mode_supported", out var tmsP) && tmsP.ValueKind == JsonValueKind.True;
+                    bool needClientTitleFilter = titleOnly && !remoteDeclaresTitle;
+                    if (needClientTitleFilter) titleFallbackLibs.Add($"{lib.OwnerName}（{lib.LibName}）");
 
                     var list = new List<FederatedHitDto>();
                     if (doc.RootElement.TryGetProperty("results", out var resArr) && resArr.ValueKind == JsonValueKind.Array)
@@ -1278,6 +1329,9 @@ public sealed class DiscoveryAndFederationService : IDisposable
                                 if (parsedTerms.ExcludeTerms.Any(ex => mergedText.Contains(ex, StringComparison.OrdinalIgnoreCase)))
                                     continue;
                             }
+                            // v1.3.2 #2：旧节点没实现仅标题 → 本机按 include/exclude 词校验 title（只看标题，不看路径/正文）。
+                            if (needClientTitleFilter && !TitleSatisfiesQuery(title, parsedTerms))
+                                continue;
                             int tableCount = row.TryGetProperty("table_count", out var tcP) && tcP.TryGetInt32(out var tcv) ? tcv : -1;
 
                             list.Add(new FederatedHitDto(
@@ -1314,10 +1368,18 @@ public sealed class DiscoveryAndFederationService : IDisposable
                         bag.Add((lib, false, false, "总时间预算用完，未等到结果", []));
                         return;
                     }
+                    // v1.3.2 #11：修正取消归类——只有「确实是本库的超时令牌自己触发的」才算「响应超时」。
+                    // 以前任何 OperationCanceledException 都归成「响应超时」（包括传输层 HttpClient 自己的超时、
+                    // 清理阶段的取消），事后看日志根本分不清到底是谁慢。
+                    bool ownTimeout = ex is OperationCanceledException &&
+                                      timeoutCts.IsCancellationRequested &&
+                                      !overallCts.IsCancellationRequested &&
+                                      !ct.IsCancellationRequested;
                     bool connectFailed = ex is HttpRequestException;
                     _latency.Record(lib.Url, itemSw.Elapsed.TotalMilliseconds, ok: false, connectFailed);
-                    bag.Add((lib, false, false, DescribeRemoteFailure(null, ex), []));
-                    NoteRemoteError($"search {lib.OwnerName} {lib.Url} → {(ex is OperationCanceledException ? "timeout/cancel" : ex.GetType().Name + ": " + ex.Message)}");
+                    bag.Add((lib, false, false,
+                        ownTimeout ? "响应超时" : DescribeRemoteFailure(null, ex), []));
+                    NoteRemoteError($"search {lib.OwnerName} {lib.Url} → {(ownTimeout ? "own-timeout" : ex is OperationCanceledException ? "cancel(other)" : ex.GetType().Name + ": " + ex.Message)}");
                 }
             });
         var allHits = bag.Where(x => x.Ok).SelectMany(x => x.Hits)
@@ -1370,6 +1432,20 @@ public sealed class DiscoveryAndFederationService : IDisposable
 
         var unreachable = bag.Where(x => !x.Ok).Select(x => $"{x.Lib.OwnerName}（{x.Error}）").ToList();
         bool anyFallback = bag.Any(x => x.Ok && x.Fallback);
+        // v1.3.2 #11：「仅补查超时库」的目标清单——只列真正因单库预算/未响应而失败的库，
+        // 用户主动拒绝（401/403）、返回内容无法解析的不算「超时」，补查也不会变好。
+        // LibKey 一律用公开脱敏形式：非管理员同样不得通过它推出同事内网 IP。
+        var timedOut = bag
+            .Where(x => !x.Ok && !string.IsNullOrWhiteSpace(x.Error))
+            .Where(x => x.Error.Contains("超时", StringComparison.Ordinal) || x.Error.Contains("未响应", StringComparison.Ordinal))
+            .Select(x => new FederatedTimedOutTarget(
+                x.Lib.OwnerName ?? "",
+                x.Lib.LibName ?? "",
+                PeerAuthService.MakePublicLibKey(x.Lib.Key)))
+            .GroupBy(x => x.LibKey, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.First())
+            .ToList();
+        var titleUnsupported = titleFallbackLibs.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         sw.Stop();
         return new FederatedSearchResponse(
             query,
@@ -1378,7 +1454,24 @@ public sealed class DiscoveryAndFederationService : IDisposable
             deduped.Take(take).ToList(),
             unreachable,
             Math.Round(sw.Elapsed.TotalMilliseconds, 1),
-            anyFallback);
+            anyFallback,
+            fieldMode,
+            titleUnsupported,
+            timedOut);
+    }
+
+    /// <summary>
+    /// v1.3.2 #2：老节点不认 field=title 时，由本机按标题二次校验。
+    /// 语义与库端一致：require 词须全部出现在 title 中（忽略大小写），exclude 词一律不得出现。
+    /// 只看 title——绝不把路径或正文当成「标题命中」。
+    /// </summary>
+    public static bool TitleSatisfiesQuery(string? title, LibraryIndex.ParsedSearchQuery terms)
+    {
+        var t = title ?? "";
+        if (terms.ExcludeTerms.Any(ex => !string.IsNullOrEmpty(ex) && t.Contains(ex, StringComparison.OrdinalIgnoreCase)))
+            return false;
+        if (terms.IncludeTerms.Count == 0) return false;
+        return terms.IncludeTerms.All(inc => !string.IsNullOrEmpty(inc) && t.Contains(inc, StringComparison.OrdinalIgnoreCase));
     }
 
     private static double GetBestScore(IEnumerable<double> scores) => scores.Where(x => x < 0).DefaultIfEmpty(-1).Min();
@@ -1443,8 +1536,12 @@ public sealed class DiscoveryAndFederationService : IDisposable
         return "未响应";
     }
 
-    /// <summary>一次联合检索的总预算（含全部目标）；超过的目标按「未响应」处理。单库预算上限 2.5 s（见 LatencyBook），总预算留一点余量。</summary>
-    public static readonly TimeSpan OverallSearchBudget = TimeSpan.FromSeconds(4);
+    /// <summary>
+    /// v1.3.2 #11：单库预算上限 4 s（见 LatencyBook.MaxMs），整体预算 6 s——两者必须配套，
+    /// 否则总预算先到点时所有慢库都会被记成「总预算用完」，用户看到的仍是一片未响应。
+    /// 对端 HttpClient 超时 8 s 再给一层余量（见 GetPeerHttp）。
+    /// </summary>
+    public static readonly TimeSpan OverallSearchBudget = TimeSpan.FromSeconds(6);
 
     private static double NormalizeScore(double score, double bestScore) => Math.Round(score < 0 ? Math.Clamp(score / bestScore, 0.05, 1.0) : 0.5, 4);
 

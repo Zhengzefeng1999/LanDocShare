@@ -28,6 +28,44 @@ interface Props {
   initialLibFilter?: string;
   initialOwnerFilter?: string;
   onNotify?: (msg: string) => void;
+  /**
+   * v1.3.2 #2：工作台会话级搜索态（由 App.tsx 持有）。
+   * 存在即表示本次工作台会话已检索过；切页回来时用它恢复条件、结果与滚动位置。
+   */
+  session?: SearchWorkspaceSession;
+  onSessionChange?: (session: SearchWorkspaceSession) => void;
+  /** 跳转参数被消费后的回落（App.tsx 清掉 jumpOwnerFilter，避免下次切页又覆盖筛选） */
+  onJumpConsumed?: () => void;
+}
+
+/** v1.3.2 #2：切页保活所需的会话态（条件 + 最近一次已完成结果 + 滚动位置）。 */
+export interface SearchWorkspaceSession {
+  mode: 'federated' | 'local';
+  query: string;
+  extFilter: string;
+  strictAnd: boolean;
+  field: 'all' | 'title';
+  selectedOwners: string[];
+  scrollTop: number;
+  fedHits?: FederatedHit[];
+  fedMeta?: FedMeta | null;
+  localRows?: LocalFileRow[];
+  localLabel?: string;
+  curDir?: string;
+  savedAt: number;
+}
+
+export interface FedMeta {
+  queried: number;
+  answered: number;
+  elapsedMs: number;
+  unreachable: string[];
+  anyFallback?: boolean;
+  strictUsed?: boolean;
+  /** v1.3.2 #2：旧版节点被本机按标题二次过滤的名单 */
+  titleModeUnsupported?: string[];
+  /** v1.3.2 #11：本轮超时的库（可一键补查） */
+  timedOutTargets?: { ownerName: string; libName: string; libKey: string }[];
 }
 
 interface OwnerGroup {
@@ -118,13 +156,18 @@ export const SearchWorkspace: React.FC<Props> = ({
   initialLibFilter,
   initialOwnerFilter,
   onNotify,
+  session,
+  onSessionChange,
+  onJumpConsumed,
 }) => {
-  const [mode, setMode] = useState<'federated' | 'local'>(isOwnerWorkbench ? 'federated' : 'local');
-  const [query, setQuery] = useState('');
-  const [extFilter, setExtFilter] = useState('');
-  const [strictAnd, setStrictAnd] = useState(true);
+  const [mode, setMode] = useState<'federated' | 'local'>(session?.mode ?? (isOwnerWorkbench ? 'federated' : 'local'));
+  const [query, setQuery] = useState(session?.query ?? '');
+  const [extFilter, setExtFilter] = useState(session?.extFilter ?? '');
+  const [strictAnd, setStrictAnd] = useState(session?.strictAnd ?? true);
+  // v1.3.2 #2：全文 / 仅标题（默认全文，保持老行为）
+  const [searchField, setSearchField] = useState<'all' | 'title'>(session?.field ?? 'all');
   const [selectedOwners, setSelectedOwners] = useState<string[]>(
-    initialOwnerFilter ? [initialOwnerFilter] : initialLibFilter ? [initialLibFilter] : []
+    session?.selectedOwners ?? (initialOwnerFilter ? [initialOwnerFilter] : initialLibFilter ? [initialLibFilter] : [])
   );
   const [ownerPickerOpen, setOwnerPickerOpen] = useState(false);
   const [ownerSearch, setOwnerSearch] = useState('');
@@ -136,16 +179,31 @@ export const SearchWorkspace: React.FC<Props> = ({
 
   // Federated state
   const [fedLoading, setFedLoading] = useState(false);
-  const [fedHits, setFedHits] = useState<FederatedHit[]>([]);
-  const [fedMeta, setFedMeta] = useState<{ queried: number; answered: number; elapsedMs: number; unreachable: string[]; anyFallback?: boolean; strictUsed?: boolean } | null>(null);
+  const [fedHits, setFedHits] = useState<FederatedHit[]>(session?.fedHits ?? []);
+  const [fedMeta, setFedMeta] = useState<FedMeta | null>(session?.fedMeta ?? null);
+  // v1.3.2 #11：「仅补查超时库」正在跑（与首轮 loading 分开，避免把已有结果遮掉）
+  const [retryingTimedOut, setRetryingTimedOut] = useState(false);
+  /** 已补查过的库（每库至多补一次） */
+  const retriedRef = useRef<Set<string>>(new Set());
 
   // Local browse/search state
-  const [curDir, setCurDir] = useState('');
+  const [curDir, setCurDir] = useState(session?.curDir ?? '');
   const [treeNodes, setTreeNodes] = useState<{ name: string; count: number; path: string }[]>([]);
   const [subDirs, setSubDirs] = useState<{ name: string; count: number; path: string }[]>([]);
-  const [localRows, setLocalRows] = useState<LocalFileRow[]>([]);
-  const [localLabel, setLocalLabel] = useState('最近收录');
+  const [localRows, setLocalRows] = useState<LocalFileRow[]>(session?.localRows ?? []);
+  const [localLabel, setLocalLabel] = useState(session?.localLabel ?? '最近收录');
   const [localBusy, setLocalBusy] = useState(false);
+  const scrollRestoredRef = useRef(false);
+  /**
+   * v1.3.2 #2：当前滚动位置的真值。
+   * 不能直接读 window.scrollY——挂载瞬间它必然是 0，任何一次写会话都会把切页前保存的位置抹成 0
+   *（实测过：滚到 1400 切走再切回来就永远回到顶部）。这里用 ref 记录，由滚动事件维护，
+   * 初始值取会话里保存的位置，只有在「滚动恢复完成」之后才允许被滚动事件更新。
+   */
+  const scrollPosRef = useRef(session?.scrollTop ?? 0);
+  const scrollRestoreDoneRef = useRef(false);
+  /** 卸载时用的「最后状态 → 会话」提交函数（由下面的渲染体每轮刷新） */
+  const commitSessionRef = useRef<((scrollTop: number) => void) | null>(null);
 
   // Drawer state
   const [drawer, setDrawer] = useState<{
@@ -173,6 +231,8 @@ export const SearchWorkspace: React.FC<Props> = ({
     return () => {
       localAbortRef.current?.abort();
       fedAbortRef.current?.abort();
+      // v1.3.2 #2：切页卸载时把最后的滚动位置交给工作台会话（否则回来只能落回顶部）。
+      commitSessionRef.current?.(scrollPosRef.current);
     };
   }, []);
 
@@ -182,7 +242,8 @@ export const SearchWorkspace: React.FC<Props> = ({
         const libs = res.libraries || [];
         setAccessibleLibs(isOwnerWorkbench ? libs.filter((lib) => !lib.directOnly) : libs.filter((lib) => lib.directOnly));
         setDirectoryUrl(directHttpUrl(res.directoryUrl));
-        if (isOwnerWorkbench && libs.length <= 1 && !initialLibFilter && !initialOwnerFilter) {
+        // v1.3.2 #2：有会话态时尊重用户上次选的工作模式（否则切页回来会被默默踢回“本机知识库”）
+        if (isOwnerWorkbench && libs.length <= 1 && !initialLibFilter && !initialOwnerFilter && !session) {
           setMode('local');
         }
       })
@@ -200,11 +261,96 @@ export const SearchWorkspace: React.FC<Props> = ({
   }, []);
 
   useEffect(() => {
+    // v1.3.2 #2：仅当 App 明确下发了跳转参数（从共享页点某位同事）才覆盖筛选，并立即消费掉；
+    // 普通切页（参数为空）绝不能把已恢复的会话筛选重置成空。
     const initTarget = initialOwnerFilter || initialLibFilter;
-    setSelectedOwners(initTarget ? [initTarget] : []);
-    if (initTarget && isOwnerWorkbench) setMode('federated');
+    if (initTarget) {
+      setSelectedOwners([initTarget]);
+      if (isOwnerWorkbench) setMode('federated');
+      onJumpConsumed?.();
+    }
     refreshAccessibleLibs();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialLibFilter, initialOwnerFilter, isOwnerWorkbench]);
+
+  // v1.3.2 #2：把条件 + 最近一次已完成结果 + 滚动位置写给 App（工作台会话级）。
+  // 只写「已完成」的结果（loading 中不写），避免把半成品带回下次挂载。
+  const pushSession = () => {
+    if (!onSessionChange) return;
+    onSessionChange({
+      mode,
+      query,
+      extFilter,
+      strictAnd,
+      field: searchField,
+      selectedOwners,
+      // 用 ref 而不是 window.scrollY：挂载后 / 恢复前读到的是 0，会把保存的位置抹掉
+      scrollTop: scrollPosRef.current,
+      fedHits,
+      fedMeta,
+      localRows,
+      localLabel,
+      curDir,
+      savedAt: Date.now(),
+    });
+  };
+
+  useEffect(() => {
+    if (fedLoading || localBusy) return;
+    pushSession();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, query, extFilter, strictAnd, searchField, selectedOwners, fedHits, fedMeta, localRows, localLabel, curDir, fedLoading, localBusy]);
+
+  // 每轮渲染都把「用最新 state 组会话」的函数喂给卸载 effect，保证切页时带走的是最后一屏的状态。
+  commitSessionRef.current = (scrollTop: number) => {
+    if (!onSessionChange) return;
+    onSessionChange({
+      mode,
+      query,
+      extFilter,
+      strictAnd,
+      field: searchField,
+      selectedOwners,
+      scrollTop,
+      fedHits,
+      fedMeta,
+      localRows,
+      localLabel,
+      curDir,
+      savedAt: Date.now(),
+    });
+  };
+
+  // 恢复滚动位置：只在首次挂载且带会话时做一次，之后用户自己滑（不再抢滚动条）。
+  // 必须「等结果真的渲染出来」再滚：挂载瞬间列表还是空的，页面不够高，scrollTo 会被静默截断到 0。
+  useEffect(() => {
+    if (scrollRestoredRef.current) return;
+    scrollRestoredRef.current = true;
+    const top = session?.scrollTop ?? 0;
+    if (top <= 0) { scrollRestoreDoneRef.current = true; return; }
+    let frames = 0;
+    const tryScroll = () => {
+      frames += 1;
+      const max = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+      if (max >= top || frames >= 60) {
+        window.scrollTo({ top: Math.min(top, max), behavior: 'auto' });
+        scrollRestoreDoneRef.current = true;
+        return;
+      }
+      requestAnimationFrame(tryScroll);
+    };
+    requestAnimationFrame(tryScroll);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 滚动位置追踪：恢复完成后才接管，用户后续滚动实时更新到 ref，切页时由卸载 effect 带走。
+  useEffect(() => {
+    const onScroll = () => {
+      if (scrollRestoreDoneRef.current) scrollPosRef.current = window.scrollY;
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
 
   const ownerGroups: OwnerGroup[] = React.useMemo(() => {
     const map = new Map<string, OwnerGroup>();
@@ -257,8 +403,11 @@ export const SearchWorkspace: React.FC<Props> = ({
 
   useEffect(() => {
     if (mode === 'local') {
+      // v1.3.2 #2：切页回来恢复会话时，直接复用上次的结果（不要再白跑一次 /api/recent 把筛选结果盖掉）
+      if (session?.localRows && session.localRows.length > 0) return;
       loadLocalDir(curDir);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode]);
 
   const loadLocalDir = async (dir: string) => {
@@ -312,6 +461,9 @@ export const SearchWorkspace: React.FC<Props> = ({
       return;
     }
     const useStrict = overrideStrict ?? strictAnd;
+    // 新一轮查询：上一轮的超时库补查记录作废（否则“每库至多补一次”会误伤新查询）
+    retriedRef.current = new Set();
+    setRetryingTimedOut(false);
 
     if (mode === 'federated') {
       fedAbortRef.current?.abort();
@@ -322,6 +474,7 @@ export const SearchWorkspace: React.FC<Props> = ({
       setFedLoading(true);
       try {
         const ownersParam = selectedOwners.join(',');
+        const fieldParam = searchField === 'title' ? '&field=title' : '';
         const res = await apiFetch<{
           librariesQueried: number;
           librariesAnswered: number;
@@ -329,8 +482,10 @@ export const SearchWorkspace: React.FC<Props> = ({
           unreachableLibraries: string[];
           elapsedMs: number;
           anyFallback?: boolean;
+          titleModeUnsupportedLibraries?: string[];
+          timedOutTargets?: { ownerName: string; libName: string; libKey: string }[];
         }>(
-          `/api/v2/federated/search?q=${encodeURIComponent(q)}&owners=${encodeURIComponent(ownersParam)}&ext=${encodeURIComponent(extFilter)}&strict=${useStrict ? '1' : '0'}`,
+          `/api/v2/federated/search?q=${encodeURIComponent(q)}&owners=${encodeURIComponent(ownersParam)}&ext=${encodeURIComponent(extFilter)}&strict=${useStrict ? '1' : '0'}${fieldParam}`,
           { signal: controller.signal }
         );
         if (seq !== fedSeqRef.current || controller.signal.aborted) return;
@@ -342,6 +497,8 @@ export const SearchWorkspace: React.FC<Props> = ({
           unreachable: res.unreachableLibraries || [],
           anyFallback: !!res.anyFallback,
           strictUsed: useStrict,
+          titleModeUnsupported: res.titleModeUnsupportedLibraries || [],
+          timedOutTargets: res.timedOutTargets || [],
         });
       } catch (err: any) {
         if (!controller.signal.aborted && seq === fedSeqRef.current) {
@@ -365,6 +522,7 @@ export const SearchWorkspace: React.FC<Props> = ({
           limit: '30',
           strict: useStrict ? '1' : '0',
         });
+        if (searchField === 'title') params.set('field', 'title');
         const res = await apiFetch<{ count: number; fallback: boolean; results: LocalFileRow[] }>(
           `/api/search?${params}`,
           { signal: controller.signal }
@@ -374,7 +532,7 @@ export const SearchWorkspace: React.FC<Props> = ({
         setSubDirs([]);
         setLocalRows(results);
         setLocalLabel(
-          `“${q}” 显示 ${results.length} 篇${res.fallback ? '（已放宽为任一词匹配）' : useStrict ? '（精确全部命中）' : ''}`
+          `“${q}” 显示 ${results.length} 篇${res.fallback ? '（已放宽为任一词匹配）' : useStrict ? '（精确全部命中）' : ''}${searchField === 'title' ? '（仅标题）' : ''}`
         );
       } catch (err: any) {
         if (!controller.signal.aborted && seq === localSeqRef.current) {
@@ -383,6 +541,69 @@ export const SearchWorkspace: React.FC<Props> = ({
       } finally {
         if (seq === localSeqRef.current) setLocalBusy(false);
       }
+    }
+  };
+
+  /**
+   * v1.3.2 #11：「仅补查超时库」——只重查本轮超时的库（每库至多补一次），
+   * 结果与首轮去重合并并更新应答计数。原查询是泛搜时保持泛搜语义（不传 owners、不落点名审计）。
+   */
+  const retryTimedOutLibraries = async () => {
+    const targets = fedMeta?.timedOutTargets ?? [];
+    const q = query.trim();
+    if (!q || targets.length === 0 || retryingTimedOut) return;
+    const pending = targets.filter((t) => !retriedRef.current.has((t.libKey || '').toLowerCase()));
+    if (pending.length === 0) {
+      onNotify?.('本轮超时的库都已经补查过了');
+      return;
+    }
+    const seq = fedSeqRef.current;
+    setRetryingTimedOut(true);
+    try {
+      const params = new URLSearchParams({
+        q,
+        strict: strictAnd ? '1' : '0',
+        retryTimedOut: '1',
+        retryTargets: pending.map((t) => t.libKey).filter(Boolean).join(','),
+        originalBroadcast: selectedOwners.length === 0 ? '1' : '0',
+      });
+      if (extFilter) params.set('ext', extFilter);
+      if (searchField === 'title') params.set('field', 'title');
+      const res = await apiFetch<{
+        results: FederatedHit[];
+        librariesQueried: number;
+        librariesAnswered: number;
+        unreachableLibraries?: string[];
+        timedOutTargets?: { ownerName: string; libName: string; libKey: string }[];
+      }>(`/api/v2/federated/search?${params}`);
+      if (seq !== fedSeqRef.current) return; // 期间发起了新查询 → 丢弃本次补查
+      for (const t of pending) retriedRef.current.add((t.libKey || '').toLowerCase());
+      const keyOf = (h: FederatedHit) => `${h.libKey}|${h.docRef || h.path}`;
+      setFedHits((prev) => {
+        const seen = new Set(prev.map(keyOf));
+        const merged = [...prev];
+        for (const hit of res.results || []) {
+          if (!seen.has(keyOf(hit))) {
+            seen.add(keyOf(hit));
+            merged.push(hit);
+          }
+        }
+        return merged;
+      });
+      const stillPending = (res.timedOutTargets ?? []).filter(
+        (t) => !retriedRef.current.has((t.libKey || '').toLowerCase())
+      );
+      setFedMeta((prev) => prev ? {
+        ...prev,
+        answered: prev.answered + (res.librariesAnswered || 0),
+        unreachable: Array.from(new Set([...(prev.unreachable || []), ...(res.unreachableLibraries || [])])),
+        timedOutTargets: stillPending,
+      } : prev);
+      onNotify?.(`已补查 ${pending.length} 个超时库，新增 ${res.results?.length ?? 0} 条结果`);
+    } catch (err: any) {
+      onNotify?.(err.message || '补查超时库失败');
+    } finally {
+      setRetryingTimedOut(false);
     }
   };
 
@@ -487,6 +708,39 @@ export const SearchWorkspace: React.FC<Props> = ({
               />
               精确匹配
             </label>
+            {/* v1.3.2 #2（反馈）：全文 / 仅标题——仅标题只看文档标题，不扫目录与正文 */}
+            <div
+              className="inline-flex rounded-lg border border-slate-200 bg-slate-50/70 p-0.5 dark:border-zinc-700 dark:bg-zinc-800"
+              role="group"
+              aria-label="检索范围"
+            >
+              <button
+                type="button"
+                onClick={() => setSearchField('all')}
+                aria-pressed={searchField === 'all'}
+                title="标题 + 目录 + 正文都参与匹配（原有行为）"
+                className={`rounded-md px-2.5 py-1 font-medium transition ${
+                  searchField === 'all'
+                    ? 'bg-white text-blue-600 shadow-2xs dark:bg-zinc-900 dark:text-blue-400'
+                    : 'text-slate-600 dark:text-zinc-300'
+                }`}
+              >
+                全文
+              </button>
+              <button
+                type="button"
+                onClick={() => setSearchField('title')}
+                aria-pressed={searchField === 'title'}
+                title="只匹配文档标题（不扫目录路径与正文），适合“我记得标题里有这几个字”"
+                className={`rounded-md px-2.5 py-1 font-medium transition ${
+                  searchField === 'title'
+                    ? 'bg-white text-blue-600 shadow-2xs dark:bg-zinc-900 dark:text-blue-400'
+                    : 'text-slate-600 dark:text-zinc-300'
+                }`}
+              >
+                仅标题
+              </button>
+            </div>
             {isOwnerWorkbench && (
               <button
                 type="button"
@@ -798,6 +1052,29 @@ export const SearchWorkspace: React.FC<Props> = ({
                 {fedMeta.anyFallback && (
                   <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
                     已放宽为任一词匹配
+                  </span>
+                )}
+                {searchField === 'title' && (
+                  <span className="rounded-full bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-700 dark:bg-blue-950/60 dark:text-blue-300">
+                    仅标题
+                  </span>
+                )}
+                {/* v1.3.2 #11：“仅补查超时库” */}
+                {!!fedMeta.timedOutTargets?.length && (
+                  <button
+                    type="button"
+                    disabled={retryingTimedOut || fedLoading}
+                    onClick={retryTimedOutLibraries}
+                    title={fedMeta.timedOutTargets.map((t) => t.ownerName).join('、')}
+                    className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-200 disabled:opacity-50 dark:bg-amber-950/60 dark:text-amber-300"
+                  >
+                    {retryingTimedOut ? '正在补查…' : `仅补查超时库（${fedMeta.timedOutTargets.length}）`}
+                  </button>
+                )}
+                {/* v1.3.2 #2：旧版节点不支持仅标题（本机已对其结果做标题过滤） */}
+                {!!fedMeta.titleModeUnsupported?.length && searchField === 'title' && (
+                  <span className="text-[11px] text-slate-400">
+                    以下旧版节点暂不支持仅标题检索，已对其返回结果做标题过滤：{fedMeta.titleModeUnsupported.join('、')}
                   </span>
                 )}
               </span>

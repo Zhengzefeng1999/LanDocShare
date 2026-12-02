@@ -18,9 +18,9 @@ import {
   RefreshCw,
   X
 } from 'lucide-react';
-import { AdminDashboard, apiFetch, getEffectiveShareScope, SessionInfo, sessionVersion, UpdateStatusInfo } from './api';
+import { AdminDashboard, apiFetch, buildSharingSummary, SessionInfo, sessionVersion, UpdateStatusInfo } from './api';
 import { BrandLogo } from './components/BrandLogo';
-import { SearchWorkspace } from './components/SearchWorkspace';
+import { SearchWorkspace, SearchWorkspaceSession } from './components/SearchWorkspace';
 import { LibrariesPanel } from './components/LibrariesPanel';
 import { SharingPanel } from './components/SharingPanel';
 import { AuditPanel, SettingsAndFencePanel } from './components/AuditAndAiAndSettings';
@@ -37,6 +37,10 @@ export const App: React.FC = () => {
   const [nav, setNav] = useState<NavKey>('search');
   const [helpOpen, setHelpOpen] = useState(false);
   const [jumpOwnerFilter, setJumpOwnerFilter] = useState<string | undefined>(undefined);
+  // v1.3.2 #2（反馈）：搜索条件 / 最近一次已完成结果 / 滚动位置提升到工作台会话级，
+  // 切到「我的知识库 / 共享与同事 / 审计」再切回联合检索时完整保留；退出登录时清空。
+  const [searchSession, setSearchSession] = useState<SearchWorkspaceSession | undefined>(undefined);
+  const clearSearchSession = () => setSearchSession(undefined);
   const [toast, setToast] = useState('');
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [changingShare, setChangingShare] = useState(false);
@@ -159,6 +163,9 @@ export const App: React.FC = () => {
       await apiFetch('/api/v2/account/logout', { method: 'POST' });
       setDashboard(null);
       setNav('search');
+      // v1.3.2 #2：退出登录 → 清空检索会话态（换人后不能把上一个人的查询与结果带过来）
+      clearSearchSession();
+      setJumpOwnerFilter(undefined);
       await loadSessionAndDashboard();
     } catch (err) {
       notify(err instanceof Error ? err.message : '退出失败');
@@ -311,29 +318,15 @@ export const App: React.FC = () => {
   const totalFailed = dashboard?.libraries.reduce((s, x) => s + x.progress.failedDocs, 0) ?? 0;
   const fenceOk = dashboard?.fence?.isAllowedToShare ?? false;
   const paused = dashboard?.config.paused ?? false;
-  const librarySharing = dashboard?.libraries?.map(({ profile }) => ({ profile, scope: getEffectiveShareScope(profile, dashboard) })) ?? [];
-  const deptLibraries = librarySharing.filter(({ scope }) => scope === 'Department');
+  // v1.3.2 #10：左上角与共享页复用同一份口径（buildSharingSummary），不得各自再数一遍
+  const sharingView = dashboard
+    ? buildSharingSummary(dashboard, dashboardStale)
+    : { summary: '', status: '共享状态待确认', detail: '', sharingActive: false, extras: [] as string[] };
+  const shareStatus = sharingView.status;
+  const shareDetail = sharingView.detail;
+  const sharingActive = sharingView.sharingActive;
   const deptCount = dashboard?.departmentSync?.memberCount ?? 0;
   const subOfficeName = dashboard?.departmentSync?.department || dashboard?.config.department || account?.department || '';
-  let shareStatus = '仅本机自用';
-  let shareDetail = '';
-  let sharingActive = false;
-  if (dashboardStale) {
-    shareStatus = '共享状态待确认';
-    shareDetail = '连接暂时中断，以下为上次获取的设置。';
-  } else if (!fenceOk) {
-    shareDetail = '内网围栏已锁定共享';
-  } else if (paused) {
-    shareDetail = '对外共享已暂停';
-  } else if (deptLibraries.length > 0) {
-    shareStatus = '部门共享中';
-    shareDetail = deptCount > 0 ? `中心名单全员（${deptCount} 人）可查` : '中心名单全员可查';
-    sharingActive = true;
-  } else if (dashboard?.libraries.length === 0) {
-    shareDetail = '尚未创建知识库';
-  } else {
-    shareDetail = '当前资料库仅自己可见';
-  }
 
   const handleCheckUpdate = async () => {
     setCheckingUpdate(true);
@@ -459,6 +452,12 @@ export const App: React.FC = () => {
             </button>
           </div>
           {shareDetail && <p className="mt-1 text-slate-600 dark:text-zinc-400">{shareDetail}</p>}
+          {sharingView.summary && (
+            <p className="mt-1 text-[11px] text-slate-500 dark:text-zinc-400">
+              {sharingView.summary}
+              {sharingView.extras.length > 0 && ` · ${sharingView.extras.join(' · ')}`}
+            </p>
+          )}
 
           {dashboard && sharingActive && (
             <div className="mt-2 flex items-center justify-between border-t border-slate-200/60 pt-2 font-mono text-[11px] text-slate-500 dark:border-zinc-700">
@@ -661,6 +660,9 @@ export const App: React.FC = () => {
               isAdmin={isAdminRole}
               userDepartment={subOfficeName}
               initialOwnerFilter={jumpOwnerFilter}
+              session={searchSession}
+              onSessionChange={setSearchSession}
+              onJumpConsumed={() => setJumpOwnerFilter(undefined)}
               onNotify={notify}
             />
           )}

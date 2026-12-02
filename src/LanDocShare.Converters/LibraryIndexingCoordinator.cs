@@ -29,6 +29,28 @@ public sealed record LibraryRuntimeProgress(
     int IgnoredFailedDocs = 0);
 
 /// <summary>
+/// v1.3.2 #10：本机「库共享状态」的统一口径。
+/// 左上角面板与「共享与成员管理」页都只能读它，不得再各自数一遍。
+/// </summary>
+/// <param name="DeptSharedConfigured">已配置且启用的部门共享库数（暂停时也保留真实配置数）。</param>
+/// <param name="DeptSharedActive">实际对外共享中的库数（暂停 / 围栏锁定 → 0）。</param>
+/// <param name="LocalOnlyCount">已配置且启用的「仅本机自用」库数。</param>
+/// <param name="DisabledCount">已停用（profile.Enabled == false）的库数。</param>
+/// <param name="UnavailableCount">已启用但打不开 / 索引异常的库数。</param>
+/// <param name="SharingPaused">对外共享是否已被暂停（含围栏锁定）。</param>
+public sealed record LibrarySharingSummary(
+    int DeptSharedConfigured,
+    int DeptSharedActive,
+    int LocalOnlyCount,
+    int DisabledCount,
+    int UnavailableCount,
+    bool SharingPaused)
+{
+    /// <summary>已配置库总数（含停用与不可用），用于自检「没漏数」。 </summary>
+    public int TotalConfigured => DeptSharedConfigured + LocalOnlyCount + DisabledCount + UnavailableCount;
+}
+
+/// <summary>
 /// 多知识库索引与实时监听总协调器：
 /// 1) 维护所有 LibraryIndex 实例（含自建库与挂载的外部 index.db 库）
 /// 2) 对自建库的明文文件（.md/.txt/.docx/.pptx/文字层.pdf）通过 FileSystemWatcher 实现秒级静默增量入库！
@@ -310,6 +332,51 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             list.Add((lib, idx, prog));
         }
         return list;
+    }
+
+    /// <summary>
+    /// v1.3.2 #10（院内反馈）：左上角与「共享与成员管理」页必须用同一口径报库数。
+    /// 以前左上角按界面上可见的库算、共享页按 profile.enabled/scope 算，两处对不上——
+    /// 尤其是「已停用」「挂载失败不可用」的库，一处算进去一处不算。
+    /// 这里统一基于**全部已配置库**（合并 _indices / _unavailable / Enabled == false）计算，
+    /// 且 DeptSharedActive 把暂停与围栏锁定都算成 0（配置数保留，好让用户知道“本来共享了几个”）。
+    /// </summary>
+    /// <param name="fenceAllowed">内网围栏当前是否允许对外共享（由调用方从 Fence.Current.IsAllowedToShare 传入）。</param>
+    public LibrarySharingSummary GetLibrarySharingSummary(bool fenceAllowed)
+    {
+        var cfg = _getConfig();
+        bool paused = cfg.Paused || !fenceAllowed;
+        int deptConfigured = 0, deptActive = 0, localOnly = 0, disabled = 0, unavailable = 0;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var lib in cfg.Libraries)
+        {
+            var libId = lib.Id ?? "";
+            if (!seen.Add(libId)) continue;
+            bool openable = _indices.ContainsKey(libId);
+            if (!lib.Enabled)
+            {
+                disabled++;
+                continue;
+            }
+            // 已启用但打不开（挂载的 index.db 坏了 / 不是 SQLite）→ 既不算共享也不算自用，单列一项。
+            if (!openable)
+            {
+                unavailable++;
+                continue;
+            }
+            if (lib.Scope == ShareScope.Department)
+            {
+                deptConfigured++;
+                if (!paused) deptActive++;
+            }
+            else
+            {
+                localOnly++;
+            }
+        }
+        // 配置里有、但既不在 _indices 也不在 _unavailable 的（重载瞬间的过渡态）：上面已按 unavailable 记，
+        // 这里只保证「已启用库总数 = 部门共享 + 仅本机自用 + 不可用」，不会凭空少报。
+        return new LibrarySharingSummary(deptConfigured, deptActive, localOnly, disabled, unavailable, paused);
     }
 
     public (int TotalVisibleDocs, string PrimaryName, bool AnyBuilding) GetWorkspaceSummary()

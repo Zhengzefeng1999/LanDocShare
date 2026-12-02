@@ -56,6 +56,8 @@ from pathlib import Path
 #   LANLIB_REGISTRY 环境变量 > %LOCALAPPDATA%\lan-lib-search\config.json 的 registry >
 #   scripts/config.json（中心 /skill.zip 下发时写入）
 DEFAULT_REGISTRY = ""
+# v1.3.2 #5：Skill 自身版本号。whoami 会打印它，同事一眼就能确认自己手上的脚本是不是最新的。
+SKILL_VERSION = "3.2"
 PER_LIB_LIMIT = 8
 TAKE = 20
 TIMEOUT = 1.2  # 单库默认超时：睡着的库最多拖 1.2 s（原来是 2 s）
@@ -876,7 +878,7 @@ def hub_skill_libraries() -> list[dict]:
     for item in payload.get("libraries") or []:
         if not isinstance(item, dict):
             continue
-        # 中心只给脱敏字段：lib_key / name / lib_name / doc_count / online / age_seconds
+        # 中心只给脱敏字段：lib_key / name / lib_name / doc_count / online / age_seconds / is_self
         out.append(
             {
                 "name": item.get("name") or "",
@@ -885,6 +887,8 @@ def hub_skill_libraries() -> list[dict]:
                 "doc_count": int(item.get("doc_count") or 0),
                 "online": bool(item.get("online", True)),
                 "age_seconds": item.get("age_seconds"),
+                # v1.3.2 #5：服务端按**已验真身份**判定这条库是不是我的（旧中心不下发 → False）
+                "is_self": bool(item.get("is_self", False)),
                 "url": "",          # 中心不下发；这里永远留空
                 "hub_proxy": True,  # 取表/检索都回中心代取
             }
@@ -892,7 +896,8 @@ def hub_skill_libraries() -> list[dict]:
     return out
 
 
-def hub_skill_search(query: str, lib: str = "", ext: str = "", limit: int = PER_LIB_LIMIT) -> list[dict]:
+def hub_skill_search(query: str, lib: str = "", ext: str = "", limit: int = PER_LIB_LIMIT,
+                     field: str = "all") -> list[dict]:
     url = hub_skill_url("/api/v2/hub/skill/search", {"q": query, "lib": lib, "ext": ext, "limit": limit})
     if not url:
         return []
@@ -920,6 +925,8 @@ def hub_skill_search(query: str, lib: str = "", ext: str = "", limit: int = PER_
                 "table_count": int(item.get("table_count") or 0),
                 "score": -1.0,
                 "hub_proxy": True,
+                # v1.3.2 #5：中心按已验真身份标的 is_self（旧中心不下发 → False，退化为全部当同事库）
+                "is_self": bool(item.get("is_self", False)),
             }
         )
     return rows
@@ -1033,11 +1040,14 @@ class LatencyBook:
 
 # ---------------------------------------------------------------- 检索：本机回环通道
 def _local_federated_search(query: str, ext: str = "", strict: bool = False, limit: int = TAKE,
-                            owners: str = "") -> dict:
+                            owners: str = "", scope: str = "all", field: str = "all") -> dict:
     """通过本机回环的 /api/v2/federated/search 检索（自动带本机身份与私有库）。
 
     P1-4：owners=（库主人名单，逗号分隔）由本机服务端做定向过滤——带 --lib 时
     只向目标库转发查询词，不再「先广播全院、再在客户端丢弃别人的结果」。
+
+    v1.3.2 #5：scope=department → 本机只纳入「已启用的部门共享库」（不含本机私库），同事库照旧。
+    v1.3.2 #2：field=title → 仅标题检索（旧节点由本机二次过滤）。
     """
     params = {
         "q": query,
@@ -1046,6 +1056,10 @@ def _local_federated_search(query: str, ext: str = "", strict: bool = False, lim
     }
     if owners:
         params["owners"] = owners
+    if scope and scope != "all":
+        params["scope"] = scope
+    if field and field != "all":
+        params["field"] = field
     try:
         payload = _local_get_json("/api/v2/federated/search?" + urllib.parse.urlencode(params), timeout=12.0)
     except (OSError, ValueError, urllib.error.URLError):
@@ -1054,7 +1068,7 @@ def _local_federated_search(query: str, ext: str = "", strict: bool = False, lim
 
 
 def _local_dir_search(query: str, sub_dir: str = "", ext: str = "", strict: bool = False,
-                      limit: int = TAKE, lib: str = "") -> list[dict]:
+                      limit: int = TAKE, lib: str = "", field: str = "all") -> list[dict]:
     """本机私有库检索（--dir 子目录过滤；P1-4 起 --scope self 也只走这里，绝不 federated）。"""
     params = {"q": query, "ext": ext, "limit": str(limit), "strict": "1" if strict else "0"}
     if sub_dir:
@@ -1062,6 +1076,8 @@ def _local_dir_search(query: str, sub_dir: str = "", ext: str = "", strict: bool
     if lib:
         # P1-4：点名时把目标作为 lib= 传给本机服务精准过滤（「精准查本机库」）
         params["lib"] = lib
+    if field and field != "all":
+        params["field"] = field
     try:
         payload = _local_get_json("/api/search?" + urllib.parse.urlencode(params), timeout=12.0)
     except (OSError, ValueError, urllib.error.URLError):
@@ -1633,12 +1649,17 @@ def choose_channel(prefer: str = "auto") -> str:
 
 def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, per_lib: int,
                    lib_filter: str, channel: str, take: int = TAKE,
-                   group_self_first: bool = True) -> tuple[list[dict], list[dict], str, list[dict]]:
+                   group_self_first: bool = True, field: str = "all") -> tuple[list[dict], list[dict], str, list[dict]]:
     """统一检索入口。返回 (merged, found, source, libraries)。
 
     P3-1：take / group_self_first 由命令行 --take 与 config.json 注入（原来 take 被丢弃、
     分组硬编码 True）；--lib 解析失败（0 命中 / 跨人模糊）抛 ValueError，由 cmd_search
     转成非 0 退出。
+
+    v1.3.2 #5：scope 新增 department。本机通道调 /api/v2/federated/search?scope=department
+    （只要本人已共享库 + 同事共享库，不含本机私库）；中枢通道按服务端验真返回的 is_self
+    正确分入「我的知识库」/「同事共享知识库」，others 严格排除 is_self。
+    v1.3.2 #2：field=all|title（仅标题）。
     """
     name = personal_name()
     book = LatencyBook()
@@ -1650,21 +1671,24 @@ def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, 
         # 先取本机库清单（含仅本机自用），再决定要不要问同事库
         local = local_libraries()
         libraries = list(local)
-        want_self = scope in ("all", "self")
-        want_others = scope in ("all", "others")
+        # v1.3.2 #5：department = 我**已共享**的库 + 同事共享库（不含本机仅自用私库）。
+        # 本机侧由服务端 scope=department 过滤本机库（已验真口径），所以这里 want_self 仍为真。
+        want_self = scope in ("all", "self", "department")
+        want_others = scope in ("all", "others", "department")
 
         # P1-4：--scope self（无论是否带 --dir）只打本机 /api/search——
         # 绝不走 /api/v2/federated/search：那会把查询词向全院同事的库广播，
         # 「只看自己有没有」不值得付这个隐私代价。带 --lib 时按 lib= 精准过滤本机库。
-        if want_self and (scope == "self" or sub_dir):
+        if scope == "self" or (want_self and sub_dir):
             rows = _local_dir_search(query, sub_dir, ext=ext, strict=strict, limit=per_lib * 2,
-                                     lib=lib_filter)
+                                     lib=lib_filter, field=field)
             found.append({"lib": {"name": local[0]["name"] if local else "本机", "local": True},
                           "ok": True, "error": "", "results": rows, "elapsed_ms": 0.0})
         elif want_self or want_others:
             # P1-4：带 --lib 时把目标作为 owners= 传给本机服务，由它只向目标库转发查询词，
             # 不再「先广播全院、再在客户端把别人的结果丢掉」（客户端过滤保留作兜底）。
-            payload = _local_federated_search(query, ext=ext, strict=strict, owners=lib_filter)
+            payload = _local_federated_search(query, ext=ext, strict=strict, owners=lib_filter,
+                                              scope=scope, field=field)
             all_rows = []
             for item in (payload.get("results") or []):
                 if not isinstance(item, dict):
@@ -1704,20 +1728,36 @@ def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, 
                                       "lib_name": lib.get("libName") or lib.get("lib_name") or "",
                                       "doc_count": lib.get("docCount") or 0,
                                       "online": bool(lib.get("online", True)), "url": ""})
-        if not want_self:
+            # v1.3.2 #5：--scope others 严格排除本机库；--scope self 的 libraries 保留本机库
+            # （合并排序需要它算 doc_count），但结果里已经不可能有同事行（want_others 为假）。
+        if scope == "self":
+            libraries = [lib for lib in libraries if lib.get("local")]
+        if scope == "others":
             libraries = [lib for lib in libraries if not lib.get("local")]
-        return merge(found, weights=load_config().get("weights") or {}, take=take, self_name=name,
-                     self_priority=load_config().get("self_priority"), group_self_first=group_self_first), found, source, libraries
+        merged = merge(found, weights=load_config().get("weights") or {}, take=take, self_name=name,
+                       self_priority=load_config().get("self_priority"), group_self_first=group_self_first)
+        # v1.3.2 #5：--scope others 严格排除“我的库”（即使本机服务端多给了）
+        if scope == "others":
+            merged = [row for row in merged if not row.get("is_self")]
+        return merged, found, source, libraries
 
     if channel == "hub":
         # P1-4：原来条件写反了（if scope == "others" 直接空返回，--scope self 反而去查全院）。
         # 纯 Skill 没有本机桌面端：--scope self 无本机库可查 → 打印提示后返回空结果集，
-        # 且**不向中心发任何查询请求**；--scope others 正常代理查全部同事共享库。
+        # 且**不向中心发任何查询请求**；--scope others / department / all 正常代理查同事共享库。
         if scope == "self":
             print("本机未检测到 LanDocShare 桌面端，--scope self 无本机库可查", file=sys.stderr)
             return [], [], source, []
         meta = skill_whoami() or {}
         libs = hub_skill_libraries()
+        libraries = libs
+        # v1.3.2 #5：服务中心登记的全部部门共享库；「我的」 vs 「同事」完全按服务端验真返回的
+        # is_self 划分（旧中心不下发 is_self → 全部 false，即全部当同事库）。
+        #   all        → 本人库 + 同事库
+        #   department → 同 all（中心里只有部门共享库；本机私库本来就不向中心登记）
+        #   others     → 严格排除 is_self
+        if scope == "others":
+            libs = [lib for lib in libs if not lib.get("is_self")]
         libraries = libs
         selector = ""
         targets = libs
@@ -1739,14 +1779,17 @@ def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, 
                 selector = str(targets[0].get("name") or "").strip()
         rows: list[dict] = []
         if targets:
-            rows = hub_skill_search(query, lib=selector, ext=ext, limit=per_lib)
+            rows = hub_skill_search(query, lib=selector, ext=ext, limit=per_lib, field=field)
+            if scope == "others":
+                # 服务端已按 is_self 标过；这里再兜一层，严格排除本人的库
+                rows = [r for r in rows if not r.get("is_self")]
             if selector:
                 # 兼底：再把结果限在解析出的目标范围内，防服务端过滤口径差异泄漏别人的库
                 keys = {str(t.get("lib_key") or "").strip() for t in targets}
                 names = {str(t.get("lib_name") or "").strip() for t in targets}
-                owner = str(targets[0].get("name") or "").strip()
+                owners = {str(t.get("name") or "").strip() for t in targets}
                 rows = [r for r in rows
-                        if str(r.get("name") or "").strip() == owner
+                        if str(r.get("name") or "").strip() in owners
                         or str(r.get("lib_key") or "").strip() in keys
                         or str(r.get("lib_name") or "").strip() in names]
         if rows:
@@ -1815,10 +1858,11 @@ def cmd_search(args) -> int:
         return 2
     cfg = load_config()
     scope = getattr(args, "scope", "all") or "all"
+    field = getattr(args, "field", "all") or "all"
     sub_dir = (getattr(args, "dir", "") or "").strip()
     channel = choose_channel()
-    if sub_dir and scope == "others":
-        print("--dir 只能用于自己的库（同事库不开放目录结构）。", file=sys.stderr)
+    if sub_dir and scope in ("others", "department"):
+        print("--dir 只能用于自己的库（--scope self）：同事库不开放目录结构。", file=sys.stderr)
         return 2
     if sub_dir and channel != "local":
         print("--dir 需要本机 LanDocShare 在运行（本机私有库才看得到目录）。", file=sys.stderr)
@@ -1842,7 +1886,7 @@ def cmd_search(args) -> int:
         merged, found, source, libraries = _collect_rows(
             query, scope, sub_dir, args.ext or "", bool(getattr(args, "strict", False)),
             args.per_lib, args.lib or "", channel,
-            take=args.take, group_self_first=group_self_first)
+            take=args.take, group_self_first=group_self_first, field=field)
     except ValueError as exc:
         # P3-1：--lib 解析失败（0 命中 / 跨人多候选）→ 明确报错退出，不默默泛搜
         print(str(exc), file=sys.stderr)
@@ -1853,9 +1897,11 @@ def cmd_search(args) -> int:
     if args.json:
         payload = {
             "query": query,
+            "skill_version": SKILL_VERSION,
             "source": source,
             "channel": channel,
             "scope": scope,
+            "field": field,
             "dir": sub_dir,
             "libraries": len(libraries),
             "answered": sum(1 for item in found if item.get("ok")),
@@ -2090,6 +2136,7 @@ def cmd_whoami(args) -> int:
         print(f"已记下：{args.set.strip() or '（空，将匿名查询）'} → {path}")
         return 0
     current = personal_name()
+    print(f"lan-lib-search Skill v{SKILL_VERSION}")
     print(f"当前身份：{current or '（未登记，查询时匿名）'}")
     print(f"文件：{path}")
     node = local_node(with_secret=False)
@@ -2125,8 +2172,10 @@ def build_parser() -> argparse.ArgumentParser:
     search = sub.add_parser("search", help="先自己的库、再同事的库")
     search.add_argument("query")
     search.add_argument("--lib", help="只查某个人的库（名字的一部分也行）")
-    search.add_argument("--scope", choices=["all", "self", "others"], default="all",
-                        help="all=自己+同事（默认）；self=只查自己的库；others=只查同事的库")
+    search.add_argument("--scope", choices=["all", "department", "self", "others"], default="all",
+                        help="all=本人全部库+同事共享库（默认）；department=本人已共享的部门共享库+同事共享库（不含本机私库）；self=只查自己的库；others=只查同事的库（严格排除我的）")
+    search.add_argument("--field", choices=["all", "title"], default="all",
+                        help="all=标题+目录+正文（默认）；title=仅标题匹配")
     search.add_argument("--dir", default="", help="只在本机自己的库里按子目录过滤（同事库不开放目录）")
     search.add_argument("--ext", default="", help="按扩展名过滤，如 docx")
     search.add_argument("--strict", action="store_true", help="要求所有关键词同时命中")

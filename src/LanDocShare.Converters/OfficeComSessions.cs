@@ -85,28 +85,77 @@ public static class ComFailureDiagnostics
 }
 
 /// <summary>
-/// v1.3.2 #4：Windows 注册表守卫 —— 该 ProgID 的 CLSID 是否注册了有效的 LocalServer32 / InprocServer32。
+/// v1.3.2 #4 / v1.3.3：Windows 注册表守卫 —— 该 ProgID 是否解析到注册了有效
+/// LocalServer32 / InprocServer32 的 CLSID。
 /// 只写进注册表、没装程序的「空壳 ProgID」（实测：卸掉 WPS 文字后 KWPS.Application 残留）直接跳过，
 /// 不再每次白撞 Activator.CreateInstance（每次白等几秒）。_instanceFactory 的测试路径不受注册表影响。
+///
+/// v1.3.3 修 32 位 WPS「误报缺失」：64 位进程的原实现只读 Registry.ClassesRoot 的 64 位视图。
+/// 32 位 WPS（wps.exe /Automation，LocalServer32）把自注册项写在 WOW6432Node（Registry32 视图）里，
+/// 于是 HasServerRegistration 直接返回 false → 明明装了 WPS 也被判「本机未检测到」。
+/// Windows 的 COM 激活允许 64 位进程跨位激活 32 位进程外服务器（LocalServer32 就是进程外），
+/// 所以两个视图都要查。另外真实安装里 ProgID 常常只有 CurVer（如 KWPS.Application → KWPS.Application.9），
+/// CLSID 挂在版本化 ProgID 上，必须顺着 CurVer 再解析一层。
 /// </summary>
 public static class ComProgIdRegistry
 {
     /// <summary>测试缝：非 null 时替代真实注册表查询（返回 false = 视为空壳）。</summary>
     internal static Func<string, bool>? ProbeOverrideForTests { get; set; }
 
+    /// <summary>32 位视图（WOW6432Node）—— 32 位 WPS / Office 注册项常落在这里。</summary>
+    internal const Microsoft.Win32.RegistryView View32 = Microsoft.Win32.RegistryView.Registry32;
+    /// <summary>64 位视图（不含 WOW6432Node 重定向）。</summary>
+    internal const Microsoft.Win32.RegistryView View64 = Microsoft.Win32.RegistryView.Registry64;
+
     public static bool HasServerRegistration(string progId)
+        => HasServerRegistrationCore(progId, probe: null);
+
+    /// <summary>
+    /// 纯逻辑读注册表键默认值的抽象：返回 null 表示键不存在。真实实现按视图打开 HKCR 的对应视图；
+    /// 测试实现用字典模拟，因此「双视图 + CurVer 链」的组合逻辑可与真实注册表布局解耦地做单测。
+    /// </summary>
+    internal delegate string? ValueProbe(string path, Microsoft.Win32.RegistryView view);
+
+    /// <summary>
+    /// 核心实现（纯逻辑，便于单测）。probe 为 null 时读真实注册表。
+    /// 逻辑：
+    ///   1) 两个视图（64 / 32）各解析一遍 ProgID → CLSID（直接 {ProgID}\CLSID，或 {ProgID}\CurVer → {curVer}\CLSID）；
+    ///   2) 对每个解析到的 CLSID，两个视图下找 LocalServer32 / InprocServer32；
+    ///   3) 任一视图有「有效值」（非空、非 @@ MSI 广告值）即算装了。
+    /// </summary>
+    internal static bool HasServerRegistrationCore(string? progId, ValueProbe? probe)
     {
-        if (ProbeOverrideForTests is not null) return ProbeOverrideForTests(progId);
-        if (!OperatingSystem.IsWindows()) return true;   // 非 Windows 不设防
+        if (string.IsNullOrWhiteSpace(progId)) return false;
+        if (probe is null && ProbeOverrideForTests is not null) return ProbeOverrideForTests(progId!);
+        if (probe is null && !OperatingSystem.IsWindows()) return true;   // 非 Windows 不设防
         try
         {
-            using var clsidKey = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey($"{progId}\\CLSID");
-            var clsid = clsidKey?.GetValue(null) as string;
-            if (string.IsNullOrWhiteSpace(clsid)) return false;
-            using var serverKey = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey($"CLSID\\{clsid}\\LocalServer32");
-            if (serverKey is not null && HasMeaningfulValue(serverKey)) return true;
-            using var inprocKey = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey($"CLSID\\{clsid}\\InprocServer32");
-            if (inprocKey is not null && HasMeaningfulValue(inprocKey)) return true;
+            var views = new[] { View64, View32 };
+            var clsids = new List<string>();
+            foreach (var view in views)
+            {
+                // 1) ProgID 自身可能直接带 CLSID（老式布局）
+                var direct = ReadValue($"{progId}\\CLSID", view, probe);
+                if (!string.IsNullOrWhiteSpace(direct)) clsids.Add(direct!.Trim());
+
+                // 2) 更常见的布局：ProgID 只有 CurVer，CLSID 挂在版本化 ProgID 上（如 KWPS.Application.9）
+                var curVer = ReadValue($"{progId}\\CurVer", view, probe);
+                if (!string.IsNullOrWhiteSpace(curVer))
+                {
+                    var viaCurVer = ReadValue($"{curVer!.Trim()}\\CLSID", view, probe);
+                    if (!string.IsNullOrWhiteSpace(viaCurVer)) clsids.Add(viaCurVer!.Trim());
+                }
+            }
+
+            // 3) 任一视图下任一 CLSID 有有效 LocalServer32 / InprocServer32 即算「装了」。
+            foreach (var clsid in clsids.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                foreach (var view in views)
+                {
+                    if (HasMeaningfulValue(ReadValue($"CLSID\\{clsid}\\LocalServer32", view, probe))) return true;
+                    if (HasMeaningfulValue(ReadValue($"CLSID\\{clsid}\\InprocServer32", view, probe))) return true;
+                }
+            }
             return false;
         }
         catch
@@ -116,12 +165,21 @@ public static class ComProgIdRegistry
         }
     }
 
-    private static bool HasMeaningfulValue(Microsoft.Win32.RegistryKey key)
+    /// <summary>读某视图下某个 HKCR 子键的默认值；键不存在返回 null（与「键在但默认值为空」区分）。</summary>
+    private static string? ReadValue(string path, Microsoft.Win32.RegistryView view, ValueProbe? probe)
     {
-        // 空壳注册项的默认值通常是空串或 MSI 广告值（@@...）；本地服务器至少要指向一个真实路径。
-        var v = key.GetValue(null) as string;
-        if (string.IsNullOrWhiteSpace(v)) return false;
-        if (v.Contains("@@", StringComparison.Ordinal)) return false;   // MSI advertised（未实际安装）
+        if (probe is not null) return probe(path, view);
+        using var baseKey = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.ClassesRoot, view);
+        using var key = baseKey.OpenSubKey(path);
+        if (key is null) return null;
+        return key.GetValue(null) as string;
+    }
+
+    /// <summary>有效服务器值：非空、且不含 MSI 广告标记 @@（未实际安装的残留）。</summary>
+    internal static bool HasMeaningfulValue(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        if (value.Contains("@@", StringComparison.Ordinal)) return false;   // MSI advertised（未实际安装）
         return true;
     }
 }

@@ -296,8 +296,18 @@ public sealed class Round10ConverterTests : IDisposable
             "<?xml version=\"1.0\"?><pkg:package xmlns:pkg=\"http://schemas.microsoft.com/office/2006/xmlPackage\"><pkg:part pkg:name=\"/word/document.xml\" pkg:contentType=\"a/b\"><pkg:xmlData/></pkg:part></pkg:package>");
         Assert.Single(ok.Elements());
 
-        var tooBig = Assert.Throws<DocumentRejectedException>(() => OpenXmlConverters.ParseFlatOpcStrict("<a>" + new string('x', (int)OpenXmlConverters.MaxFlatOpcChars) + "</a>"));
+        var tooBig = Assert.Throws<DocumentRejectedException>(() => OpenXmlConverters.ParseFlatOpcStrict(
+            "<a>" + new string('x', (int)OpenXmlConverters.MaxFlatOpcChars) + "</a>"));
         Assert.Equal("flat_opc_too_large", tooBig.Token);
+
+        // v1.3.3：正文超限仍严格报 flat_opc_too_large；DTD 仍然拦截（与图片载荷剥离无关）
+        var tooBigSmallLimit = Assert.Throws<DocumentRejectedException>(() => OpenXmlConverters.ParseFlatOpcStrict(
+            "<a>" + new string('x', 2_000_000) + "</a>", 1_000_000));
+        Assert.Equal("flat_opc_too_large", tooBigSmallLimit.Token);
+
+        var dtdStillBlocked = Assert.Throws<DocumentRejectedException>(() => OpenXmlConverters.ParseFlatOpcStrict(
+            "<?xml version=\"1.0\"?><!DOCTYPE a [<!ENTITY x \"y\">]><a>&x;</a>", 1_000_000));
+        Assert.Equal("flat_opc_dtd_rejected", dtdStillBlocked.Token);
     }
 
     // ---------------- D-2：PDFium 换包 + OCR 上限 ----------------

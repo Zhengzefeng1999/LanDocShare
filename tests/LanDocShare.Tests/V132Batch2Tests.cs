@@ -261,7 +261,12 @@ public sealed class V132Batch2Tests : IDisposable
         Assert.True(relaxed.PlainTextBytes >= ConversionLimits.RelaxedMinBytes);
         Assert.True(relaxed.FlatOpcChars >= ConversionLimits.RelaxedMinFlatOpcChars);
         Assert.Equal(ConversionLimits.Default.PdfTextBytes * 3, relaxed.PdfTextBytes);   // 200×3=600 > 500 底线
-        Assert.Equal(ConversionLimits.RelaxedMinFlatOpcChars, relaxed.FlatOpcChars);     // 64×3=192 < 200 底线 → 200M
+        Assert.Equal(ConversionLimits.Default.FlatOpcChars * 3, relaxed.FlatOpcChars);     // 128×3=384 > 200 底线
+
+        // v1.3.3：默认 Flat OPC 上限从 64M 提到 128M（32.5 MB 含图 .doc 的 WordOpenXML 会超 64M）
+        Assert.Equal(128_000_000L, ConversionLimits.DefaultFlatOpcChars);
+        Assert.Equal(128, new WorkspaceConfig().MaxFlatOpcMillionChars);
+        Assert.Equal(OpenXmlConverters.MaxFlatOpcChars, ConversionLimits.Default.FlatOpcChars);
     }
 
     [Fact]

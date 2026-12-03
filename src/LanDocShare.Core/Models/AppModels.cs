@@ -525,7 +525,7 @@ public sealed record ConversionLimits(
     public const long DefaultOfficeBytes = 100L << 20;
     public const long DefaultLegacyOfficeBytes = 200L << 20;
     public const long DefaultPlainTextBytes = 20L << 20;
-    public const long DefaultFlatOpcChars = 64_000_000;
+    public const long DefaultFlatOpcChars = 128_000_000;
 
     /// <summary>单篇放宽的底线：字节类至少 500 MB，Flat OPC 至少 2 亿字符。</summary>
     public const long RelaxedMinBytes = 500L << 20;
@@ -948,8 +948,8 @@ public sealed class WorkspaceConfig
     public int MaxLegacyOfficeMb { get; set; } = 200;
     /// <summary>纯文本（.txt/.md）输入上限，MB，范围 1..256。</summary>
     public int MaxPlainTextMb { get; set; } = 20;
-    /// <summary>Flat OPC XML 字符数上限（百万字符），范围 16..512。</summary>
-    public int MaxFlatOpcMillionChars { get; set; } = 64;
+    /// <summary>Flat OPC XML 字符数上限（百万字符），范围 16..512。默认 128（v1.3.3 从 64 提升）。</summary>
+    public int MaxFlatOpcMillionChars { get; set; } = 128;
 
     public IntranetFenceConfig Fence { get; set; } = new();
 

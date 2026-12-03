@@ -505,7 +505,7 @@ export const SettingsAndFencePanel: React.FC<{
   const [maxOfficeDocMb, setMaxOfficeDocMb] = useState(String(cfg.maxOfficeDocMb ?? 100));
   const [maxLegacyOfficeMb, setMaxLegacyOfficeMb] = useState(String(cfg.maxLegacyOfficeMb ?? 200));
   const [maxPlainTextMb, setMaxPlainTextMb] = useState(String(cfg.maxPlainTextMb ?? 20));
-  const [maxFlatOpcMillionChars, setMaxFlatOpcMillionChars] = useState(String(cfg.maxFlatOpcMillionChars ?? 64));
+  const [maxFlatOpcMillionChars, setMaxFlatOpcMillionChars] = useState(String(cfg.maxFlatOpcMillionChars ?? 128));
   const [autostart, setAutostart] = useState(dashboard.autostartEnabled);
   const [enableHub, setEnableHub] = useState(cfg.enableHubServer);
   const [hubPort, setHubPort] = useState(String(cfg.hubPort));
@@ -535,7 +535,7 @@ export const SettingsAndFencePanel: React.FC<{
     maxOfficeDocMb: String(d.config.maxOfficeDocMb ?? 100),
     maxLegacyOfficeMb: String(d.config.maxLegacyOfficeMb ?? 200),
     maxPlainTextMb: String(d.config.maxPlainTextMb ?? 20),
-    maxFlatOpcMillionChars: String(d.config.maxFlatOpcMillionChars ?? 64),
+    maxFlatOpcMillionChars: String(d.config.maxFlatOpcMillionChars ?? 128),
     autostart: d.autostartEnabled,
     enableHubServer: d.config.enableHubServer,
     hubPort: String(d.config.hubPort),

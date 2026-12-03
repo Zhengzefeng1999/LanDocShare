@@ -1031,8 +1031,8 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             var ext = Path.GetExtension(fullPath).ToLowerInvariant();
             EnsureWithinInputLimit(fullPath, ext, limits);
 
-            var kind = FileProbe.Classify(fullPath);
-            if (kind != FileContentKind.Plain) return false;
+            var probe = FileProbe.ClassifyDetailed(fullPath);
+            if (probe.Kind != FileContentKind.Plain) return false;
 
             string? md = null;
             if (ext is ".md" or ".txt")
@@ -1699,6 +1699,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                 {
                     "flat_opc_too_large" => "rebuild",
                     "zip_limits_exceeded" => "open",
+                    "unsupported_header" => "open",
                     "ocr_too_large" => "ocr",
                     _ => ext == ".pdf" && dre.Token.StartsWith("ocr", StringComparison.Ordinal) ? "ocr" : "export"
                 };
@@ -1727,9 +1728,15 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         ref StaComSession? pptSession,
         ref StaComSession? pdfSession)
     {
-        var kind = FileProbe.Classify(fullPath);
-        if (kind == FileContentKind.Blocked)
+        // v1.3.3：区分「真不可读/0 字节」与「头部不识别」——后者不再被当成 0 字节报，
+        // 而且能走 COM 的老式 WPS/RTF/Word-XML 伪装文件直接放行（见 FileProbe.ClassifyDetailed）。
+        var probed = FileProbe.ClassifyDetailed(fullPath);
+        if (probed.Kind == FileContentKind.Blocked)
             throw new IOException("unreadable");
+        if (probed.Kind == FileContentKind.UnsupportedHeader)
+            throw new DocumentRejectedException("unsupported_header",
+                probed.Reason["unsupported_header: ".Length..]);
+        var kind = probed.Kind;
 
         EnsureWithinInputLimit(fullPath, ext, limits);
 

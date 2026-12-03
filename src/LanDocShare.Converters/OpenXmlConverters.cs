@@ -31,8 +31,17 @@ public static class OpenXmlConverters
     public const long MaxZipTotalBytes = 200L << 20;
     /// <summary>解压比上限（只对解压后 ≥ 1 MB 的条目生效，小条目的比值只是噪声）。</summary>
     public const int MaxZipRatio = 100;
-    /// <summary>Flat OPC XML 字符数上限（DtdProcessing=Prohibit，防实体膨胀）。</summary>
-    public const long MaxFlatOpcChars = 64_000_000;
+    /// <summary>Flat OPC XML 字符数上限（DtdProcessing=Prohibit，防实体膨胀）。
+    /// v1.3.3：默认从 64M 提到 128M——32.5 MB 的含图 .doc 经 WordOpenXML 序列化后基本都会超 64M；
+    /// 配合 <see cref="StripFlatOpcBinaryData"/> 剥离图片/音视频 Base64 载荷，纯 XML 正文远不到这个量。</summary>
+    public const long MaxFlatOpcChars = 128_000_000;
+
+    /// <summary>
+    /// v1.3.3：原始 Flat OPC 字符串的硬保护上限（在剥离 binaryData 之前）。
+    /// 剥离是线性的、不建 XML DOM，只是扫字符串，所以可以放得比正文上限宽得多；
+    /// 目的是防极端恶意巨型字符串把内存打爆，而不是限制正文。
+    /// </summary>
+    public static long RawFlatOpcHardCap(long maxChars) => Math.Max(maxChars * 8L, 512_000_000L);
 
     /// <summary>打开 OOXML 前先过一遍压缩包：条目数 / 单条解压后大小 / 合计 / 解压比，超限抛 <see cref="DocumentRejectedException"/>（zip_limits_exceeded）。</summary>
     public static void ValidateZipLimits(Stream stream, string fileNameForMessage)
@@ -521,14 +530,27 @@ public static class OpenXmlConverters
 
     /// <summary>
     /// 解析 COM 返回的 Flat OPC（复审第十轮 D-13）：显式禁止 DTD、不解析外部实体、限制字符数，超限给出可读原因。
-    /// v1.3.2 #4：maxFlatOpcChars 可由「大文件转换上限」设置注入（默认沿用 MaxFlatOpcChars = 64M 字符）。
+    /// v1.3.2 #4：maxFlatOpcChars 可由「大文件转换上限」设置注入。
+    /// v1.3.3：进 XML DOM 之前先剥离 &lt;pkg:binaryData&gt; 图片/音视频载荷，再对剩下的纯 XML 文本执行字符数上限。
     /// </summary>
     public static XElement ParseFlatOpcStrict(string flatOpcXml, long? maxFlatOpcChars = null)
     {
         if (flatOpcXml is null) throw new ArgumentNullException(nameof(flatOpcXml));
         long limit = Math.Max(1_000_000, maxFlatOpcChars ?? MaxFlatOpcChars);
-        if (flatOpcXml.Length > limit)
-            throw new DocumentRejectedException("flat_opc_too_large", $"Word 返回的内容 {flatOpcXml.Length / 1_000_000}M 字符，超过上限 {limit / 1_000_000}M");
+
+        // 原始字符串硬帽：剥离前只防「恶意巨型字符串」，正常文档的图片载荷远小于它
+        long hardCap = RawFlatOpcHardCap(limit);
+        if (flatOpcXml.Length > hardCap)
+            throw new DocumentRejectedException("flat_opc_too_large",
+                $"Word 返回的内容 {flatOpcXml.Length / 1_000_000}M 字符，超过硬上限 {hardCap / 1_000_000}M");
+
+        // 剥离 <pkg:binaryData>…</pkg:binaryData>（嵌入图片/音视频 Base64）——正文提取器根本不读它们
+        var trimmed = StripFlatOpcBinaryData(flatOpcXml);
+
+        if (trimmed.Length > limit)
+            throw new DocumentRejectedException("flat_opc_too_large",
+                $"Word 返回的 XML 正文 {trimmed.Length / 1_000_000}M 字符，超过上限 {limit / 1_000_000}M");
+
         var settings = new XmlReaderSettings
         {
             DtdProcessing = DtdProcessing.Prohibit,
@@ -540,7 +562,7 @@ public static class OpenXmlConverters
         };
         try
         {
-            using var reader = XmlReader.Create(new StringReader(flatOpcXml), settings);
+            using var reader = XmlReader.Create(new StringReader(trimmed), settings);
             return XElement.Load(reader, LoadOptions.PreserveWhitespace);
         }
         catch (XmlException ex) when (ex.Message.Contains("MaxCharactersInDocument", StringComparison.OrdinalIgnoreCase))
@@ -551,6 +573,65 @@ public static class OpenXmlConverters
         {
             throw new DocumentRejectedException("flat_opc_dtd_rejected", "Word 返回的 XML 含 DTD/实体声明，已拒绝解析");
         }
+    }
+
+    /// <summary>
+    /// v1.3.3：线性 O(N)、零回溯地跳过所有 &lt;pkg:binaryData ...&gt;…&lt;/pkg:binaryData&gt; 块。
+    /// 嵌入图片/音频/视频的 Base64 载荷（常常 几十 MB）是导致 Flat OPC 撞上字符上限的元凶，
+    /// 而正文提取器（MainDocumentPart.Document.Body + StyleDefinitionsPart）完全不读媒体部件。
+    ///
+    /// 安全边界（不降低防护）：
+    ///   · 只匹配 pkg 命名空间下确切的 binaryData 元素；绝不碰 &lt;pkg:xmlData&gt;（正文/样式就在里面）；
+    ///   · 绝不碰 &lt;!DOCTYPE / &lt;!ENTITY —— 它们是否出现在剥离后的文本里不受影响，
+    ///     仍由 XmlReaderSettings.DtdProcessing = Prohibit 严格拦截（见 ParseFlatOpcStrict）；
+    ///   · 不是 XML 解析器，只是扫描器：遇到不配对的开始/结束标签不抛异常，原样保留（交给正规解析器报错）。
+    /// </summary>
+    public static string StripFlatOpcBinaryData(string flatOpcXml)
+    {
+        if (string.IsNullOrEmpty(flatOpcXml)) return flatOpcXml ?? string.Empty;
+        const string openTag = "<pkg:binaryData";
+        const string closeTag = "</pkg:binaryData>";
+        if (flatOpcXml.IndexOf(openTag, StringComparison.Ordinal) < 0) return flatOpcXml;
+
+        var sb = new StringBuilder(flatOpcXml.Length > 1_000_000 ? 4096 : flatOpcXml.Length);
+        int pos = 0;
+        while (pos < flatOpcXml.Length)
+        {
+            int open = flatOpcXml.IndexOf(openTag, pos, StringComparison.Ordinal);
+            if (open < 0)
+            {
+                sb.Append(flatOpcXml, pos, flatOpcXml.Length - pos);
+                break;
+            }
+
+            // 开始标签结束位置：'>'（自闭合的 <pkg:binaryData/> 也一并处理）
+            int tagEnd = flatOpcXml.IndexOf('>', open + openTag.Length);
+            if (tagEnd < 0)
+            {
+                sb.Append(flatOpcXml, pos, flatOpcXml.Length - pos);
+                break;   // 畸形标签：原样保留，交给正规解析器报错
+            }
+            sb.Append(flatOpcXml, pos, open - pos);
+
+            bool selfClosing = flatOpcXml[tagEnd - 1] == '/';
+            if (selfClosing)
+            {
+                pos = tagEnd + 1;   // 空元素，没有载荷，直接跳过整个标签
+                continue;
+            }
+
+            int close = flatOpcXml.IndexOf(closeTag, tagEnd + 1, StringComparison.Ordinal);
+            if (close < 0)
+            {
+                // 没有配对的结束标签：保留原开始标签，并从其后继续扫描（不吞后续正文）
+                sb.Append(flatOpcXml, open, tagEnd + 1 - open);
+                pos = tagEnd + 1;
+                continue;
+            }
+            // 整个 binaryData 块（含标签与载荷）丢弃
+            pos = close + closeTag.Length;
+        }
+        return sb.ToString();
     }
 
     private static void WriteZipEntry(ZipArchive archive, string entryName, byte[] data)

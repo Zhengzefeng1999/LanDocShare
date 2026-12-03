@@ -42,6 +42,7 @@ const REASON_LABELS: Record<string, string> = {
   timeout: 'Office 转换超时或卡住',
   office_stuck: 'Office（WPS/Word）卡住了',
   unreadable: '源文件无法读取或为 0 字节',
+  unsupported_header: '文件头格式不识别（可能是损坏或特殊旧格式，不是 0 字节）',
   empty_text: '文档未提取出有效正文',
 };
 
@@ -66,6 +67,7 @@ function describeFailureReason(reason: string | null | undefined): string {
 const FAILURE_BADGES: { code: string; label: string; tone: 'rose' | 'amber' | 'slate' }[] = [
   { code: 'password_protected', label: '口令保护', tone: 'rose' },
   { code: 'unreadable', label: '文件打不开', tone: 'rose' },
+  { code: 'unsupported_header', label: '格式不识别', tone: 'amber' },
   { code: 'pdf_parse_failed', label: '文件打不开', tone: 'rose' },
   { code: 'too_large', label: '超过体积上限', tone: 'amber' },
   { code: 'ocr_too_large', label: '超过体积上限', tone: 'amber' },

@@ -60,10 +60,13 @@ public static class PdfAndOcrEngine
         if (!File.Exists(filePath))
             return new PdfExtractResult("", "skipped", "unreadable");
 
-        var kind = FileProbe.Classify(filePath);
-        if (kind == FileContentKind.Blocked)
+        var probed = FileProbe.ClassifyDetailed(filePath);
+        if (probed.Kind == FileContentKind.Blocked)
             return new PdfExtractResult("", "skipped", "unreadable");
+        if (probed.Kind == FileContentKind.UnsupportedHeader)
+            return new PdfExtractResult("", "skipped", probed.Reason);
 
+        var kind = probed.Kind;
         if (kind == FileContentKind.Plain)
             return ExtractPlainPdf(filePath, cfg, limits, ct);
 

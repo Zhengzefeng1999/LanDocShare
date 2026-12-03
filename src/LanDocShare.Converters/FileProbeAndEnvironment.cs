@@ -3,7 +3,6 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using LanDocShare.Core.Models;
-using Microsoft.Win32;
 using Windows.Globalization;
 using Windows.Media.Ocr;
 
@@ -13,7 +12,23 @@ public enum FileContentKind
 {
     Plain,
     Encrypted,
-    Blocked
+    Blocked,
+    /// <summary>
+    /// v1.3.3：非空文件，但头部不在白名单里（既不是加密头、OLE、PK、PDF，也不是老 WPS / RTF / Word XML 伪装）。
+    /// 与 <see cref="Blocked"/> 区分：Blocked 是「真的读不到/0 字节」，这个是「读得到但认不出格式」，
+    /// 界面文案不能再误导用户以为源文件是 0 字节。
+    /// </summary>
+    UnsupportedHeader
+}
+
+/// <summary>
+/// v1.3.3：Classify 的带原因版本。Kind 与 <see cref="FileProbe.Classify(string)"/> 一致，
+/// Reason 是可直接落失败清单的中文原因（unsupported_header 时带前 8 字节十六进制）。
+/// </summary>
+public readonly record struct FileProbeResult(FileContentKind Kind, string Reason)
+{
+    public bool IsPlain => Kind == FileContentKind.Plain;
+    public bool IsRunnable => Kind is FileContentKind.Plain or FileContentKind.Encrypted;
 }
 
 /// <summary>
@@ -43,6 +58,15 @@ public static class FileProbe
     private static readonly byte[] ZipPrefix = [0x50, 0x4B, 0x03, 0x04];
     private static readonly byte[] OlePrefix = [0xD0, 0xCF, 0x11, 0xE0];
     private static readonly byte[] PdfPrefix = "%PDF"u8.ToArray();
+    // v1.3.3：老版金山 WPS 2000/2001 原生二进制头 90 FF 57 50 53 32 30 30（= 90 FF "WPS200"）
+    private static readonly byte[] LegacyWpsPrefix = [0x90, 0xFF, 0x57, 0x50, 0x53, 0x32, 0x30, 0x30];
+    // v1.3.3：经典老 WPS 头（WPS for DOS / 早期版本 .wps）
+    private static readonly byte[] ClassicWpsPrefix = [0xFF, 0x00, 0x02, 0x00];
+    // v1.3.3：RTF 伪装 .doc / .wps
+    private static readonly byte[] RtfPrefix = "{\\rtf"u8.ToArray();
+
+    /// <summary>v1.3.3：这些扩展名额外接受老 WPS / RTF / Word XML 伪装头（最终都走 WPS/Word COM 且强制禁用宏）。</summary>
+    private static readonly HashSet<string> LegacyOfficeExts = new(StringComparer.OrdinalIgnoreCase) { ".wps", ".doc", ".docx" };
 
     private static readonly string[] AcrobatCandidates =
     [
@@ -51,35 +75,81 @@ public static class FileProbe
         @"C:\Program Files (x86)\Adobe\Acrobat 11.0\Acrobat\Acrobat.exe"
     ];
 
-    public static FileContentKind Classify(string filePath)
+    public static FileContentKind Classify(string filePath) => ClassifyDetailed(filePath).Kind;
+
+    /// <summary>
+    /// v1.3.3：带原因的版本（保持 <see cref="Classify(string)"/> 签名向后兼容）。
+    /// 重点是把「真读不到 / 0 字节」与「读得到但文件头不识别」分开，不再把后者说成 0 字节：
+    ///   · fs.Length == 0 / 打开失败 / 权限拒绝 → Blocked + unreadable
+    ///   · 非空且头不在白名单 → UnsupportedHeader + unsupported_header: 文件头格式不识别（头部 12-34-...）
+    /// </summary>
+    public static FileProbeResult ClassifyDetailed(string filePath)
     {
         try
         {
             using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            if (fs.Length == 0) return FileContentKind.Blocked;
-            Span<byte> head = stackalloc byte[4];
-            int read = fs.Read(head);
-            if (read < 4)
-            {
-                var extShort = Path.GetExtension(filePath).ToLowerInvariant();
-                return extShort is ".md" or ".txt" ? FileContentKind.Plain : FileContentKind.Blocked;
-            }
-
-            if (head.SequenceEqual(EncryptedPrefix))
-                return FileContentKind.Encrypted;
-            if (head.SequenceEqual(ZipPrefix) || head.SequenceEqual(OlePrefix) || head.SequenceEqual(PdfPrefix))
-                return FileContentKind.Plain;
+            if (fs.Length == 0) return new FileProbeResult(FileContentKind.Blocked, "unreadable");
 
             var ext = Path.GetExtension(filePath).ToLowerInvariant();
-            if (ext is ".md" or ".txt")
-                return FileContentKind.Plain;
 
-            return FileContentKind.Blocked;
+            // 读前 32 字节：老 WPS 头 8 字节、RTF 头 5 字节、XML/HTML 头要跳过 BOM 与空白
+            Span<byte> head = stackalloc byte[32];
+            int read = fs.Read(head);
+            var buf = head[..Math.Max(read, 0)];
+
+            if (buf.Length >= 4 && buf[..4].SequenceEqual(EncryptedPrefix))
+                return new FileProbeResult(FileContentKind.Encrypted, "encrypted");
+            if (buf.Length >= 4 && (buf[..4].SequenceEqual(ZipPrefix) || buf[..4].SequenceEqual(OlePrefix) || buf[..4].SequenceEqual(PdfPrefix)))
+                return new FileProbeResult(FileContentKind.Plain, "plain");
+            if (ext is ".md" or ".txt")
+                return new FileProbeResult(FileContentKind.Plain, "plain");
+
+            // v1.3.3：老式 WPS / RTF / Word XML 伪装的 Office 扩展名白名单（都交回 WPS/Word COM，且强制禁用宏）
+            if (LegacyOfficeExts.Contains(ext) && IsLegacyOfficeHead(buf))
+                return new FileProbeResult(FileContentKind.Plain, "plain");
+
+            // 读得到、非空，但头不在白名单：是「认不出格式」，不是「读不到」
+            return new FileProbeResult(FileContentKind.UnsupportedHeader,
+                $"unsupported_header: 文件头格式不识别（头部 {HexHead(buf)}），可能是损坏或特殊旧格式");
         }
         catch
         {
-            return FileContentKind.Blocked;
+            return new FileProbeResult(FileContentKind.Blocked, "unreadable");
         }
+    }
+
+    /// <summary>
+    /// v1.3.3：老式 Office 兼容文件头识别（针对 .wps/.doc/.docx 扩展名）：
+    ///   1) 老版金山 WPS 2000/2001 原生头 90 FF 57 50 53 32 30 30；
+    ///   2) 经典老 WPS 头 FF 00 02 00；
+    ///   3) RTF 伪装（{\rtf）；
+    ///   4) Word XML / HTML / MHTML 伪装（可选 UTF-8 BOM + 前导空白后的 &lt;?xml / &lt;!doctype html / &lt;html / MIME-Version:，忽略大小写）。
+    /// </summary>
+    public static bool IsLegacyOfficeHead(ReadOnlySpan<byte> head)
+    {
+        if (head.Length >= LegacyWpsPrefix.Length && head[..LegacyWpsPrefix.Length].SequenceEqual(LegacyWpsPrefix)) return true;
+        if (head.Length >= ClassicWpsPrefix.Length && head[..ClassicWpsPrefix.Length].SequenceEqual(ClassicWpsPrefix)) return true;
+        if (head.Length >= RtfPrefix.Length && head[..RtfPrefix.Length].SequenceEqual(RtfPrefix)) return true;
+
+        // 去掉 UTF-8 BOM 与前导空白（空格 / Tab / CR / LF），再看文本型头
+        var i = 0;
+        if (head.Length >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF) i = 3;
+        while (i < head.Length && head[i] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n') i++;
+        var text = Encoding.Latin1.GetString(head[i..]).TrimStart();
+        if (text.Length == 0) return false;
+        if (text.StartsWith("<?xml", StringComparison.OrdinalIgnoreCase)) return true;
+        if (text.StartsWith("<!doctype html", StringComparison.OrdinalIgnoreCase)) return true;
+        if (text.StartsWith("<html", StringComparison.OrdinalIgnoreCase)) return true;
+        if (text.StartsWith("MIME-Version:", StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    /// <summary>头部字节的可读十六进制（最多 8 字节，形如 12-34-56-78）。</summary>
+    public static string HexHead(ReadOnlySpan<byte> head, int maxBytes = 8)
+    {
+        var n = Math.Min(head.Length, Math.Max(1, maxBytes));
+        if (n <= 0) return "(空)";
+        return string.Join("-", head[..n].ToArray().Select(b => b.ToString("X2")));
     }
 
     public static bool IsOoxmlZip(string filePath)
@@ -283,12 +353,16 @@ public static class FileProbe
 
     // ---------------- 环境探测 ----------------
 
+    /// <summary>
+    /// v1.3.3：ProgID 是否「可用」—— 与 <see cref="ComProgIdRegistry.HasServerRegistration"/> 同口径
+    /// （双注册表视图 + CurVer 链 + LocalServer32/InprocServer32 有效值），
+    /// 避免「环境检测说装了、转换却说没检测到（或反过来）」。
+    /// </summary>
     public static bool IsProgIdRegistered(string progId)
     {
         try
         {
-            using var key = Registry.ClassesRoot.OpenSubKey(progId);
-            return key is not null;
+            return ComProgIdRegistry.HasServerRegistration(progId);
         }
         catch
         {

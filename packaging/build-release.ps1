@@ -31,8 +31,8 @@ if ($WithFlavor) {
 # ---- 版本号：三处必须一致（脚本字面量 / Directory.Build.props / AppConstants.Version）----
 # 踩过的坑（2026-11-29）：改完代码忘了升版本号，中心发布的版本号与已装机器相同，
 # 结果「已装机器永远看不到更新」，只能手工换包。这里硬拦：同一版本号不允许重新打包。
-$newVersion = "1.3.5"
-$manifestVersion = "1.3.5"
+$newVersion = "1.3.6"
+$manifestVersion = "1.3.6"
 if ($manifestVersion -ne $newVersion) { throw "脚本内部版本号不一致：`$newVersion=$newVersion，清单 version=$manifestVersion" }
 $propsText = Get-Content -LiteralPath (Join-Path $root "Directory.Build.props") -Raw
 $mProps = [regex]::Match($propsText, '<VersionPrefix>\s*([0-9]+\.[0-9]+\.[0-9]+)\s*</VersionPrefix>')
@@ -231,9 +231,10 @@ if ($NotesFile -and (Test-Path $NotesFile)) {
 } else {
     # 面向普通用户的更新说明：只写「这次修了什么、要不要动」，历史流水在 CHANGELOG.md
     $notes = @(
-        "AI 检索 Skill 经登记中心代查同事知识库时，同事库的「访问流水」现在记录的是真实查询人的 IP 与姓名，不再一律显示中心地址",
-        "转换体积上限：「.pptx」与「.docx」统一按「Word/PPT（新版格式）」那一档计，不再被当成旧格式按另一档拦；调高上限后解封失败记录也随之对齐",
-        "安全边界不变：来源 IP 只用于流水展示，限流、网段与回环权限判定全部仍按真实连接地址"
+        "知识库「修改配置」里的源文件夹改了名/搬了家，以前点完「重新定位…」再保存会报「目录不存在：<旧路径>」，配置存不进去；现在能正常保存并按新位置就地迁移索引（免重转）",
+        "同时改了名又新增了同顶层名目录（如 A\docs 改名后新增 B\docs）不再误报「同名顶层文件夹」冲突",
+        "「重新定位…」只对已保存的源目录显示；选到同一个目录会提示「无需重新定位」而不是生成一条空迁移",
+        "索引与检索行为不变，升级不需要调整任何库设置"
     )
 }
 $manifestTable = @{

@@ -1859,15 +1859,44 @@ public static class LibraryServerBuilder
                     .ToList();
                 if (incoming.SourceFolders.Count == 0)
                     return Results.Json(new { error = "请至少选择一个要共享的文档文件夹" }, statusCode: 400);
+                // v1.3.6（缺陷修复）：编辑**已保存**的自建库时，前端「重新定位…」提交的仍是【旧】路径
+                //（盘上已改名/搬走，Directory.Exists 必然为 false），同时在 folderRelocations 里给出 Old → New 映射。
+                // 旧实现按 incoming.SourceFolders 逐个 Directory.Exists，在本段就报「目录不存在：<旧路径>」，
+                // 根本走不到下面第 2036 行起的重定位分支 —— 这就是「改名后点重新定位无法保存配置」的根因。
+                // 现在：先按映射把待校验目标解析成**有效目录**再查存在性；新建库（existingLib is null）不做任何跳过。
+                var relocationChecks = existingLib is not null && folderRelocations.Count > 0;
+                var effectiveFolders = new List<string>(incoming.SourceFolders.Count);
                 foreach (var f in incoming.SourceFolders)
                 {
                     // 复审第十轮 B-8：\\server、//server、\\?\、\\.\ 开头一律拒绝（后两类会绕过首检进 Directory.Exists 触发出站 SMB）
                     if (f.StartsWith(@"\\") || f.StartsWith("//"))
                         return Results.Json(new { error = $"不支持网络共享路径（{f}），请选择本机硬盘目录" }, statusCode: 400);
-                    if (!Directory.Exists(f))
-                        return Results.Json(new { error = $"目录不存在：{f}" }, statusCode: 400);
+                    var checkDir = f;
+                    if (relocationChecks)
+                    {
+                        var normF = NormalizePathForCompare(f);
+                        foreach (var (rawOld, rawNew) in folderRelocations)
+                        {
+                            if (!string.Equals(NormalizePathForCompare(rawOld), normF, StringComparison.OrdinalIgnoreCase)) continue;
+                            // 映射目标同样不许是 UNC / 设备路径（与下面重定位分支的 IsUnsafeLocalPath 口径一致）
+                            if (rawNew.StartsWith(@"\\") || rawNew.StartsWith("//"))
+                                return Results.Json(new { error = $"不支持网络共享路径（{rawNew}），请选择本机硬盘目录" }, statusCode: 400);
+                            checkDir = rawNew.Trim();
+                            break;
+                        }
+                    }
+                    if (!Directory.Exists(checkDir))
+                        return Results.Json(new
+                        {
+                            error = string.Equals(checkDir, f, StringComparison.Ordinal)
+                                ? $"目录不存在：{f}"
+                                : $"新的文件夹不存在，请确认路径：{checkDir}"
+                        }, statusCode: 400);
+                    effectiveFolders.Add(checkDir);
                 }
-                var (conflict, _) = LibraryIndexingCoordinator.CheckDuplicateTopFolders(incoming.SourceFolders);
+                // 同名顶层目录校验必须对「映射后的有效目录」做：否则「旧目录改名 + 新增与旧名同顶层名目录」
+                // 会把已经不存在的旧名当占位而误报冲突。
+                var (conflict, _) = LibraryIndexingCoordinator.CheckDuplicateTopFolders(effectiveFolders);
                 if (conflict is not null)
                     return Results.Json(new { error = conflict }, statusCode: 400);
 

@@ -27,6 +27,12 @@ using Xunit;
 
 namespace LanDocShare.Tests;
 
+// v1.3.6：本类注入的是**进程级全局**的 LibraryIndexingCoordinator.ComSessionFactoryForTests，
+// 而它自己（以及其它注入点）都靠「注入 → 跑一轮 RunSourceLibraryPass → 还原」的时序来隔离。
+// 以前它没进 NativeRender 串行组，会和真正启动 Office/WPS 的测试并行跑：
+// 并行时工厂被中途换掉/清空 → C3「WPS 坏 → 切 Word」用例偶发 0 篇转换（实测全套跑 1 次红、单跑必绿）。
+// 与本项目其它 COM 相关测试保持一致，归入串行组。
+[Collection("NativeRender")]
 public sealed class V132Batch2Tests : IDisposable
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "landoc-v132b2-" + Guid.NewGuid().ToString("N")[..8]);

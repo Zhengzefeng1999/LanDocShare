@@ -447,6 +447,17 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     return { removed, added, pairs: [], mapping: removed.map(() => -1), multi: true };
   };
 
+  /**
+   * v1.3.6：这个目录是否属于该库**已保存**的源文件夹列表。
+   * 「重新定位…」只对已保存目录有意义——弹窗里刚新加、尚未保存的目录后端不认（不在 existingLib.SourceFolders 里），
+   * 所以按钮在那种情况下不显示，避免误点后被报「不在该知识库的源文件夹列表里」。
+   */
+  const isSavedSourceFolder = (libId: string, folder: string): boolean => {
+    const saved = dashboard.libraries.find((x) => x.profile.id === libId)?.profile.sourceFolders ?? [];
+    const key = String(folder ?? '').trim().toLowerCase();
+    return !!libId && saved.some((f) => String(f ?? '').trim().toLowerCase() === key);
+  };
+
   /** 真正提交保存。extraRelocations 非空时随请求带 folderRelocations（服务端先做零重转迁移再改配置）。 */
   const submitSave = async (
     target: LibraryProfile,
@@ -457,6 +468,24 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     try {
       const payload: Record<string, unknown> = { ...target };
       if (opts?.reprobe ?? reprobeOnSave) payload.reprobe = true;
+      // v1.3.6（缺陷修复）：编辑弹窗里点了「重新定位…」后，editing.sourceFolders 里**故意保留旧路径**
+      // （这样保存失败时 UI 还能显示「旧路径 → 新路径」和「取消迁移」按钮）。
+      // 但提交给服务端的 sourceFolders 必须是**已迁移到新路径**的列表，否则后端会先校验旧路径存在性。
+      // 只改 payload，不动 React 状态。
+      if (target.mode === 'SourceFolders' && extraRelocations.length > 0) {
+        const norm = (v: string) => String(v ?? '').trim().toLowerCase();
+        const mapped = (target.sourceFolders ?? []).map((f) => {
+          const hit = extraRelocations.find((r) => norm(r.oldFolder) === norm(f));
+          return hit ? hit.newFolder : f;
+        });
+        const seen = new Set<string>();
+        payload.sourceFolders = mapped.filter((f) => {
+          const k = norm(f);
+          if (!k || seen.has(k)) return false;
+          seen.add(k);
+          return true;
+        });
+      }
       if (extraRelocations.length > 0) payload.folderRelocations = extraRelocations;
       if (target.mode === 'SourceFolders' && storageRoot.trim()) payload.storageRootDir = storageRoot.trim();
       await apiFetch('/api/v2/admin/libraries/save', { method: 'POST', body: JSON.stringify(payload) });
@@ -673,9 +702,18 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     const picked = await pickNativePath('folder', '选择这个文件夹改名/移动后的新位置（索引会就地迁移，免重建库）');
     if (!picked || !picked.trim()) return;
     const lc = (v: string) => String(v ?? '').trim().toLowerCase();
+    const norm = (v: string) => String(v ?? '').trim().replace(/[\\/]+$/, '').toLowerCase();
+    const selected = picked.trim();
+    // v1.3.6：选到同一个目录（去尾斜杠、忽略大小写）时不清无意义的「自己迁自己」记录，
+    // 否则后端会把它当成一次真实迁移（Old==New 时没有可搬的东西，也容易让人误以为已经换地方了）。
+    if (norm(selected) === norm(oldFolder)) {
+      setFolderRelocations((prev) => prev.filter((r) => norm(r.oldFolder) !== norm(oldFolder)));
+      onNotify('所选目录与当前目录相同，无需重新定位');
+      return;
+    }
     setFolderRelocations((prev) => [
       ...prev.filter((r) => lc(r.oldFolder) !== lc(oldFolder)),
-      { oldFolder, newFolder: picked.trim() },
+      { oldFolder, newFolder: selected },
     ]);
   };
 
@@ -1329,7 +1367,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                           <div className="flex items-center justify-between gap-2">
                             <span className="truncate font-mono">{f}</span>
                             <div className="flex shrink-0 items-center gap-2">
-                              {editing.id && (
+                              {editing.id && isSavedSourceFolder(editing.id, f) && (
                                 <button
                                   type="button"
                                   onClick={() => handleRelocateFolder(f)}

@@ -817,19 +817,30 @@ public sealed class V134ReviewFixesTests : IDisposable
     }
 
     /// <summary>
-    /// #7：主中心返回旧版（1.3.2）、备中心返回新版（1.3.4）——CheckForUpdateAsync 与
-    /// ApplyUpdateAsync 都必须选出备中心的 1.3.4（旧实现在第一家能连上的中心就 break 了）。
+    /// #7：主中心返回旧版、备中心返回新版——CheckForUpdateAsync 与 ApplyUpdateAsync 都必须选出
+    /// 版本号更高的那一份（旧实现在第一家能连上的中心就 break 了）。
+    ///
+    /// 版本号一律相对 AppConstants.Version 推算（旧版 = 当前版本降一个修订号，新版 = 当前版本升一个修订号），
+    /// 绝不能写死 "1.3.2" / "1.3.4"：写死过一次，升版到 1.3.4 当天这个用例就变成「当前已是最新」而假失败。
     /// </summary>
     [Fact]
     public async Task Primary_And_Backup_Centers_Pick_The_Highest_Version()
     {
         var releaseKey = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "rel_id"));
 
-        // 主中心：1.3.2；备中心：1.3.4
+        // 版本号相对当前版本推算：主中心 = 旧版（修订号 -1），备中心 = 新版（修订号 +1）
+        var parts = AppConstants.Version.Split('.');
+        var minorPart = int.Parse(parts[1]);
+        var patchPart = int.Parse(parts[2]);
+        var olderVersion = $"{parts[0]}.{minorPart}.{Math.Max(0, patchPart - 1)}";
+        var newerVersion = $"{parts[0]}.{minorPart}.{patchPart + 1}";
+        Assert.NotEqual(olderVersion, newerVersion);
+
+        // 主中心：旧版；备中心：新版
         var primaryDir = Directory.CreateDirectory(Path.Combine(_root, "primary")).FullName;
         var backupDir = Directory.CreateDirectory(Path.Combine(_root, "backup")).FullName;
-        var primaryZip = WriteManifest("primary", "old-package", "1.3.2", releaseKey);
-        var backupZip = WriteManifest("backup", "new-package", "1.3.4", releaseKey);
+        var primaryZip = WriteManifest("primary", "old-package", olderVersion, releaseKey);
+        var backupZip = WriteManifest("backup", "new-package", newerVersion, releaseKey);
 
         int startPort = 24600;
         async Task<(WebApplication App, int Port, HttpClient Http)> StartCenterAsync(string dir, string zipPath)
@@ -872,11 +883,11 @@ public sealed class V134ReviewFixesTests : IDisposable
 
             var status = await updater.CheckNowAsync();
             Assert.True(status.HasUpdate, status.Error);
-            Assert.Equal("1.3.4", status.LatestVersion);
+            Assert.Equal(newerVersion, status.LatestVersion);
 
             // ApplyUpdateAsync 与 CheckForUpdateAsync 共用同一套择优逻辑（v1.3.4 #7），
             // 所以这里**绝不真的调用它**——单测环境里它会下载安装包、写更新脚本、甚至执行 apply_update.ps1。
-            // 改为直接验共用方法的返回值：两个中心里必须选出「版本号最高」的那一份（1.3.4，来自备中心）。
+            // 改为直接验共用方法的返回值：两个中心里必须选出「版本号最高」的那一份（新版，来自备中心）。
             var selectM = typeof(UpdateService).GetMethod("SelectBestManifestAsync", BindingFlags.Instance | BindingFlags.NonPublic);
             Assert.True(selectM is not null, "找不到 SelectBestManifestAsync 方法");
             var candidates = new List<string> { $"http://127.0.0.1:{primaryPort}", $"http://127.0.0.1:{backupPort}" };
@@ -897,7 +908,7 @@ public sealed class V134ReviewFixesTests : IDisposable
             var pickedManifest = result.GetType().GetField("Item2")!.GetValue(result);
             Assert.Equal($"http://127.0.0.1:{backupPort}", hub);   // 选出的是备中心
             Assert.NotNull(pickedManifest);
-            Assert.Equal("1.3.4",
+            Assert.Equal(newerVersion,
                 pickedManifest!.GetType().GetProperty("Version")!.GetValue(pickedManifest)!.ToString());
         }
         finally

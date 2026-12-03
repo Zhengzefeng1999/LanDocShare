@@ -31,8 +31,8 @@ if ($WithFlavor) {
 # ---- 版本号：三处必须一致（脚本字面量 / Directory.Build.props / AppConstants.Version）----
 # 踩过的坑（2026-11-29）：改完代码忘了升版本号，中心发布的版本号与已装机器相同，
 # 结果「已装机器永远看不到更新」，只能手工换包。这里硬拦：同一版本号不允许重新打包。
-$newVersion = "1.3.2"
-$manifestVersion = "1.3.2"
+$newVersion = "1.3.3"
+$manifestVersion = "1.3.3"
 if ($manifestVersion -ne $newVersion) { throw "脚本内部版本号不一致：`$newVersion=$newVersion，清单 version=$manifestVersion" }
 $propsText = Get-Content -LiteralPath (Join-Path $root "Directory.Build.props") -Raw
 $mProps = [regex]::Match($propsText, '<VersionPrefix>\s*([0-9]+\.[0-9]+\.[0-9]+)\s*</VersionPrefix>')
@@ -231,8 +231,9 @@ if ($NotesFile -and (Test-Path $NotesFile)) {
 } else {
     # 面向普通用户的更新说明：只写「这次修了什么、要不要动」，历史流水在 CHANGELOG.md
     $notes = @(
-        "修复：运行中新建的「挂载已有知识库」一直 0 篇、状态停在「等待校验来源」——现在保存后自己完成首次同步，不用再点「立即扫描更新」",
-        "修复：卡片「立即更新」的完成提示（1.2.35 已修）；普通成员可挂载、AI 检索 skill 会查本机自己的库（1.2.34 起）"
+        "知识库管理：文件夹改名/搬家点「重新定位…」即免重建库；新建自建库必须指定存储位置，库目录自包含（library.db 与 md 同目录，按 库名_库ID 分舱）；老库可一键「迁移存储位置」并校验，零重转",
+        "转换器：32 位 WPS 不再被误报「未检测到」（64/32 位注册表视图都查）；老版 WPS 2001/RTF/Word XML 文件头可识别，不再误判「0 字节」；含图大文档先剥离 Flat OPC 图片载荷，不再撞字符上限",
+        "索引与检索行为不变；老库配置照常启动、照常检索，改库名不会静默挪动磁盘目录"
     )
 }
 $manifestTable = @{

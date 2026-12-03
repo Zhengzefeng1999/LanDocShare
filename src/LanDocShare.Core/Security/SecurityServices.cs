@@ -1093,7 +1093,16 @@ public sealed record AuthDecision(
     string AuditName,
     bool IsOwner,
     string AuthMethod, // "Owner" | "StaticIp" | "DeviceKey" | "BrowserToken" | "LanOpen" | "Denied"
-    bool IsAdmin = false)
+    bool IsAdmin = false,
+    /// <summary>
+    /// v1.3.5：本库应记入访问流水（access_log）的来源 IP。仅在「中心受信公钥签名委托」且委托 JSON 里
+    /// 带了合法 <c>ip</c> 字段时才有值——用于把目标库流水里的「来源 IP」记成真实查询人，而不是代理中心。
+    /// <para>
+    /// <b>这个字段绝不参与任何安全判定</b>：限流、网段/回环判断、权限分层全部继续用真实 TCP 来源 IP。
+    /// null 表示「按真实 TCP IP 记账」（旧版委托与其它所有分支都是这种情况）。
+    /// </para>
+    /// </summary>
+    string? AuditIp = null)
 {
     /// <summary>「可看完整路径与目录树」的判定：本人或经签名证明的管理员。</summary>
     public bool CanBrowsePaths => IsOwner || IsAdmin;
@@ -1448,8 +1457,10 @@ public sealed class PeerAuthService
             return null;
 
         // 委托身份 JSON：{"user":"张三","role":"Member"}（纯 Skill 中心代理一律 Member）
+        // v1.3.5：可选的 "ip" —— 真实查询人 IP，仅用于目标库的访问流水（详见 AuthDecision.AuditIp）。
         string delegatedUser;
         var delegatedRole = UserRole.Member;
+        string? delegatedIp = null;
         try
         {
             var json = Encoding.UTF8.GetString(Convert.FromBase64String(onBehalfB64.Trim()));
@@ -1458,6 +1469,13 @@ public sealed class PeerAuthService
             if (doc.RootElement.TryGetProperty("role", out var r) &&
                 Enum.TryParse<UserRole>(r.GetString(), ignoreCase: true, out var parsed))
                 delegatedRole = parsed;
+            // ip 只是审计展示值：非法/为空一律当作「没有」（回落真实 TCP IP），绝不因此拒绝合法委托
+            if (doc.RootElement.TryGetProperty("ip", out var ipEl) && ipEl.ValueKind == System.Text.Json.JsonValueKind.String)
+            {
+                var normIp = NetworkUtils.NormalizeIp(ipEl.GetString() ?? "");
+                if (normIp.Length is > 0 and <= 64 && System.Net.IPAddress.TryParse(normIp, out _))
+                    delegatedIp = normIp;
+            }
         }
         catch
         {
@@ -1469,8 +1487,10 @@ public sealed class PeerAuthService
         if (replayGuard && !NodeIdentityStore.TryConsumeSeenRequest(devId, sig, nonce: nonce))
             return new AuthDecision(false, 401, "replay detected", delegatedUser, false, "Denied");
 
+        // v1.3.5：AuditIp 只影响访问流水的来源 IP 展示，权限分层（IsOwner/IsAdmin）与上面完全一致
         return new AuthDecision(true, 200, "", delegatedUser, false, "HubDelegated",
-            IsAdmin: delegatedRole is UserRole.Admin or UserRole.SuperAdmin);
+            IsAdmin: delegatedRole is UserRole.Admin or UserRole.SuperAdmin,
+            AuditIp: delegatedIp);
     }
 
     /// <summary>

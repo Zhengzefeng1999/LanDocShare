@@ -7,7 +7,7 @@ namespace LanDocShare.Core.Models;
 
 public static class AppConstants
 {
-    public const string Version = "1.3.4";
+    public const string Version = "1.3.5";
     public const int DefaultLibraryPort = 8766;
     public const int DefaultRegistryPort = 8767;
     public const int DefaultUdpDiscoveryPort = 48766;
@@ -558,9 +558,16 @@ public sealed record ConversionLimits(
         Math.Max(FlatOpcChars * 3, RelaxedMinFlatOpcChars));
 
     /// <summary>该扩展名的输入上限（字节）。未知扩展名按旧版规则落到「旧 Office 二进制」一档。</summary>
+    /// <remarks>
+    /// v1.3.5：<c>.pptx</c> 原先隐式依赖默认分支（又被 v1.3.4 #5 改成按原扩展名取档后，行为面变成不可预期），
+    /// 现补上显式分支：与 <c>.docx</c> 同属 OOXML，统一走 <see cref="OfficeBytes"/>（MaxOfficeDocMb 档），
+    /// 不再落入 <c>_ =&gt;</c> 的 <see cref="LegacyOfficeBytes"/>（MaxLegacyOfficeMb 档）。
+    /// 同一个方法同时驱动 <see cref="UnblocksLimitFailure"/>，所以「调高上限后解封被拦失败记录」也随之对齐。
+    /// </remarks>
     public long MaxInputBytesFor(string ext) => (ext ?? "").ToLowerInvariant() switch
     {
-        ".docx" or ".pptx" => OfficeBytes,
+        ".docx" => OfficeBytes,
+        ".pptx" => OfficeBytes,
         ".pdf" => PdfTextBytes,
         ".md" or ".txt" => PlainTextBytes,
         _ => LegacyOfficeBytes

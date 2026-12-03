@@ -193,7 +193,12 @@ public static class LibraryServerBuilder
             if (!decision.Allowed)
                 RecordDenied(clientIp, SanitizeDeniedName(decision.AuditName, claimedName), ctx.Request.Path, decision.HttpStatus, host);
 
-            return (decision.Allowed, decision, clientIp, query);
+            // v1.3.5：只有「放行 + 中心签名委托带了合法查询人 IP」才把审计/查看者 IP 换成真实查询人。
+            // 上面所有安全判断（限流 / 鉴权 / 回环绕令牌 / 网段）用的全是真实 TCP clientIp，不受这个值影响；
+            // 这里只决定「写进访问流水与 viewerIp 的来源 IP」。
+            var auditIp = decision.Allowed && !string.IsNullOrWhiteSpace(decision.AuditIp) ? decision.AuditIp! : clientIp;
+
+            return (decision.Allowed, decision, auditIp, query);
         }
 
         bool IsLocalOwnerAdmin(HttpContext ctx)

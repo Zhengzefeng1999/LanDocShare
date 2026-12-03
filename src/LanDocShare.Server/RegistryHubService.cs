@@ -3284,7 +3284,7 @@ public static class RegistryHubServerHost
                 {
                     var hits = await ProxyPeerSearchAsync(store, e, query, extFilter, limit, cts.Token,
                         libSelector.Length > 0 ? libSelector : null, id.Name, id.Name,
-                        titleOnly ? "title" : "").ConfigureAwait(false);
+                        titleOnly ? "title" : "", onBehalfIp: ip).ConfigureAwait(false);
                     return ((RegisteredLibraryEntry?)e, hits);
                 }
                 catch (OperationCanceledException)
@@ -3535,11 +3535,23 @@ public static class RegistryHubServerHost
     /// 放 X-LanDoc-On-Behalf-Of，中心私钥对 landoc-delegation|device|ts|nonce|target|onBehalfB64 的
     /// 独立绑定签名放 X-LanDoc-On-Behalf-Sig。纯 Skill 中心代理一律 role=Member：
     /// 同事库严格按普通成员对待（隐藏目录路径），但审计记录的是真实查询人。
+    /// <para>
+    /// v1.3.5：额外把「真实查询人 IP」签进委托 JSON 的 <c>ip</c> 字段，目标库据此把访问流水的来源 IP
+    /// 记成真实查询人而不是中心自己的 TCP IP。<b>只影响审计展示与记录</b>——目标库的所有安全判定
+    /// （限流、网段、回环私有权限）仍严格按真实 TCP 来源判定，绝不受这个字段影响。
+    /// 旧版本目标库不认识这个字段，JSON 里多一个键对它无害（向前兼容）。
+    /// </para>
     /// </summary>
     private static void AddHubDelegationHeaders(
-        RegistryHubStore store, HttpRequestMessage req, Dictionary<string, string> signed, string onBehalfUser)
+        RegistryHubStore store, HttpRequestMessage req, Dictionary<string, string> signed, string onBehalfUser,
+        string? onBehalfIp = null)
     {
-        var onBehalfJson = System.Text.Json.JsonSerializer.Serialize(new { user = onBehalfUser, role = "Member" });
+        // 只有真正能解析成一个 IP 才写进委托 JSON；拿不到/不是 IP → 保持旧格式（绝不让脏值进审计）
+        var normIp = NetworkUtils.NormalizeIp(onBehalfIp ?? "");
+        bool hasIp = normIp.Length is > 0 and <= 64 && System.Net.IPAddress.TryParse(normIp, out _);
+        var onBehalfJson = hasIp
+            ? System.Text.Json.JsonSerializer.Serialize(new { user = onBehalfUser, role = "Member", ip = normIp })
+            : System.Text.Json.JsonSerializer.Serialize(new { user = onBehalfUser, role = "Member" });
         var onBehalfB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(onBehalfJson));
         signed.TryGetValue("X-LanDoc-Device", out var dev);
         signed.TryGetValue("X-LanDoc-Ts", out var ts);
@@ -3553,7 +3565,7 @@ public static class RegistryHubServerHost
         RegistryHubStore store, RegisteredLibraryEntry entry,
         string query, string extFilter, int limit, CancellationToken ct,
         string? libSelector = null, string? onBehalfUser = null, string? verifiedSelfName = null,
-        string field = "")
+        string field = "", string? onBehalfIp = null)
     {
         if (!RegistryHubStore.SkillVisibleLibrary(entry)) return null;
         var scheme = entry.Https ? "https" : "http";
@@ -3580,8 +3592,9 @@ public static class RegistryHubServerHost
             foreach (var (hk, hv) in signed)
                 req.Headers.TryAddWithoutValidation(hk, hv);
             // P1-1：中心代理委托 —— 同事库（≥v1.3.1）据此把审计姓名覆盖成真实查询人，且严格按普通成员对待
+            // v1.3.5：同时带上真实查询人 IP（只用于目标库的访问流水，不参与任何安全判定）
             if (!string.IsNullOrWhiteSpace(onBehalfUser))
-                AddHubDelegationHeaders(store, req, signed, onBehalfUser);
+                AddHubDelegationHeaders(store, req, signed, onBehalfUser, onBehalfIp);
             using var resp = await PeerProxyHttp.SendAsync(req, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode) return null;
             // P2-2：响应体 2 MB 上限（流式截断检测）；超限返回 null → 该库记入 unreachable
@@ -3653,19 +3666,20 @@ public static class RegistryHubServerHost
         // P2-4：搜索阶段记录的合成句柄映射（仅中心内部使用，绝不回传客户端）
         string? mappedPath = store.TryResolveSyntheticDocRef(entry.Key, docRef, out var mp) ? mp : null;
 
-        var payload = await FetchPeerTablesOnceAsync(store, baseUri, entry, docRef, path, libParam, ct, onBehalfUser).ConfigureAwait(false);
+        var payload = await FetchPeerTablesOnceAsync(store, baseUri, entry, docRef, path, libParam, ct, onBehalfUser, clientIp).ConfigureAwait(false);
         if (payload is null && docRef.Length > 0 && !string.IsNullOrWhiteSpace(mappedPath))
         {
             // P2-4：老库对 ？doc_ref= 返回 400/404（不认识这个字段）→ 中心内部自动转 ？path=<relPath> 代取。
             // 响应仍只向客户端返回纯文件名。
-            payload = await FetchPeerTablesOnceAsync(store, baseUri, entry, "", mappedPath, libParam, ct, onBehalfUser).ConfigureAwait(false);
+            payload = await FetchPeerTablesOnceAsync(store, baseUri, entry, "", mappedPath, libParam, ct, onBehalfUser, clientIp).ConfigureAwait(false);
         }
         return payload;
     }
 
     private static async Task<(string File, int Count, JsonElement Tables)?> FetchPeerTablesOnceAsync(
         RegistryHubStore store, Uri baseUri, RegisteredLibraryEntry entry,
-        string docRef, string path, string? libParam, CancellationToken ct, string? onBehalfUser)
+        string docRef, string path, string? libParam, CancellationToken ct, string? onBehalfUser,
+        string? onBehalfIp = null)
     {
         var pathAndQuery = docRef.Length > 0
             ? $"/api/tables?doc_ref={Uri.EscapeDataString(docRef)}"
@@ -3681,7 +3695,7 @@ public static class RegistryHubServerHost
             foreach (var (hk, hv) in signed)
                 req.Headers.TryAddWithoutValidation(hk, hv);
             if (!string.IsNullOrWhiteSpace(onBehalfUser))
-                AddHubDelegationHeaders(store, req, signed, onBehalfUser);
+                AddHubDelegationHeaders(store, req, signed, onBehalfUser, onBehalfIp);
             // P2-2：共享 HttpClient 不再带每请求超时 → 用 linked CTS 保持原来的 4 秒上限
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(4));

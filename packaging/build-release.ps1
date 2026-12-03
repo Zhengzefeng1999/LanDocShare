@@ -31,8 +31,8 @@ if ($WithFlavor) {
 # ---- 版本号：三处必须一致（脚本字面量 / Directory.Build.props / AppConstants.Version）----
 # 踩过的坑（2026-11-29）：改完代码忘了升版本号，中心发布的版本号与已装机器相同，
 # 结果「已装机器永远看不到更新」，只能手工换包。这里硬拦：同一版本号不允许重新打包。
-$newVersion = "1.3.4"
-$manifestVersion = "1.3.4"
+$newVersion = "1.3.5"
+$manifestVersion = "1.3.5"
 if ($manifestVersion -ne $newVersion) { throw "脚本内部版本号不一致：`$newVersion=$newVersion，清单 version=$manifestVersion" }
 $propsText = Get-Content -LiteralPath (Join-Path $root "Directory.Build.props") -Raw
 $mProps = [regex]::Match($propsText, '<VersionPrefix>\s*([0-9]+\.[0-9]+\.[0-9]+)\s*</VersionPrefix>')
@@ -231,13 +231,9 @@ if ($NotesFile -and (Test-Path $NotesFile)) {
 } else {
     # 面向普通用户的更新说明：只写「这次修了什么、要不要动」，历史流水在 CHANGELOG.md
     $notes = @(
-        "整库迁移更安全：只清理本次核对通过的数据库/日志/Markdown 副本，旧目录里的其他文件原样保留并在结果里列出",
-        "文件夹更名/搬家：一次改多个（含互换名字）不再乱配，多对多时逐个下拉选择对应关系；索引改写单事务，失败全回滚",
-        "迁移中的库不会被后台重载/自动恢复抢着重开，卡片显示「迁移中」并暂时禁用相关按钮，其他库照常扫描检索",
-        "排队与联合检索：单库卡在「排队中」的问题修掉；补查沿用首轮完整条件，按库精确合并，超时库数不再对不上",
-        "转换限额：直读类文件走快路径不再先扣队列额度；调整按类型上限只解封对应类型，已忽略的文件不会被重新解封",
-        "「仅标题」与部门范围在三层（桌面/Skill/登记中心）口径统一，对老版本对端自动二次过滤并提示；主备中心同时在线时取版本最新的",
-        "索引与检索行为不变，升级不需要调整任何库设置"
+        "AI 检索 Skill 经登记中心代查同事知识库时，同事库的「访问流水」现在记录的是真实查询人的 IP 与姓名，不再一律显示中心地址",
+        "转换体积上限：「.pptx」与「.docx」统一按「Word/PPT（新版格式）」那一档计，不再被当成旧格式按另一档拦；调高上限后解封失败记录也随之对齐",
+        "安全边界不变：来源 IP 只用于流水展示，限流、网段与回环权限判定全部仍按真实连接地址"
     )
 }
 $manifestTable = @{

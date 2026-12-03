@@ -1375,95 +1375,134 @@ public sealed class LibraryIndex : IDisposable
     }
 
     /// <summary>
-    /// v1.3.3（模块 A）：源文件夹被改名 / 移动后的「零重转重定位」。
-    /// <para>
-    /// 磁盘：当 <paramref name="oldTop"/> 与 <paramref name="newTop"/> 不同时，把
-    /// <c>&lt;MarkdownRootDir&gt;\&lt;oldTop&gt;</c> 搬到 <c>&lt;MarkdownRootDir&gt;\&lt;newTop&gt;</c>
-    /// （目标已存在时逐个文件安全迁入，绝不覆盖新目录里已有的同名文件，最后清掉空目录）。
-    /// </para>
-    /// <para>
-    /// 索引：单个事务里就地改写 <c>documents</c> 的 <c>source_path</c> 与（必要时）<c>rel_path</c>，
-    /// 并清掉 <c>withdrawn</c> / <c>source_missing</c> 标记。<b>故意不动 title / content</b>——
-    /// documents_au 触发器只监听 OF title, content，所以这次改写不会触发 FTS5 重建，秒级生效。
-    /// </para>
-    /// <para>调用方必须先 <c>WaitLibraryIdle</c> 确保该库没在扫，否则可能与扫描写事务撞车。</para>
+    /// v1.3.3（模块 A）：源文件夹被改名 / 移动后的「零重转重定位」（单目录入口，等价于 1 元素批）。
     /// </summary>
     /// <returns>成功返回 (改写文档数, 改写失败记录数, 是否实际搬了 md 目录)；不适用（挂载库/已释放/参数无效）返回 null。</returns>
     public (int UpdatedDocs, int UpdatedFailures, bool MovedMdDir)? RelocateSourceFolder(
         string oldFolder, string newFolder, string oldTop, string newTop)
+        => RelocateSourceFoldersBatch([(oldFolder, newFolder, oldTop, newTop)]);
+
+    /// <summary>
+    /// v1.3.4 #2：批量「零重转重定位」——两阶段原子改写，支持 A↔B 顶层目录名互换、一批多对多。
+    /// <para>
+    /// 磁盘：阶段 1 把所有需要改名的 <c>&lt;MarkdownRootDir&gt;\&lt;oldTop&gt;</c> 搬到唯一临时目录
+    /// <c>.__reloc_tmp_&lt;guid&gt;_&lt;i&gt;</c>（互不相撞）；阶段 2 再搬入 <c>&lt;newTop&gt;</c>——
+    /// 目标已存在同名残留旧副本时，用本批正在生效的副本覆盖（<c>File.Move(..., overwrite: true)</c>），
+    /// 保证检索正文、取表、打开副本三处 100% 一致。
+    /// </para>
+    /// <para>
+    /// 索引：单个事务里两阶段改写。阶段 1 把本批所有需改 <c>rel_path</c> 的行先改到唯一中转值
+    /// <c>__reloc_tmp_&lt;guid&gt;/&lt;k&gt;/&lt;rowId&gt;</c>；阶段 2 删掉任何「非本批」却占着目标 rel_path 的
+    /// 已撤回/陈旧冲突行，再把本批行一次性改到最终值。<b>故意不动 title / content</b>——
+    /// documents_au 触发器只监听 OF title, content，所以不触发 FTS5 重建，秒级生效，且零丢行。
+    /// </para>
+    /// <para>调用方必须先 <c>WaitLibraryIdle</c> 确保该库没在扫，否则可能与扫描写事务撞车。</para>
+    /// </summary>
+    public (int UpdatedDocs, int UpdatedFailures, bool MovedMdDir)? RelocateSourceFoldersBatch(
+        IReadOnlyList<(string OldFolder, string NewFolder, string OldTop, string NewTop)> items)
     {
         if (_disposed) return null;
         if (Profile.Mode != LibraryMode.SourceFolders) return null;
-        if (string.IsNullOrWhiteSpace(oldFolder) || string.IsNullOrWhiteSpace(newFolder)) return null;
+        if (items is null || items.Count == 0) return null;
 
-        string oldRoot, newRoot;
-        try
+        // ---- 参数归一化：过滤掉无效项，并给每项算好旧根/新根/旧顶层/新顶层 ----
+        var work = new List<(string OldRoot, string NewRoot, string OldTopRel, string NewTopRel, bool TopChanged)>();
+        foreach (var (of, nf, ot, nt) in items)
         {
-            oldRoot = NormDir(Path.GetFullPath(oldFolder.Trim()));
-            newRoot = NormDir(Path.GetFullPath(newFolder.Trim()));
+            if (string.IsNullOrWhiteSpace(of) || string.IsNullOrWhiteSpace(nf)) continue;
+            string oldRoot, newRoot;
+            try
+            {
+                oldRoot = NormDir(Path.GetFullPath(of.Trim()));
+                newRoot = NormDir(Path.GetFullPath(nf.Trim()));
+            }
+            catch { continue; }
+            if (oldRoot.Length == 0 || newRoot.Length == 0) continue;
+            var oldTopRel = NormalizeRelPath(ot ?? "").Trim('/');
+            var newTopRel = NormalizeRelPath(nt ?? "").Trim('/');
+            work.Add((oldRoot, newRoot, oldTopRel, newTopRel,
+                !string.Equals(oldTopRel, newTopRel, StringComparison.OrdinalIgnoreCase)));
         }
-        catch { return null; }
-        if (oldRoot.Length == 0 || newRoot.Length == 0) return null;
+        if (work.Count == 0) return null;
 
-        bool topChanged = !string.Equals((oldTop ?? "").Trim(), (newTop ?? "").Trim(), StringComparison.OrdinalIgnoreCase);
-        var oldTopRel = NormalizeRelPath(oldTop ?? "").Trim('/');
-        var newTopRel = NormalizeRelPath(newTop ?? "").Trim('/');
+        var token = "__reloc_tmp_" + Guid.NewGuid().ToString("N");
 
         lock (_writeLock)
         {
             if (_disposed) return null;
 
-            // ---------- 1) 磁盘 md 顶层目录搬移 ----------
+            // ---------- 1) 磁盘 md 顶层目录：两阶段搬移（先全搬到临时目录，再统一落位）----------
             bool movedMd = false;
-            if (topChanged && oldTopRel.Length > 0 && newTopRel.Length > 0 && !string.IsNullOrWhiteSpace(MarkdownRootDir))
+            var mdRoot = MarkdownRootDir;
+            var tempDirs = new List<(string Temp, string Final)>();
+            if (!string.IsNullOrWhiteSpace(mdRoot))
             {
-                var oldMdSub = Path.Combine(MarkdownRootDir, oldTopRel);
-                var newMdSub = Path.Combine(MarkdownRootDir, newTopRel);
-                if (Directory.Exists(oldMdSub))
+                // 阶段 1：oldTop → 唯一临时目录（A↔B 互换时绝不碰撞）
+                for (int i = 0; i < work.Count; i++)
                 {
-                    if (!Directory.Exists(newMdSub))
+                    var (_, _, oldTopRel, newTopRel, topChanged) = work[i];
+                    if (!topChanged || oldTopRel.Length == 0 || newTopRel.Length == 0) continue;
+                    var oldMdSub = Path.Combine(mdRoot, oldTopRel);
+                    if (!Directory.Exists(oldMdSub)) continue;
+                    var tmp = Path.Combine(mdRoot, $"{token}_{i}");
+                    try
                     {
-                        try
-                        {
-                            Directory.CreateDirectory(Path.GetDirectoryName(newMdSub)!);
-                            Directory.Move(oldMdSub, newMdSub);
-                            movedMd = true;
-                        }
-                        catch
-                        {
-                            // 跨卷搬移 / 被占用：退回「复制 + 保留旧目录」，索引改写照常进行
-                            CopyTreeBestEffort(oldMdSub, newMdSub);
-                        }
+                        Directory.CreateDirectory(Path.GetDirectoryName(tmp)!);
+                        Directory.Move(oldMdSub, tmp);
+                        tempDirs.Add((tmp, Path.Combine(mdRoot, newTopRel)));
                     }
-                    else
+                    catch
                     {
-                        // 两边都在：逐文件迁入，不碰新目录里已有的同名文件（它可能是更新的一版）。
-                        // 目录搬移失败（被占用 / 跨卷）不能阻断索引改写——索引改对了才是用户要的效果，
-                        // 副本没搬动的，下一轮增量扫描会按 rel_path 重新写一份到新位置。
+                        // 跨卷 / 被占用：退回「复制 + 保留旧目录」，索引改写照常进行
                         try
                         {
-                            foreach (var file in Directory.EnumerateFiles(oldMdSub, "*", SearchOption.AllDirectories))
-                            {
-                                var rel = Path.GetRelativePath(oldMdSub, file);
-                                var dest = Path.Combine(newMdSub, rel);
-                                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-                                if (!File.Exists(dest)) File.Move(file, dest);
-                            }
-                            TryDeleteEmptyTree(oldMdSub);
+                            CopyTreeBestEffort(oldMdSub, tmp);
+                            tempDirs.Add((tmp, Path.Combine(mdRoot, newTopRel)));
                         }
-                        catch { /* 尽力而为：索引已就绪，副本由增量扫描补齐 */ }
+                        catch { }
+                    }
+                }
+
+                // 阶段 2：临时目录 → 最终目录
+                foreach (var (tmp, final) in tempDirs)
+                {
+                    try
+                    {
+                        if (!Directory.Exists(tmp)) continue;
+                        Directory.CreateDirectory(Path.GetDirectoryName(final)!);
+                        if (!Directory.Exists(final))
+                        {
+                            Directory.Move(tmp, final);
+                        }
+                        else
+                        {
+                            // 目标已有残留同名旧副本：用本批正在生效的副本覆盖（保证正文与索引一致）
+                            foreach (var file in Directory.EnumerateFiles(tmp, "*", SearchOption.AllDirectories))
+                            {
+                                var rel = Path.GetRelativePath(tmp, file);
+                                var dest = Path.Combine(final, rel);
+                                try
+                                {
+                                    Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                                    File.Move(file, dest, overwrite: true);
+                                }
+                                catch { /* 单个文件搬不动不阻断整体，索引里已指向最终路径 */ }
+                            }
+                            TryDeleteEmptyTree(tmp);
+                        }
                         movedMd = true;
                     }
+                    catch { /* 尽力而为：索引已就绪，副本可由增量扫描补齐 */ }
                 }
             }
 
-            // ---------- 2) SQLite 单事务就地改写 ----------
+            // ---------- 2) SQLite 单事务、两阶段就地改写 ----------
             using var conn = OpenPrimaryConnection(readOnly: false);
             using var tx = conn.BeginTransaction();
             int updatedDocs = 0, updatedFailures = 0;
 
-            // 2a) documents：先取快照，再逐行改（避免边读游标边写同一张表）
-            var docRows = new List<(long RowId, string Rel, string Src)>();
+            // 2a) documents：先一次性快照本批全部匹配行（记下归属批下标 k 与最终 newRel/newSrc）
+            var docPlan = new List<(long RowId, int Batch, string Rel, string Src, string NewRel, string NewSrc, bool Changed)>();
             using (var sel = conn.CreateCommand())
             {
                 sel.Transaction = tx;
@@ -1473,32 +1512,62 @@ public sealed class LibraryIndex : IDisposable
                 {
                     var rel = r.IsDBNull(1) ? "" : r.GetString(1);
                     var src = r.IsDBNull(2) ? "" : r.GetString(2);
-                    if (UnderOldRoot(src, oldRoot) || UnderOldTop(rel, oldTopRel, topChanged))
-                        docRows.Add((r.GetInt64(0), rel, src));
+                    // 一行只归属第一个匹配的批：批内不重不漏
+                    for (int k = 0; k < work.Count; k++)
+                    {
+                        var (oldRoot, newRoot, oldTopRel, newTopRel, topChanged) = work[k];
+                        if (!UnderOldRoot(src, oldRoot) && !UnderOldTop(rel, oldTopRel, topChanged)) continue;
+                        var newRel = RemapRelPath(rel, oldTopRel, newTopRel, topChanged);
+                        docPlan.Add((r.GetInt64(0), k, rel, src, newRel,
+                            RemapSourcePath(src, oldRoot, newRoot),
+                            !string.Equals(newRel, rel, StringComparison.Ordinal)));
+                        break;
+                    }
                 }
             }
 
-            foreach (var (rowId, rel, src) in docRows)
+            // 阶段 1：所有需改 rel_path 的行先挪到唯一中转值（避免 A↔B 互换时撞 UNIQUE 约束）
+            foreach (var p in docPlan)
             {
-                var newSrc = RemapSourcePath(src, oldRoot, newRoot);
-                var newRel = RemapRelPath(rel, oldTopRel, newTopRel, topChanged);
-                if (!string.Equals(newRel, rel, StringComparison.Ordinal))
+                if (!p.Changed) continue;
+                ExecuteNonQuery(conn, tx,
+                    "UPDATE documents SET rel_path = $tmp WHERE rowid = $id",
+                    ("$tmp", $"{token}/{p.Batch}/{p.RowId}"), ("$id", p.RowId));
+            }
+
+            // 阶段 2a：清掉「非本批」却占着目标 rel_path 的冲突行（陈旧/已撤回的重复行）
+            var planRowIds = docPlan.Select(p => p.RowId).ToHashSet();
+            foreach (var p in docPlan)
+            {
+                if (!p.Changed) continue;
+                var stale = new List<long>();
+                using (var sel = conn.CreateCommand())
                 {
-                    // rel_path 有唯一约束：先删掉「占着新 rel_path 的其它旧行」再改
-                    ExecuteNonQuery(conn, tx, "DELETE FROM documents WHERE rel_path = $r AND rowid != $id",
-                        ("$r", newRel), ("$id", rowId));
+                    sel.Transaction = tx;
+                    sel.CommandText = "SELECT rowid FROM documents WHERE rel_path = $r AND rowid != $id";
+                    sel.Parameters.AddWithValue("$r", p.NewRel);
+                    sel.Parameters.AddWithValue("$id", p.RowId);
+                    using var rr = sel.ExecuteReader();
+                    while (rr.Read()) stale.Add(rr.GetInt64(0));
                 }
+                foreach (var rowId in stale.Where(id => !planRowIds.Contains(id)))
+                    ExecuteNonQuery(conn, tx, "DELETE FROM documents WHERE rowid = $id", ("$id", rowId));
+            }
+
+            // 阶段 2b：本批行一次性落位到最终 rel_path / source_path，并清撤回与缺失标记
+            foreach (var p in docPlan)
+            {
                 // 只动路径与标记：title / content 一列不碰 → documents_au 不触发，FTS5 零重建
                 updatedDocs += ExecuteNonQuery(conn, tx,
                     "UPDATE documents SET rel_path = $rel, source_path = $src, withdrawn = 0, source_missing = 0 " +
                     "WHERE rowid = $id AND (rel_path != $rel OR source_path != $src OR ifnull(withdrawn,0) != 0 OR ifnull(source_missing,0) != 0)",
-                    ("$rel", newRel), ("$src", newSrc), ("$id", rowId));
+                    ("$rel", p.NewRel), ("$src", p.NewSrc), ("$id", p.RowId));
             }
 
-            // 2b) failures：同步改路径并清 missing，失败清单才会跟着新目录走
+            // 2c) failures：同款两阶段（rel_path 是主键，互换时同样会撞）
             if (HasTable(conn, "failures"))
             {
-                var failRows = new List<(string Rel, string Src)>();
+                var failPlan = new List<(string Rel, int Batch, string NewRel, string NewSrc, bool Changed)>();
                 using (var sel = conn.CreateCommand())
                 {
                     sel.Transaction = tx;
@@ -1508,23 +1577,39 @@ public sealed class LibraryIndex : IDisposable
                     {
                         var rel = r.IsDBNull(0) ? "" : r.GetString(0);
                         var src = r.IsDBNull(1) ? "" : r.GetString(1);
-                        if (UnderOldRoot(src, oldRoot) || UnderOldTop(rel, oldTopRel, topChanged))
-                            failRows.Add((rel, src));
+                        for (int k = 0; k < work.Count; k++)
+                        {
+                            var (oldRoot, newRoot, oldTopRel, newTopRel, topChanged) = work[k];
+                            if (!UnderOldRoot(src, oldRoot) && !UnderOldTop(rel, oldTopRel, topChanged)) continue;
+                            var newRel = RemapRelPath(rel, oldTopRel, newTopRel, topChanged);
+                            failPlan.Add((rel, k, newRel, RemapSourcePath(src, oldRoot, newRoot),
+                                !string.Equals(newRel, rel, StringComparison.Ordinal)));
+                            break;
+                        }
                     }
                 }
-                foreach (var (rel, src) in failRows)
+
+                // 阶段 1：改到唯一中转值
+                foreach (var p in failPlan)
                 {
-                    var newSrc = RemapSourcePath(src, oldRoot, newRoot);
-                    var newRel = RemapRelPath(rel, oldTopRel, newTopRel, topChanged);
-                    if (!string.Equals(newRel, rel, StringComparison.Ordinal))
-                    {
-                        // 新 rel_path 已被别的失败行占着（两张旧行指向同一篇）：以本次为准，先清旧行
-                        ExecuteNonQuery(conn, tx, "DELETE FROM failures WHERE rel_path = $r", ("$r", newRel));
-                    }
+                    if (!p.Changed) continue;
+                    ExecuteNonQuery(conn, tx,
+                        "UPDATE failures SET rel_path = $tmp WHERE rel_path = $r",
+                        ("$tmp", FailRelTemp(token, p.Batch, p.Rel)), ("$r", p.Rel));
+                }
+                // 阶段 2a：清掉占着目标 rel_path 的旧行（以本批为准）
+                foreach (var p in failPlan)
+                {
+                    if (!p.Changed) continue;
+                    ExecuteNonQuery(conn, tx, "DELETE FROM failures WHERE rel_path = $r", ("$r", p.NewRel));
+                }
+                // 阶段 2b：落位到最终值并清 missing
+                foreach (var p in failPlan)
+                {
+                    var fromRel = p.Changed ? FailRelTemp(token, p.Batch, p.Rel) : p.Rel;
                     updatedFailures += ExecuteNonQuery(conn, tx,
-                        "UPDATE failures SET rel_path = $nr, source_path = $src, source_missing = 0 " +
-                        "WHERE rel_path = $r AND (rel_path != $nr OR source_path != $src OR ifnull(source_missing,0) != 0)",
-                        ("$nr", newRel), ("$src", newSrc), ("$r", rel));
+                        "UPDATE failures SET rel_path = $nr, source_path = $src, source_missing = 0 WHERE rel_path = $or",
+                        ("$nr", p.NewRel), ("$src", p.NewSrc), ("$or", fromRel));
                 }
             }
 
@@ -1532,6 +1617,22 @@ public sealed class LibraryIndex : IDisposable
             InvalidateShortCache();
             return (updatedDocs, updatedFailures, movedMd);
         }
+    }
+
+    /// <summary>failures 两阶段中转值的稳定命名（同一 rel 在阶段 1/2 用同一个值）。</summary>
+    private static string FailRelTemp(string token, int batch, string rel)
+        => $"{token}/f{batch}/{StableHash(rel)}";
+
+    /// <summary>稳定短哈希：让中转值在同一次批处理里对同一 rel 恒定（避免两行互相覆盖）。</summary>
+    private static string StableHash(string? s)
+    {
+        uint h = 2166136261u;
+        foreach (var ch in s ?? "")
+        {
+            h ^= ch;
+            h *= 16777619u;
+        }
+        return h.ToString("x8");
     }
 
     /// <summary>路径归一化（去尾分隔符、反斜杠统一），用于「旧根前缀」比较。</summary>
@@ -2033,10 +2134,12 @@ public sealed class LibraryIndex : IDisposable
             var toDelete = new List<string>();
             using (var cmd = conn.CreateCommand())
             {
-                cmd.CommandText = "SELECT rel_path, reason, src_size, COALESCE(reason_code,'') FROM failures";
+                // v1.3.4 #5：只看 ignored = 0 —— 用户手动「忽略」的失败记录绝不因为调高上限被清掉
+                cmd.CommandText = "SELECT rel_path, reason, src_size, COALESCE(reason_code,'') FROM failures WHERE ifnull(ignored,0) = 0";
                 using var r = cmd.ExecuteReader();
                 while (r.Read())
                 {
+                    var relPath = r.GetString(0);
                     var reasonCode = r.IsDBNull(3) ? "" : r.GetString(3);
                     var reason = r.GetString(1);
                     if (string.IsNullOrWhiteSpace(reasonCode))
@@ -2044,9 +2147,11 @@ public sealed class LibraryIndex : IDisposable
                         int split = reason.IndexOf(": ", StringComparison.Ordinal);
                         reasonCode = split > 0 ? reason[..split] : reason;
                     }
+                    // v1.3.4 #5：按「原文件扩展名」对应的类别上限比对（rel_path 末尾的 .md 要去掉）。
+                    // 调高 MaxPlainTextMb 只该解封 .txt/.md，绝不影响 .doc/.docx/.pdf/.pptx。
                     // ocr_too_large 记录的文件可能同时超过新的文字层上限吗？可能性极低（OCR 上限 ≤ 文字层上限），重试后自然再判
-                    if (limits.UnblocksLimitFailure(reasonCode, r.GetInt64(2)))
-                        toDelete.Add(r.GetString(0));
+                    if (limits.UnblocksLimitFailure(reasonCode, r.GetInt64(2), OriginalExtensionOf(relPath)))
+                        toDelete.Add(relPath);
                 }
             }
             foreach (var rel in toDelete)
@@ -2145,6 +2250,19 @@ public sealed class LibraryIndex : IDisposable
             }
         }
         return (total, visible, Math.Max(0, total - visible), gone, failRows.Count, ignoredFailed, failRows, ignoredRows);
+    }
+
+    /// <summary>
+    /// v1.3.4 #5：从 rel_path 反推「原文件扩展名」（去掉末尾的 .md，如
+    /// <c>资料/a/report.docx.md</c> → <c>.docx</c>；<c>资料/a/notes.txt.md</c> → <c>.txt</c>）。
+    /// 用于「调高上限后按类别解封失败记录」——四档上限各管各的扩展名，不能拿最大的一档去比。
+    /// </summary>
+    internal static string OriginalExtensionOf(string? relPath)
+    {
+        var p = NormalizeRelPath(relPath ?? "").TrimEnd('/');
+        if (p.EndsWith(".md", StringComparison.OrdinalIgnoreCase)) p = p[..^3];
+        var ext = Path.GetExtension(p);
+        return string.IsNullOrWhiteSpace(ext) ? "" : ext.ToLowerInvariant();
     }
 
     /// <summary>读一行失败记录（含 v1.3.2 #4 诊断列；老库无列时 COALESCE 返回空串）。reason_code 为空时从 reason 前缀推断。</summary>

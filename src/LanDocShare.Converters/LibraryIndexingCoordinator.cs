@@ -144,6 +144,12 @@ public sealed class LibraryIndexingCoordinator : IDisposable
     private volatile bool _abortCurrentRun;
     private readonly object _watcherLock = new();
     private readonly object _reloadLock = new();
+    /// <summary>
+    /// v1.3.4 #3：正在整库迁移（复制/切换）中的库。迁移期间绝不能重新打开旧 DataDir——
+    /// ReloadLibraries / TryRecoverUnavailableLibraries 必须跳过它们，卡片快照也要如实标 phase="migrating"。
+    /// 由 TryDetachLibraryForMigration 登记、ReattachAfterMigration 的 finally 清除。
+    /// </summary>
+    private readonly ConcurrentDictionary<string, byte> _migratingLibs = new(StringComparer.OrdinalIgnoreCase);
 
     public event Action? StateChanged;
     public event Action<string>? NotificationRequested;
@@ -153,6 +159,41 @@ public sealed class LibraryIndexingCoordinator : IDisposable
     {
         var cur = Volatile.Read(ref _activeWorkingLibId);
         return !string.IsNullOrEmpty(cur) && cur.Equals(libId, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>v1.3.4 #3：该库是否正在整库迁移中（复制/切换期间绝不允许重开旧目录或接受并发写操作）。</summary>
+    public bool IsLibraryMigrating(string libId)
+        => !string.IsNullOrWhiteSpace(libId) && _migratingLibs.ContainsKey(libId);
+
+    /// <summary>v1.3.4 #3：当前处于迁移中的库 Id（快照 / 只读展示用）。</summary>
+    public IReadOnlyCollection<string> MigratingLibraryIds => _migratingLibs.Keys.ToList();
+
+    /// <summary>
+    /// v1.3.4 #3：迁移中的库在摘库（Dispose 索引）之后就不在 <c>_indices</c> 里了，
+    /// 但界面仍需看到这张卡片（显示「正在迁移…」并禁用编辑 / 迁移 / 删除）。
+    /// 这里合成一份 phase="migrating" 的只读进度快照，沿用摘库前的计数（数字不会突然归零）；
+    /// 该库已不在配置里（迁移中被人删掉）时返回 null。
+    /// </summary>
+    public LibraryRuntimeProgress? GetMigratingLibraryProgress(string libId)
+    {
+        if (string.IsNullOrWhiteSpace(libId) || !_migratingLibs.ContainsKey(libId)) return null;
+        if (!_getConfig().Libraries.Any(l => l.Id.Equals(libId, StringComparison.OrdinalIgnoreCase))) return null;
+        _progress.TryGetValue(libId, out var snap);
+        return new LibraryRuntimeProgress(
+            libId,
+            "migrating",
+            snap?.TotalDocs ?? 0,
+            snap?.VisibleDocs ?? 0,
+            0, 0, 0,
+            snap?.FailedDocs ?? 0,
+            snap?.GoneDocs ?? 0,
+            snap?.WithdrawnDocs ?? 0,
+            snap?.LastScanAt ?? "",
+            "",
+            "该知识库正在整库搬迁，请等待完成",
+            ScanDoneTick: _scanDone.GetValueOrDefault(libId),
+            LastScanOutcome: snap?.LastScanOutcome ?? "",
+            LastScanMessage: "正在迁移存储位置…");
     }
 
     private void SetActiveWorkingLibrary(string? libId)
@@ -202,6 +243,9 @@ public sealed class LibraryIndexingCoordinator : IDisposable
 
             foreach (var lib in profiles)
             {
+                // v1.3.4 #3：正在整库迁移中的库「绝不重开」——此时旧 DataDir 的文件锁已释放，
+                // 一旦在这里按配置重开，就会在复制途中把旧库又挂回来，迁移完切配置后留下两套索引。
+                if (_migratingLibs.ContainsKey(lib.Id)) continue;
                 LibraryIndex? index = null;
                 if (_indices.TryGetValue(lib.Id, out var existing))
                 {
@@ -289,6 +333,8 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         foreach (var lib in profiles)
         {
             if (!_unavailable.ContainsKey(lib.Id)) continue;
+            // v1.3.4 #3：迁移中的库不参与自动恢复（否则复制期间会按旧配置重开）
+            if (_migratingLibs.ContainsKey(lib.Id)) continue;
             if (TryOpenLibrary(lib, out var index, out var error))
             {
                 _indices[lib.Id] = index!;
@@ -1024,15 +1070,31 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             var relDocForIgnore = $"{topForIgnore}/{Path.GetRelativePath(baseFolder, fullPath).Replace('\\', '/')}.md";
             if (idx.IsFailureIgnored(relDocForIgnore)) return false;
 
-            // v1.3.2 #4：明文快速通道同样吃「大文件转换上限」；单篇放宽覆盖在此一并消费（与主队列同一把 key）
-            _relaxedOverrides.TryRemove(RelaxedOverrideKey(idx.Profile.Id, relDocForIgnore), out var relaxed);
+            var ext = Path.GetExtension(fullPath).ToLowerInvariant();
+
+            // v1.3.4 #5：先确认「这个文件确实走明文快速通道」，再决定要不要动用一次性提限额度。
+            // 旧实现在判断通道之前就 TryRemove 掉了 _relaxedOverrides：`.doc` / `.wps` / 加密文档 / 扫描件 PDF
+            // 一进这里就把「提高本篇限额并重试」的额度白白吃掉，然后 return false 退回主队列时已经没有额度可用。
+            var probe = FileProbe.ClassifyDetailed(fullPath);
+            bool plainFastPath =
+                probe.Kind == FileContentKind.Plain &&
+                (ext is ".md" or ".txt"
+                 || (ext is ".docx" or ".pptx" && FileProbe.IsOoxmlZip(fullPath))
+                 || ext == ".pdf");
+            if (!plainFastPath) return false;   // 归还主队列：提限额度原样保留
+
+            // 只有真走快路径时才「读取」提限覆盖（读不消费；消费点在下方的成功 / 明确拒收分支）
+            var overrideKey = RelaxedOverrideKey(idx.Profile.Id, relDocForIgnore);
+            _relaxedOverrides.TryGetValue(overrideKey, out var relaxed);
             var limits = relaxed ?? ConversionLimits.FromConfig(_getConfig());
 
-            var ext = Path.GetExtension(fullPath).ToLowerInvariant();
-            EnsureWithinInputLimit(fullPath, ext, limits);
-
-            var probe = FileProbe.ClassifyDetailed(fullPath);
-            if (probe.Kind != FileContentKind.Plain) return false;
+            try { EnsureWithinInputLimit(fullPath, ext, limits); }
+            catch (DocumentRejectedException)
+            {
+                // 快路径自己明确拒收（超限）：额度已经用在这一档上了 → 消费掉，避免主队列再拿它重试一次仍超限
+                if (relaxed is not null) _relaxedOverrides.TryRemove(overrideKey, out _);
+                throw;
+            }
 
             string? md = null;
             if (ext is ".md" or ".txt")
@@ -1053,12 +1115,15 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                 if (!string.IsNullOrEmpty(pdfRes.ErrorReason) && pdfRes.ErrorReason != "no_text_layer" && pdfRes.ErrorReason != "no_ocr")
                 {
                     RecordRejection(idx, fullPath, baseFolder, pdfRes.ErrorReason);
+                    // v1.3.4 #5：PDF 引擎自己明确拒收（例如 ocr_too_large）→ 快路径已用过本额度，消费掉
+                    if (relaxed is not null) _relaxedOverrides.TryRemove(overrideKey, out _);
                     return false;
                 }
                 if (pdfRes.Text.Trim().Length >= PdfAndOcrEngine.MinPdfTextChars)
                     md = pdfRes.Text;
             }
 
+            // 没有可用正文（扫描件 PDF 这类）：退回主队列，提限额度必须原样保留给它用
             if (string.IsNullOrWhiteSpace(md)) return false;
 
             var info = new FileInfo(fullPath);
@@ -1067,6 +1132,8 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             if (!idx.UpsertDocument(relDoc, Path.GetFileNameWithoutExtension(fullPath), ext, fullPath, info.Length,
                     new DateTimeOffset(info.LastWriteTimeUtc).ToUnixTimeSeconds(), md!, writeMarkdownCopy: true))
                 return false;
+            // v1.3.4 #5：快路径真正处理完成 → 这一篇的一次性提限额度到此消费完毕
+            if (relaxed is not null) _relaxedOverrides.TryRemove(overrideKey, out _);
             idx.SetMeta("last_scan", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
             return true;
         }
@@ -1244,8 +1311,8 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                             // P2-1：全局强制扫描（forced）要跑所有自建库；只有「只点名了某几个库」时才按名字筛。
                             // P2-10：非定向轮里，只有「这个库自己有变动 / 有待补扫」才跑——挂载库的变动（mountDirty）
                             // 不再顺带把所有自建库全量 diff 一遍。
-                            if (directedOnly ? (!named && !needsInitial)
-                                : (!forced && !_dirtySourceLibs.ContainsKey(idx.Profile.Id) && !needsInitial)) continue;
+                            if (!ShouldRunSourceLibrary(directedOnly, forced, named,
+                                    _dirtySourceLibs.ContainsKey(idx.Profile.Id), needsInitial)) continue;
                             // v1.3.2：记下本轮开始前的变更代次。扫描期间新到的事件会把代次推高，
                             // 那样即使本轮报 Completed 也不清脏标记——新事件绝不丢，留给下一轮增量。
                             long claimedGen = _dirtySourceGen.GetValueOrDefault(idx.Profile.Id);
@@ -1330,6 +1397,24 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             _wakeWorker.Reset();
         }
     }
+
+    /// <summary>
+    /// v1.3.4 #4：一轮自建库扫描里「这个库要不要跑」的判定。
+    /// <para>
+    /// 旧实现在非定向轮里只看「强制 / 有脏标记 / 有待补扫」，**漏掉了 named（被点名的库）**。
+    /// 而 <c>named</c> 是在上一行就从 <c>_pendingRetryLibs</c> 里 TryRemove 出来的（待办一旦取走就不是待办了），
+    /// 于是「A 库普通扫描期间用户点 B 库立即更新」的请求会被白白消费：B 不跑、待办也没了，卡片永远卡在 queued。
+    /// </para>
+    /// </summary>
+    /// <param name="directedOnly">本轮是否只跑被点名的库（定向轮）。</param>
+    /// <param name="forced">右上角「立即扫描更新」这类全局强制扫描。</param>
+    /// <param name="named">该库被点名（重试 / 卡片立即更新 / ReloadLibraries 后补扫）。</param>
+    /// <param name="dirty">该库自己有文件变动。</param>
+    /// <param name="needsInitial">该库有待补扫（启动 / 升级 / 新建）。</param>
+    internal static bool ShouldRunSourceLibrary(bool directedOnly, bool forced, bool named, bool dirty, bool needsInitial)
+        => directedOnly
+            ? named || needsInitial
+            : forced || named || dirty || needsInitial;
 
     /// <summary>
     /// v1.3.2：一轮自建库扫描完整结束（Completed / PartialUnreachable）后的记账：
@@ -1970,6 +2055,9 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         // v1.3.2（反馈 #8）：已受理「立即更新」但还在等别的库扫完的库，标成 queued
         if (phase != "paused" && _queuedScanLibs.ContainsKey(idx.Profile.Id) && !IsLibraryActivelyWorking(idx.Profile.Id))
             phase = "queued";
+        // v1.3.4 #3：整库迁移中 → 卡片显示「正在迁移…」并禁用编辑/迁移/删除，避免用户在复制期间再提交一次
+        if (_migratingLibs.ContainsKey(idx.Profile.Id))
+            phase = "migrating";
 
         // v1.3.2：活跃库的进度保护——只刷新计数，不碰进行中的进度字段
         if (preserveActiveProgress && phase != "paused" && IsLibraryActivelyWorking(idx.Profile.Id) &&
@@ -2057,9 +2145,19 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         // 摘除期间的「重新挂载」会被挡在这把锁外面（ReloadLibraries 也用它），避免搬一半被重建
         lock (_reloadLock)
         {
+            // v1.3.4 #3：登记「迁移中」，并在整个复制/切换期间持续保持——
+            // 期间任何 ReloadLibraries / 恢复重试都会跳过这个库，绝不在复制途中把旧 DataDir 又挂回来。
+            // 标记由调用方在 ReattachAfterMigration 的 finally 里清除（失败/异常路径也一定会清）。
+            if (!_migratingLibs.TryAdd(libId, 1))
+            {
+                error = "该知识库正在迁移中，请勿重复提交";
+                return false;
+            }
+
             if (!_indices.TryGetValue(libId, out var idx) || idx is null)
             {
                 error = "该库当前不可用（索引未加载）";
+                _migratingLibs.TryRemove(libId, out _);
                 return false;
             }
 
@@ -2075,6 +2173,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             if (!gotLock)
             {
                 error = "该库还有写入正在进行（实时监听消化中），请稍后再试";
+                _migratingLibs.TryRemove(libId, out _);
                 return false;
             }
 
@@ -2089,6 +2188,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                 if (!_indices.TryRemove(libId, out var removed) || removed is null)
                 {
                     error = "该库索引刚刚被移除，请刷新后重试";
+                    _migratingLibs.TryRemove(libId, out _);
                     return false;
                 }
                 try { removed.Dispose(); } catch { }
@@ -2101,6 +2201,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             {
                 try { idx.ReleaseMigrationLock(); } catch { }
                 error = "迁移前释锁失败：" + ex.Message;
+                _migratingLibs.TryRemove(libId, out _);
                 return false;
             }
             finally
@@ -2119,14 +2220,27 @@ public sealed class LibraryIndexingCoordinator : IDisposable
     public void ReattachAfterMigration(string libId)
     {
         try { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); } catch { }
-        ReloadLibraries();
-        if (_indices.TryGetValue(libId, out var idx) && idx is not null)
+        try
         {
-            RefreshSnapshotForLibrary(idx);
             // 迁移只动了磁盘位置，内容未变：做一次轻量增量扫把「新目录下已有的 md」对齐（已知文档全跳过）
-            _pendingRetryLibs[libId] = 1;
-            _wakeWorker.Set();
+            if (_indices.TryGetValue(libId, out var idx) && idx is not null)
+            {
+                RefreshSnapshotForLibrary(idx);
+                _pendingRetryLibs[libId] = 1;
+                _wakeWorker.Set();
+            }
         }
+        finally
+        {
+            // v1.3.4 #3：先把「迁移中」标记清掉再重载——ReloadLibraries 会跳过处于迁移中的库，
+            // 顺序反了就会让这个库永远挂不回来。放 finally 里保证失败/异常路径也一定清标记。
+            _migratingLibs.TryRemove(libId, out _);
+            try { ReloadLibraries(); } catch { }
+            StateChanged?.Invoke();
+        }
+        // 重载是同步的，这里再刷一次快照拿到最终计数（迁移后文档数必须与迁移前一致）
+        if (_indices.TryGetValue(libId, out var after) && after is not null)
+            RefreshSnapshotForLibrary(after);
     }
 
     public void Dispose()

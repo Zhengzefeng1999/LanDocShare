@@ -119,60 +119,33 @@ public sealed class UpdateService
         }
 
         var trustedKeys = ResolveTrustedReleaseKeys(cfg);
-        string lastErr = "";
-        foreach (var regUrl in candidates)
+        // v1.3.4 #7：主备两个中心之间取「版本号最高」的合格清单，而不是第一个能连上的
+        var (_, manifest, manifestFlavor, lastErr) = await SelectBestManifestAsync(
+            cfg, candidates, trustedKeys, IsSelfContained(AppContext.BaseDirectory), ct);
+
+        if (manifest is null)
         {
-            try
+            lock (_stateLock)
             {
-                var fetched = await FetchManifestAsync(regUrl, ct);
-                bool selfContained = IsSelfContained(AppContext.BaseDirectory);
-                // v1.2.28：便携版（self-contained）安装用中心下发的便携版子清单，其余用标准清单
-                var (manifest, manifestFlavor) = fetched.Select(selfContained);
-                if (manifest is null || !manifest.Available)
-                {
-                    lastErr = "中心尚未发布可更新安装包";
-                    continue;
-                }
-
-                if (trustedKeys.Count == 0)
-                {
-                    lastErr = "客户端未锁定登记中心公钥，已跳过未验签更新清单";
-                    continue;
-                }
-
-                if (!VerifyAnySignature(cfg, manifest.Version, manifest.Sha256, manifest.Size, manifest.Signature, manifest.ReleaseSignature, manifestFlavor))
-                {
-                    lastErr = "登记中心更新清单签名校验失败";
-                    continue;
-                }
-
-                bool hasUpdate = SemVerHelper.Compare(manifest.Version, AppConstants.Version) > 0;
-                var flavorCheck = CheckFlavorCompat(manifestFlavor, selfContained);
-                lock (_stateLock)
-                {
-                    _status.LatestVersion = manifest.Version;
-                    _status.HasUpdate = hasUpdate;
-                    _status.Notes = [.. manifest.Notes];
-                    _status.Size = manifest.Size;
-                    _status.Sha256 = manifest.Sha256;
-                    _status.ReleasedAt = manifest.ReleasedAt;
-                    _status.CheckedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-                    // 形态不匹配时不下发「有更新」，错误栏给出手动更新提示（复审第十轮 T8）
-                    _status.HasUpdate = hasUpdate && flavorCheck.Ok;
-                    _status.Error = hasUpdate && !flavorCheck.Ok ? flavorCheck.Message : "";
-                }
-                return CurrentStatus;
+                _status.CheckedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                _status.Error = lastErr;
             }
-            catch (Exception ex)
-            {
-                lastErr = $"连接登记中心检查更新失败（{ex.Message}）";
-            }
+            return CurrentStatus;
         }
 
+        bool hasUpdate = SemVerHelper.Compare(manifest.Version, AppConstants.Version) > 0;
+        var flavorCheck = CheckFlavorCompat(manifestFlavor, IsSelfContained(AppContext.BaseDirectory));
         lock (_stateLock)
         {
+            _status.LatestVersion = manifest.Version;
+            _status.HasUpdate = hasUpdate && flavorCheck.Ok;
+            _status.Notes = [.. manifest.Notes];
+            _status.Size = manifest.Size;
+            _status.Sha256 = manifest.Sha256;
+            _status.ReleasedAt = manifest.ReleasedAt;
             _status.CheckedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-            _status.Error = lastErr;
+            // 形态不匹配时不下发「有更新」，错误栏给出手动更新提示（复审第十轮 T8）
+            _status.Error = hasUpdate && !flavorCheck.Ok ? flavorCheck.Message : "";
         }
         return CurrentStatus;
     }
@@ -202,42 +175,14 @@ public sealed class UpdateService
                 _status.Error = "";
             }
 
-            string? chosenHub = null;
-            ReleaseManifestDto? manifest = null;
-            string manifestFlavor = "";
-            string fetchErr = "";
             bool selfContained = IsSelfContained(AppContext.BaseDirectory);
-            foreach (var regUrl in candidates)
-            {
-                try
-                {
-                    var fetched = await FetchManifestAsync(regUrl, ct);
-                    var (m, fl) = fetched.Select(selfContained);
-                    if (m is not null && m.Available &&
-                        VerifyAnySignature(cfg, m.Version, m.Sha256, m.Size, m.Signature, m.ReleaseSignature, fl))
-                    {
-                        // 形态不匹配：这家中心给不了适合本机的包，接着问下一家。
-                        // 此前第一家中心只要验签通过就停了，主中心没有便携版包时永远不会去问备用中心（复审 R8）。
-                        var compat = CheckFlavorCompat(fl, selfContained);
-                        if (!compat.Ok)
-                        {
-                            fetchErr = compat.Message;
-                            continue;
-                        }
-                        chosenHub = regUrl;
-                        manifest = m;
-                        manifestFlavor = fl;
-                        break;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    fetchErr = ex.Message;
-                }
-            }
-
+            // v1.3.4 #7：与 CheckNowAsync 共用同一套择优逻辑（版本号最高的合格清单）
+            var (chosenHub, manifest, manifestFlavor, fetchErr) = await SelectBestManifestAsync(
+                cfg, candidates, trustedKeys, selfContained, ct);
             if (manifest is null || chosenHub is null)
-                return FailApply(string.IsNullOrWhiteSpace(fetchErr) ? "登记中心暂未提供通过签名校验的更新包。" : $"没能从登记中心拿到可用的更新：{fetchErr}");
+                return FailApply(string.IsNullOrWhiteSpace(fetchErr)
+                    ? "登记中心暂未提供通过签名校验的更新包。"
+                    : $"没能从登记中心拿到可用的更新：{fetchErr}");
 
             if (SemVerHelper.Compare(manifest.Version, AppConstants.Version) <= 0)
                 return FailApply($"当前已是最新版本 v{AppConstants.Version}，无需更新。");
@@ -441,6 +386,72 @@ public sealed class UpdateService
         /// <summary>按自身安装形态选用哪一份。便携版安装优先用便携版子清单；中心没提供时退回标准清单（由形态校验给出手动更新提示）。</summary>
         internal (ReleaseManifestDto? Manifest, string Flavor) Select(bool selfContained)
             => selfContained && Portable is { Available: true } ? (Portable, PortableFlavor) : (Standard, Flavor);
+    }
+
+    /// <summary>
+    /// v1.3.4 #7：主备中心的共同择优逻辑——遍历全部配置的中心 URL，
+    /// 在「可达 + 验签通过 + 形态兼容」的候选里取**版本号最高**的那一份（版本相同优先列表靠前的中心）。
+    /// CheckForUpdateAsync 与 ApplyUpdateAsync 共用本方法，避免两处各自 break 在第一家可用中心上，
+    /// 导致「主中心还没发新版、备中心已经发了」时永远看不到、也升不上去。
+    /// </summary>
+    /// <returns>选中的 (中心地址, 清单, 形态) 与最后一条失败原因。</returns>
+    private async Task<(string? Hub, ReleaseManifestDto? Manifest, string Flavor, string Error)> SelectBestManifestAsync(
+        WorkspaceConfig cfg, IReadOnlyList<string> candidates, IReadOnlyCollection<string> trustedKeys, bool selfContained,
+        CancellationToken ct)
+    {
+        string? bestHub = null;
+        ReleaseManifestDto? bestManifest = null;
+        var bestFlavor = "";
+        string lastErr = "";
+
+        foreach (var regUrl in candidates)
+        {
+            try
+            {
+                var fetched = await FetchManifestAsync(regUrl, ct);
+                var (manifest, manifestFlavor) = fetched.Select(selfContained);
+                if (manifest is null || !manifest.Available)
+                {
+                    lastErr = "中心尚未发布可更新安装包";
+                    continue;
+                }
+                if (trustedKeys.Count == 0)
+                {
+                    lastErr = "客户端未锁定登记中心公钥，已跳过未验签更新清单";
+                    continue;
+                }
+                if (!VerifyAnySignature(cfg, manifest.Version, manifest.Sha256, manifest.Size,
+                        manifest.Signature, manifest.ReleaseSignature, manifestFlavor))
+                {
+                    lastErr = "登记中心更新清单签名校验失败";
+                    continue;
+                }
+                var flavorCheck = CheckFlavorCompat(manifestFlavor, selfContained);
+                if (!flavorCheck.Ok)
+                {
+                    // 形态不匹配：这家中心给不了适合本机的包，接着问下一家（复审 R8）
+                    lastErr = flavorCheck.Message;
+                    continue;
+                }
+                // 版本号最高的胜出；版本相同则保留先遇到的（= 列表靠前的中心）
+                if (bestManifest is null || SemVerHelper.Compare(manifest.Version, bestManifest.Version) > 0)
+                {
+                    bestHub = regUrl;
+                    bestManifest = manifest;
+                    bestFlavor = manifestFlavor;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastErr = $"连接登记中心检查更新失败（{ex.Message}）";
+            }
+        }
+
+        return (bestHub, bestManifest, bestFlavor, lastErr);
     }
 
     private async Task<FetchedManifest> FetchManifestAsync(string regUrl, CancellationToken ct)

@@ -215,7 +215,12 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
   const [folderRelocations, setFolderRelocations] = useState<{ oldFolder: string; newFolder: string }[]>([]);
   // v1.3.3（模块 A）：「删旧加新」防呆确认框（未显式配对时弹）——待用户拍板的配对
   const [relocatePrompt, setRelocatePrompt] = useState<{
+    removed: string[];
+    added: string[];
     pairs: { oldFolder: string; newFolder: string }[];
+    /** removed 槽位 → added 槽位（-1 = 不迁移，作为全新目录）；v1.3.4 #2 多对多逐对选择用 */
+    mapping: number[];
+    multi: boolean;
     next: LibraryProfile;
   } | null>(null);
   // v1.3.3（模块 B）：新建库的存储位置（必填，无默认值）
@@ -405,22 +410,27 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     // v1.3.3（模块 A）：「删旧加新」防呆——移除了旧目录又加了新目录，且没显式「重新定位…」已拉起的配对
     if (editing.id && editing.mode === 'SourceFolders') {
       const prev = dashboard.libraries.find((x) => x.profile.id === editing.id)?.profile;
-      const pairs = detectRelocationPairs(prev, editing, folderRelocations);
-      if (pairs.length > 0) {
-        setRelocatePrompt({ pairs, next: editing });
+      const detected = detectRelocationPairs(prev, editing, folderRelocations);
+      if (detected.pairs.length > 0 || detected.multi) {
+        setRelocatePrompt({ ...detected, next: editing });
         return;
       }
     }
     await submitSave(editing, folderRelocations);
   };
 
-  /** 找出「旧目录被移除 + 新目录被添加」且尚未配对的候选，供防呆弹窗确认。 */
+  /**
+   * 找出「旧目录被移除 + 新目录被添加」且尚未配对的候选，供防呆弹窗确认。
+   * v1.3.4 #2：1 对 1 直接配成一对（最常见、也最不会配错）；多对多**不再按数组下标盲配**，
+   * 而是回传 removed / added 两列，让用户在下拉框里逐对选择（默认「不迁移」）。
+   */
   const detectRelocationPairs = (
     prev: LibraryProfile | undefined,
     next: LibraryProfile,
     explicit: { oldFolder: string; newFolder: string }[]
-  ): { oldFolder: string; newFolder: string }[] => {
-    if (!prev) return [];
+  ): { removed: string[]; added: string[]; pairs: { oldFolder: string; newFolder: string }[]; mapping: number[]; multi: boolean } => {
+    const nowt = { removed: [] as string[], added: [] as string[], pairs: [] as { oldFolder: string; newFolder: string }[], mapping: [] as number[], multi: false };
+    if (!prev) return nowt;
     const lc = (v: string) => String(v ?? '').trim().toLowerCase();
     const removed = (prev.sourceFolders ?? []).filter(
       (f) => !(next.sourceFolders ?? []).some((n) => lc(n) === lc(f)) && !explicit.some((r) => lc(r.oldFolder) === lc(f))
@@ -428,13 +438,13 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     const added = (next.sourceFolders ?? []).filter(
       (f) => !(prev.sourceFolders ?? []).some((o) => lc(o) === lc(f)) && !explicit.some((r) => lc(r.newFolder) === lc(f))
     );
-    const pairs: { oldFolder: string; newFolder: string }[] = [];
-    // 用户一次换一个目录（最常见）：直接配成一对，不去猜「哪个配哪个」
-    if (removed.length > 0 && added.length > 0) {
-      const n = Math.min(removed.length, added.length);
-      for (let i = 0; i < n; i++) pairs.push({ oldFolder: removed[i], newFolder: added[i] });
+    if (removed.length === 0 || added.length === 0) return nowt;
+    // 1 对 1：直接配成一对
+    if (removed.length === 1 && added.length === 1) {
+      return { removed, added, pairs: [{ oldFolder: removed[0], newFolder: added[0] }], mapping: [0], multi: false };
     }
-    return pairs;
+    // 多对多：逐对下拉，默认全部「不迁移（作为全新目录）」
+    return { removed, added, pairs: [], mapping: removed.map(() => -1), multi: true };
   };
 
   /** 真正提交保存。extraRelocations 非空时随请求带 folderRelocations（服务端先做零重转迁移再改配置）。 */
@@ -681,7 +691,10 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     if (!migratingStorageLib) return;
     setStorageBusy(true);
     try {
-      const res = await apiFetch<{ newDir?: string; newMarkdownDir?: string; migratedFiles?: number; docs?: number; note?: string }>(
+      const res = await apiFetch<{
+        newDir?: string; newMarkdownDir?: string; migratedFiles?: number; docs?: number; note?: string;
+        preservedItems?: string[];
+      }>(
         '/api/v2/admin/libraries/migrate-storage',
         {
           method: 'POST',
@@ -692,10 +705,11 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
           }),
         }
       );
+      const kept = res.preservedItems ?? [];
       onNotify(
         `整库迁移完成：${res.migratedFiles ?? 0} 个文件已搬到 ${res.newDir}（${res.docs ?? 0} 篇文档零重转）${
           res.note ? '；' + res.note : ''
-        }`
+        }${kept.length > 0 ? `；旧目录中保留了 ${kept.length} 项未迁移内容：${kept.slice(0, 5).join('、')}${kept.length > 5 ? ' 等' : ''}` : ''}`
       );
       setMigratingStorageLib(null);
       onRefresh();
@@ -762,6 +776,8 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
           const isBuilding = progress.phase === 'converting';
           // v1.3.2：已受理「立即更新」但还在等其它库扫完 → 卡片标「排队中」
           const isQueued = progress.phase === 'queued';
+          // v1.3.4 #3：整库迁移中 → 显示「正在迁移…」并禁用该库的编辑 / 迁移 / 删除
+          const isMigrating = progress.phase === 'migrating';
           const totalWork = progress.convertedThisRun + progress.pendingDocs;
           const pct = isBuilding && totalWork > 0 ? Math.min(98, Math.round((progress.convertedThisRun / totalWork) * 100)) : 100;
           const showFails = !!expandedFailures[profile.id];
@@ -799,6 +815,12 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                         排队中（等当前转换完成）
                       </span>
                     )}
+                    {isMigrating && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
+                        <Clock className="h-3 w-3" />
+                        正在迁移…
+                      </span>
+                    )}
                   </div>
                   <p className="mt-1 text-xs font-medium text-slate-700 dark:text-zinc-300">{lookupOwn(SCOPE_LABELS, getEffectiveShareScope(profile, dashboard), '仅本机自用')}</p>
                   <p className="mt-1 text-xs text-slate-500">{item.mountNote}</p>
@@ -816,7 +838,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                   )}
                   <button
                     type="button"
-                    disabled={scanningOne === profile.id || isQueued}
+                    disabled={scanningOne === profile.id || isQueued || isMigrating}
                     onClick={() => scanOne(item, setScanningOne)}
                     className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
                     title="只更新这个知识库，其它知识库不受影响；当前有别的库在转换时会自动排队"
@@ -826,30 +848,33 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                   </button>
                   <button
                     type="button"
+                    disabled={isMigrating}
                     onClick={() => {
                       setDbInspect(null);
                       setReprobeOnSave(false);
                       syncAutoFilledFromProfile(profile);
                       setEditing({ ...profile });
                     }}
-                    className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-200"
+                    className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200"
                   >
                     修改配置
                   </button>
                   {profile.mode === 'SourceFolders' && (
                     <button
                       type="button"
+                      disabled={isMigrating}
                       onClick={() => openStorageMigrateModal(item)}
                       className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                      title="把整个知识库（索引 .db 与 md 子目录）搬到新的独立目录，已入库内容零重转"
+                      title={isMigrating ? '该知识库正在迁移中，请等待完成' : '把整个知识库（索引 .db 与 md 子目录）搬到新的独立目录，已入库内容零重转'}
                     >
                       迁移存储位置
                     </button>
                   )}
                   <button
                     type="button"
+                    disabled={isMigrating}
                     onClick={() => removeLibrary(item)}
-                    className="rounded-lg border border-slate-200 p-1.5 text-slate-400 hover:border-rose-200 hover:text-rose-600 dark:border-zinc-700"
+                    className="rounded-lg border border-slate-200 p-1.5 text-slate-400 hover:border-rose-200 hover:text-rose-600 disabled:opacity-50 dark:border-zinc-700"
                     title="移除该库配置"
                     aria-label="移除该库配置"
                   >
@@ -1482,14 +1507,56 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
               你移除了原来的文件夹，又添加了一个新的。如果它其实是同一个文件夹改了名或换了位置，直接「迁移原索引」最省事：
               已入库的内容一篇都不用重新转换，秒级生效。
             </p>
-            <div className="mt-3 space-y-2 rounded-xl bg-slate-50 p-3 text-xs dark:bg-zinc-800/50">
-              {relocatePrompt.pairs.map((p, i) => (
-                <div key={i} className="break-all font-mono text-slate-700 dark:text-zinc-200">
-                  <div>旧：{p.oldFolder}</div>
-                  <div className="mt-0.5 text-emerald-700 dark:text-emerald-300">新：{p.newFolder}</div>
-                </div>
-              ))}
-            </div>
+            {relocatePrompt.multi ? (
+              // v1.3.4 #2：多对多不再按数组下标盲配——逐对下拉选择，默认「不迁移」
+              <div className="mt-3 space-y-2.5 rounded-xl bg-slate-50 p-3 text-xs dark:bg-zinc-800/50">
+                <p className="text-[11px] leading-relaxed text-slate-600 dark:text-zinc-400">
+                  这次涉及多个文件夹。请逐个指定「旧目录 → 新目录」的对应关系；选「不迁移」的旧目录会按全新目录重新转换。
+                </p>
+                {relocatePrompt.removed.map((oldFolder, i) => {
+                  const picked = relocatePrompt.mapping[i] ?? -1;
+                  return (
+                    <div key={oldFolder} className="space-y-1">
+                      <div className="break-all font-mono text-slate-700 dark:text-zinc-200">旧：{oldFolder}</div>
+                      <select
+                        aria-label={`为 ${oldFolder} 选择新的位置`}
+                        value={picked}
+                        onChange={(e) => {
+                          const target = Number(e.target.value);
+                          setRelocatePrompt((cur) => {
+                            if (!cur) return cur;
+                            // 防止重复选择同一个目标
+                            const mapping = cur.mapping.map((m, j) => (m === target && target >= 0 && j !== i ? -1 : m));
+                            mapping[i] = target;
+                            return { ...cur, mapping };
+                          });
+                        }}
+                        className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 font-mono text-[11px] dark:border-zinc-700 dark:bg-zinc-800"
+                      >
+                        <option value={-1}>不迁移（作为全新目录）</option>
+                        {relocatePrompt.added.map((a, j) => {
+                          const taken = relocatePrompt.mapping.some((m, k) => m === j && k !== i);
+                          return (
+                            <option key={a} value={j} disabled={taken}>
+                              新：{a}{taken ? '（已被选择）' : ''}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="mt-3 space-y-2 rounded-xl bg-slate-50 p-3 text-xs dark:bg-zinc-800/50">
+                {relocatePrompt.pairs.map((p, i) => (
+                  <div key={i} className="break-all font-mono text-slate-700 dark:text-zinc-200">
+                    <div>旧：{p.oldFolder}</div>
+                    <div className="mt-0.5 text-emerald-700 dark:text-emerald-300">新：{p.newFolder}</div>
+                  </div>
+                ))}
+              </div>
+            )}
             <div className="mt-5 flex flex-wrap justify-end gap-2.5">
               <button
                 type="button"
@@ -1512,9 +1579,14 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
               <button
                 type="button"
                 onClick={() => {
-                  const { next, pairs } = relocatePrompt;
+                  const { next, pairs, multi, removed, added, mapping } = relocatePrompt;
                   setRelocatePrompt(null);
-                  void submitSave(next, pairs);
+                  const effective = multi
+                    ? removed
+                        .map((o, i) => ({ oldFolder: o, newFolder: added[mapping[i] ?? -1] }))
+                        .filter((p) => !!p.newFolder)
+                    : pairs;
+                  void submitSave(next, effective);
                 }}
                 className="rounded-xl bg-blue-600 px-5 py-2 text-xs font-semibold text-white hover:bg-blue-700"
               >
@@ -1595,7 +1667,9 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                   onChange={(e) => setStorageCleanup(e.target.checked)}
                   className="mt-0.5 h-3.5 w-3.5"
                 />
-                迁移校验通过后清理旧目录（不勾选则旧目录保留在原地，可手工确认后再删）
+                <span>
+                  迁移校验通过后清理旧目录（默认不勾选）。勾选后<strong className="font-semibold">仅清理本次已迁移的数据库、日志与 Markdown 副本</strong>，旧目录中其他文件将原样保留。
+                </span>
               </label>
               {migratingStorageLib.progress.phase === 'converting' && (
                 <p className="rounded-lg bg-amber-50 px-2.5 py-1.5 text-xs text-amber-700 dark:bg-amber-950/40 dark:text-amber-300">

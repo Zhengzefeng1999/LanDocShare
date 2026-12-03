@@ -566,11 +566,19 @@ public sealed record ConversionLimits(
         _ => LegacyOfficeBytes
     };
 
-    /// <summary>提高后的新限额是否放行此前被门槛挡住的失败（reason 命中限额类、size 在新上限内）。</summary>
-    public bool UnblocksLimitFailure(string reasonCode, long srcSize)
+    /// <summary>
+    /// 提高后的新限额是否放行此前被门槛挡住的失败（reason 命限额类、size 在该**扩展名对应类别**的新上限内）。
+    /// <para>
+    /// v1.3.4 #5：旧实现拿「四档上限里最大的那个」比对，于是把 MaxPlainTextMb 调大（20 MB → 100 MB）
+    /// 会把一篇 90 MB 的 <c>.doc</c> / <c>.pdf</c> 的 too_large 记录也一并解封，可它们的类别上限根本没变——
+    /// 解封后重试一次仍然超限，纯粹白跑一遍。现在必须按 <paramref name="originalExt"/> 落到它自己那一档上限上比对。
+    /// </para>
+    /// </summary>
+    /// <param name="originalExt">源文件扩展名（含点，如 <c>.docx</c>）。rel_path 末尾的 <c>.md</c> 需由调用方去掉。</param>
+    public bool UnblocksLimitFailure(string reasonCode, long srcSize, string? originalExt = null)
         => reasonCode switch
         {
-            "too_large" => srcSize <= Math.Max(Math.Max(Math.Max(PdfTextBytes, OfficeBytes), LegacyOfficeBytes), PlainTextBytes),
+            "too_large" => srcSize <= MaxInputBytesFor(originalExt ?? ""),
             "ocr_too_large" => srcSize <= PdfOcrBytes,
             "flat_opc_too_large" => true,   // 字符数不在行里存，放宽后一律重试（正文长度由转换器再次把关）
             _ => false

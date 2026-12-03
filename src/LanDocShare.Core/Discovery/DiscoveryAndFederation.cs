@@ -81,7 +81,17 @@ public sealed record FederatedSearchResponse(
     /// <summary>
     /// v1.3.2 #11：本轮没在预算内回来的库（可「仅补查超时库」）。LibKey 已按调用者身份脱敏。
     /// </summary>
-    IReadOnlyList<FederatedTimedOutTarget>? TimedOutTargets = null);
+    IReadOnlyList<FederatedTimedOutTarget>? TimedOutTargets = null,
+    /// <summary>
+    /// v1.3.4 #4：本轮**成功应答**的远端库公开脱敏 LibKey 列表。
+    /// 「仅补查超时库」合并结果时据此把这批库从 unreachable 里精确移除（只按库名模糊匹配会误删同名库）。
+    /// </summary>
+    IReadOnlyList<string>? AnsweredLibKeys = null,
+    /// <summary>
+    /// v1.3.4 #6：本次检索的「部门范围」是否真的生效（"department" / "all"）。
+    /// 旧版本机桌面端会忽略 scope 参数，客户端据此判断要不要自己兜底过滤本机私库命中。
+    /// </summary>
+    string ScopeApplied = "all");
 
 /// <summary>v1.3.2 #11：一轮联合检索里超时的目标库，供「仅补查超时库」使用。</summary>
 public sealed record FederatedTimedOutTarget(string OwnerName, string LibName, string LibKey);
@@ -1165,7 +1175,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
         bool pathIsolation = false,       // 第二批 P1-9：普通成员查同事库 → 路径/raw_path 只留纯文件名
         string field = LibraryIndex.SearchFieldAll,          // v1.3.2 #2：all | title
         IReadOnlyCollection<string>? retryTargets = null,    // v1.3.2 #11：「仅补查超时库」的目标
-        bool originalBroadcast = false)                      // v1.3.2 #11：原查询是泛搜 → 补查也不得按点名记审计
+        bool originalBroadcast = false,                      // v1.3.2 #11：原查询是泛搜 → 补查也不得按点名记审计
+        bool departmentScope = false)                        // v1.3.4 #6：scope=department 是否生效（回传 scopeApplied）
     {
         var sw = Stopwatch.StartNew();
         var fieldMode = LibraryIndex.NormalizeSearchField(field);
@@ -1325,8 +1336,12 @@ public sealed class DiscoveryAndFederationService : IDisposable
 
                             if (parsedTerms.ExcludeTerms.Count > 0)
                             {
-                                var mergedText = $"{title}\n{relPath}\n{singleSnippet}\n{string.Join("\n", snippets)}";
-                                if (parsedTerms.ExcludeTerms.Any(ex => mergedText.Contains(ex, StringComparison.OrdinalIgnoreCase)))
+                                // v1.3.4 #6：仅标题模式下排除词**只看标题**——绝不匹配 relPath / singleSnippet / snippets，
+                                // 否则正文或路径里出现排除词的文档会被标题检索误杀（与库端 title 口径不一致）。
+                                var excludeHaystack = titleOnly
+                                    ? title
+                                    : $"{title}\n{relPath}\n{singleSnippet}\n{string.Join("\n", snippets)}";
+                                if (parsedTerms.ExcludeTerms.Any(ex => excludeHaystack.Contains(ex, StringComparison.OrdinalIgnoreCase)))
                                     continue;
                             }
                             // v1.3.2 #2：旧节点没实现仅标题 → 本机按 include/exclude 词校验 title（只看标题，不看路径/正文）。
@@ -1435,9 +1450,13 @@ public sealed class DiscoveryAndFederationService : IDisposable
         // v1.3.2 #11：「仅补查超时库」的目标清单——只列真正因单库预算/未响应而失败的库，
         // 用户主动拒绝（401/403）、返回内容无法解析的不算「超时」，补查也不会变好。
         // LibKey 一律用公开脱敏形式：非管理员同样不得通过它推出同事内网 IP。
+        // v1.3.4 #4：整体预算耗尽导致的「未查询/未等到结果」同样属于「可以补查一次」——以前它们不进清单，
+        // 用户看到「已检索 x/y」却没有任何补查入口。
         var timedOut = bag
             .Where(x => !x.Ok && !string.IsNullOrWhiteSpace(x.Error))
-            .Where(x => x.Error.Contains("超时", StringComparison.Ordinal) || x.Error.Contains("未响应", StringComparison.Ordinal))
+            .Where(x => x.Error.Contains("超时", StringComparison.Ordinal)
+                        || x.Error.Contains("未响应", StringComparison.Ordinal)
+                        || x.Error.Contains("总时间预算用完", StringComparison.Ordinal))
             .Select(x => new FederatedTimedOutTarget(
                 x.Lib.OwnerName ?? "",
                 x.Lib.LibName ?? "",
@@ -1446,6 +1465,13 @@ public sealed class DiscoveryAndFederationService : IDisposable
             .Select(g => g.First())
             .ToList();
         var titleUnsupported = titleFallbackLibs.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        // v1.3.4 #4：本轮真正应答的远端库（脱敏 LibKey）——前端补查合并时据此精确移除 unreachable 条目
+        var answeredKeys = bag
+            .Where(x => x.Ok)
+            .Select(x => PeerAuthService.MakePublicLibKey(x.Lib.Key))
+            .Where(k => !string.IsNullOrWhiteSpace(k))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
         sw.Stop();
         return new FederatedSearchResponse(
             query,
@@ -1457,7 +1483,9 @@ public sealed class DiscoveryAndFederationService : IDisposable
             anyFallback,
             fieldMode,
             titleUnsupported,
-            timedOut);
+            timedOut,
+            answeredKeys,
+            departmentScope ? "department" : "all");
     }
 
     /// <summary>

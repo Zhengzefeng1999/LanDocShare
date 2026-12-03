@@ -3249,6 +3249,9 @@ public static class RegistryHubServerHost
             var libSelector = (q["lib"].ToString() ?? "").Trim();
             var extFilter = (q["ext"].ToString() ?? "").Trim();
             int limit = int.TryParse(q["limit"].ToString(), out var lim) ? Math.Clamp(lim, 1, 20) : 8;
+            // v1.3.4 #6：field=all|title。以前完全没有读这个参数——纯 Skill 通道的「仅标题」在中心这一跳被静默丢掉。
+            var fieldParam = (q["field"].ToString() ?? "").Trim().ToLowerInvariant();
+            bool titleOnly = fieldParam == "title";
 
             var entries = store.GetOnlineLibraryEntries();
             if (libSelector.Length > 0)
@@ -3280,7 +3283,8 @@ public static class RegistryHubServerHost
                 try
                 {
                     var hits = await ProxyPeerSearchAsync(store, e, query, extFilter, limit, cts.Token,
-                        libSelector.Length > 0 ? libSelector : null, id.Name, id.Name).ConfigureAwait(false);
+                        libSelector.Length > 0 ? libSelector : null, id.Name, id.Name,
+                        titleOnly ? "title" : "").ConfigureAwait(false);
                     return ((RegisteredLibraryEntry?)e, hits);
                 }
                 catch (OperationCanceledException)
@@ -3315,6 +3319,9 @@ public static class RegistryHubServerHost
                 librariesAnswered = answered,
                 unreachable,
                 count = results.Count,
+                // v1.3.4 #6：告诉客户端本中心已按 field 处理（旧客户端不认这个字段也无影响）
+                field = titleOnly ? "title" : "all",
+                title_mode_supported = true,
                 results
             });
         });
@@ -3545,7 +3552,8 @@ public static class RegistryHubServerHost
     private static async Task<List<Dictionary<string, object>>?> ProxyPeerSearchAsync(
         RegistryHubStore store, RegisteredLibraryEntry entry,
         string query, string extFilter, int limit, CancellationToken ct,
-        string? libSelector = null, string? onBehalfUser = null, string? verifiedSelfName = null)
+        string? libSelector = null, string? onBehalfUser = null, string? verifiedSelfName = null,
+        string field = "")
     {
         if (!RegistryHubStore.SkillVisibleLibrary(entry)) return null;
         var scheme = entry.Https ? "https" : "http";
@@ -3558,9 +3566,12 @@ public static class RegistryHubServerHost
                         libSelector.Trim().Equals(entry.LibName, StringComparison.OrdinalIgnoreCase))
                 ? libSelector.Trim()
                 : entry.Name;
+        // v1.3.4 #6：field=title 透传给对端 /api/search；老对端不认识就由中心按标题二次过滤
+        bool wantTitle = string.Equals(field, "title", StringComparison.OrdinalIgnoreCase);
         var pathAndQuery = $"/api/search?q={Uri.EscapeDataString(query)}&limit={limit}" +
                            (string.IsNullOrWhiteSpace(extFilter) ? "" : $"&ext={Uri.EscapeDataString(extFilter)}") +
-                           (libParam.Length == 0 ? "" : $"&lib={Uri.EscapeDataString(libParam)}");
+                           (libParam.Length == 0 ? "" : $"&lib={Uri.EscapeDataString(libParam)}") +
+                           (wantTitle ? "&field=title" : "");
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, pathAndQuery));
@@ -3578,10 +3589,17 @@ public static class RegistryHubServerHost
             if (body is null) return null;
             using var doc = JsonDocument.Parse(body);
             var outRows = new List<Dictionary<string, object>>();
+            // v1.3.4 #6：老对端（未声明 title_mode_supported）会按全文返回 → 中心按标题二次过滤，
+            // 只看 title（与库端口径一致：include 词全中、exclude 词全不出现）。
+            bool peerTitleSupported = !wantTitle
+                || (doc.RootElement.TryGetProperty("title_mode_supported", out var tms) && tms.ValueKind == JsonValueKind.True);
+            var titleTerms = wantTitle && !peerTitleSupported ? LanDocShare.Core.Storage.LibraryIndex.ParseSearchQuery(query) : null;
             if (!doc.RootElement.TryGetProperty("results", out var arr) || arr.ValueKind != JsonValueKind.Array) return outRows;
             foreach (var row in arr.EnumerateArray())
             {
                 if (row.ValueKind != JsonValueKind.Object) continue;
+                if (titleTerms is not null && !LanDocShare.Core.Discovery.DiscoveryAndFederationService.TitleSatisfiesQuery(ReadStringProp(row, "title"), titleTerms))
+                    continue;
                 var relPath = row.TryGetProperty("raw_path", out var rp) && rp.ValueKind == JsonValueKind.String
                     ? rp.GetString() ?? ""
                     : (row.TryGetProperty("path", out var pp) && pp.ValueKind == JsonValueKind.String ? pp.GetString() ?? "" : "");

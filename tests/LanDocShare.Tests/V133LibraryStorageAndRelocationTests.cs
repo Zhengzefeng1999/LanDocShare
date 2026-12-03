@@ -17,6 +17,9 @@ using Xunit;
 
 namespace LanDocShare.Tests;
 
+// 与其它会真正启动 Office COM 的测试串行（xunit 同名 Collection 不并行）：
+// WPS/Word 是单实例附着进程，并行跑会互相打断、导出 office_stuck 假失败。
+[Collection("NativeRender")]
 public sealed class V133LibraryStorageAndRelocationTests : IDisposable
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "landoc-v133-" + Guid.NewGuid().ToString("N")[..8]);

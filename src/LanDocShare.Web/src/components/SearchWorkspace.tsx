@@ -66,6 +66,20 @@ export interface FedMeta {
   titleModeUnsupported?: string[];
   /** v1.3.2 #11：本轮超时的库（可一键补查） */
   timedOutTargets?: { ownerName: string; libName: string; libKey: string }[];
+  /** v1.3.2 #11 / v1.3.4 #4：本轮成功应答的库（脱敏 LibKey），补查合并时据此精确移除 unreachable */
+  answeredLibKeys?: string[];
+  /**
+   * v1.3.4 #4：首轮检索条件的不可变快照。
+   * 「仅补查超时库」必须用它、绝不能读用户随后改过的输入框——否则补查会用新词查旧库，
+   * 结果与首轮不可比（而且会静默改写用户的检索记录）。
+   */
+  round?: {
+    query: string;
+    strictAnd: boolean;
+    extFilter: string;
+    searchField: 'all' | 'title';
+    selectedOwners: string[];
+  };
 }
 
 interface OwnerGroup {
@@ -484,6 +498,7 @@ export const SearchWorkspace: React.FC<Props> = ({
           anyFallback?: boolean;
           titleModeUnsupportedLibraries?: string[];
           timedOutTargets?: { ownerName: string; libName: string; libKey: string }[];
+          answeredLibKeys?: string[];
         }>(
           `/api/v2/federated/search?q=${encodeURIComponent(q)}&owners=${encodeURIComponent(ownersParam)}&ext=${encodeURIComponent(extFilter)}&strict=${useStrict ? '1' : '0'}${fieldParam}`,
           { signal: controller.signal }
@@ -499,6 +514,15 @@ export const SearchWorkspace: React.FC<Props> = ({
           strictUsed: useStrict,
           titleModeUnsupported: res.titleModeUnsupportedLibraries || [],
           timedOutTargets: res.timedOutTargets || [],
+          answeredLibKeys: res.answeredLibKeys || [],
+          // v1.3.4 #4：首轮条件快照（补查只认它，不认用户后来改过的输入框）
+          round: {
+            query: q,
+            strictAnd: useStrict,
+            extFilter,
+            searchField,
+            selectedOwners: [...selectedOwners],
+          },
         });
       } catch (err: any) {
         if (!controller.signal.aborted && seq === fedSeqRef.current) {
@@ -545,13 +569,20 @@ export const SearchWorkspace: React.FC<Props> = ({
   };
 
   /**
-   * v1.3.2 #11：「仅补查超时库」——只重查本轮超时的库（每库至多补一次），
-   * 结果与首轮去重合并并更新应答计数。原查询是泛搜时保持泛搜语义（不传 owners、不落点名审计）。
+   * v1.3.2 #11 / v1.3.4 #4：「仅补查超时库」——只重查本轮超时的库（每库至多补一次），
+   * 结果与首轮去重合并并更新应答计数。
+   *
+   * v1.3.4 #4 的三条硬约束：
+   *  ① **必须用首轮条件快照**（fedMeta.round），绝不读用户随后改过的输入框——否则补查会用新词查旧库，
+   *     结果与首轮不可比，还会静默改写用户的检索记录；
+   *  ② 首轮是点名查询时补查也带 owners（保持点名审计口径），否则保持 originalBroadcast=1（泛搜口径）；
+   *  ③ 合并时把本轮已成功应答的库（按 answeredLibKeys / ownerName 精确匹配）从 unreachable 里移除，
+   *     只保留仍失败的新条目，且保证 answered <= queried。
    */
   const retryTimedOutLibraries = async () => {
+    const snap = fedMeta?.round;
     const targets = fedMeta?.timedOutTargets ?? [];
-    const q = query.trim();
-    if (!q || targets.length === 0 || retryingTimedOut) return;
+    if (!snap || !snap.query || targets.length === 0 || retryingTimedOut) return;
     const pending = targets.filter((t) => !retriedRef.current.has((t.libKey || '').toLowerCase()));
     if (pending.length === 0) {
       onNotify?.('本轮超时的库都已经补查过了');
@@ -560,21 +591,25 @@ export const SearchWorkspace: React.FC<Props> = ({
     const seq = fedSeqRef.current;
     setRetryingTimedOut(true);
     try {
+      // 一律用首轮快照的条件，不看当前输入框
       const params = new URLSearchParams({
-        q,
-        strict: strictAnd ? '1' : '0',
+        q: snap.query,
+        strict: snap.strictAnd ? '1' : '0',
         retryTimedOut: '1',
         retryTargets: pending.map((t) => t.libKey).filter(Boolean).join(','),
-        originalBroadcast: selectedOwners.length === 0 ? '1' : '0',
+        originalBroadcast: snap.selectedOwners.length === 0 ? '1' : '0',
       });
-      if (extFilter) params.set('ext', extFilter);
-      if (searchField === 'title') params.set('field', 'title');
+      if (snap.extFilter) params.set('ext', snap.extFilter);
+      if (snap.searchField === 'title') params.set('field', 'title');
+      // 首轮是点名查询 → 补查也点名，保持「点名审计」口径
+      if (snap.selectedOwners.length > 0) params.set('owners', snap.selectedOwners.join(','));
       const res = await apiFetch<{
         results: FederatedHit[];
         librariesQueried: number;
         librariesAnswered: number;
         unreachableLibraries?: string[];
         timedOutTargets?: { ownerName: string; libName: string; libKey: string }[];
+        answeredLibKeys?: string[];
       }>(`/api/v2/federated/search?${params}`);
       if (seq !== fedSeqRef.current) return; // 期间发起了新查询 → 丢弃本次补查
       for (const t of pending) retriedRef.current.add((t.libKey || '').toLowerCase());
@@ -593,12 +628,33 @@ export const SearchWorkspace: React.FC<Props> = ({
       const stillPending = (res.timedOutTargets ?? []).filter(
         (t) => !retriedRef.current.has((t.libKey || '').toLowerCase())
       );
-      setFedMeta((prev) => prev ? {
-        ...prev,
-        answered: prev.answered + (res.librariesAnswered || 0),
-        unreachable: Array.from(new Set([...(prev.unreachable || []), ...(res.unreachableLibraries || [])])),
-        timedOutTargets: stillPending,
-      } : prev);
+      // 本轮成功应答的库：按 answeredLibKeys 与库主姓名双向精确匹配
+      const answered = new Set((res.answeredLibKeys ?? []).map((k) => String(k || '').toLowerCase()).filter(Boolean));
+      const answeredOwners = new Set(
+        pending
+          .filter((t) => answered.has((t.libKey || '').toLowerCase()))
+          .map((t) => t.ownerName)
+          .filter(Boolean)
+      );
+      const isAnsweredEntry = (entry: string) => {
+        const e = String(entry || '');
+        // unreachable 条目形如「库主（原因）」
+        return [...answeredOwners].some((o) => e.startsWith(o)) ||
+               [...answered].some((k) => e.toLowerCase().includes(k));
+      };
+      setFedMeta((prev) => {
+        if (!prev) return prev;
+        const retainedUnreachable = (prev.unreachable || []).filter((e) => !isAnsweredEntry(e));
+        const nextUnreachable = Array.from(new Set([...retainedUnreachable, ...(res.unreachableLibraries || [])]));
+        const answeredTotal = Math.min(prev.queried, prev.answered + (res.librariesAnswered || 0));
+        return {
+          ...prev,
+          answered: answeredTotal,
+          unreachable: nextUnreachable,
+          timedOutTargets: stillPending,
+          answeredLibKeys: Array.from(new Set([...(prev.answeredLibKeys ?? []), ...(res.answeredLibKeys ?? [])])),
+        };
+      });
       onNotify?.(`已补查 ${pending.length} 个超时库，新增 ${res.results?.length ?? 0} 条结果`);
     } catch (err: any) {
       onNotify?.(err.message || '补查超时库失败');

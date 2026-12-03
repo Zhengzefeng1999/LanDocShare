@@ -898,7 +898,17 @@ def hub_skill_libraries() -> list[dict]:
 
 def hub_skill_search(query: str, lib: str = "", ext: str = "", limit: int = PER_LIB_LIMIT,
                      field: str = "all") -> list[dict]:
-    url = hub_skill_url("/api/v2/hub/skill/search", {"q": query, "lib": lib, "ext": ext, "limit": limit})
+    """中心单跳代理检索。
+
+    v1.3.4 #6：把 ``field`` 一并透传给中心（旧中心不认识这个参数，会按全文返回）。
+    中心响应里有 ``title_mode_supported: true`` 说明它自己实现了仅标题检索；
+    没有这个字段且 ``field == "title"`` 时，客户端在这里做**标题二次过滤**（只匹配 title），
+    并在 stderr 说明一句，免得用户以为「点了仅标题还在返回正文命中」是 bug。
+    """
+    params = {"q": query, "lib": lib, "ext": ext, "limit": limit}
+    if field and field != "all":
+        params["field"] = field
+    url = hub_skill_url("/api/v2/hub/skill/search", params)
     if not url:
         return []
     try:
@@ -929,7 +939,49 @@ def hub_skill_search(query: str, lib: str = "", ext: str = "", limit: int = PER_
                 "is_self": bool(item.get("is_self", False)),
             }
         )
+    # v1.3.4 #6：旧中心没有声明 title_mode_supported → 客户端按标题二次过滤
+    if field == "title" and isinstance(payload, dict) and not payload.get("title_mode_supported"):
+        terms = _parse_query_terms_for_title(query)
+        if terms is not None:
+            inc, exc = terms
+            rows = [r for r in rows if _title_matches(r.get("title") or "", inc, exc)]
+            print(
+                "中心版本较旧（未声明 title_mode_supported），已在本机按标题二次过滤"
+                f"：{len(rows)} 条命中仅标题。建议把中心升级到 v1.3.4 以上，让各库自行按标题检索。",
+                file=sys.stderr,
+            )
     return rows
+
+
+def _parse_query_terms_for_title(query: str):
+    """极简 include/exclude 解析（与库端 ParseSearchQuery 同口径：``-词`` 为排除）。
+
+    解析不出任何词时返回 None，表示「不做二次过滤」（宁可多给几条，也不要静默清空）。
+    """
+    include: list[str] = []
+    exclude: list[str] = []
+    for raw in re.split(r"\s+", query or ""):
+        tok = raw.strip()
+        if not tok:
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            exclude.append(tok[1:].strip('"'))
+        else:
+            include.append(tok.strip('"'))
+    if not include and not exclude:
+        return None
+    return include, exclude
+
+
+def _title_matches(title: str, include: list[str], exclude: list[str]) -> bool:
+    """仅标题匹配：require 词须全部出现在 title 中，exclude 词一律不得出现（忽略大小写）。"""
+    t = title or ""
+    low = t.lower()
+    if any(ex and ex.lower() in low for ex in exclude):
+        return False
+    if not include:
+        return False
+    return all(inc and inc.lower() in low for inc in include)
 
 
 def hub_skill_tables(lib: str, doc_ref: str = "", path: str = "") -> dict:
@@ -1689,6 +1741,24 @@ def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, 
             # 不再「先广播全院、再在客户端把别人的结果丢掉」（客户端过滤保留作兜底）。
             payload = _local_federated_search(query, ext=ext, strict=strict, owners=lib_filter,
                                               scope=scope, field=field)
+            # v1.3.4 #6：旧版本机桌面端（v1.3.1 及更早）会忽略 scope=department，把「仅本机自用」私库也一起返回。
+            # 服务端没回 scopeApplied == "department" 时，这里按 local_libraries() 里的库范围信息
+            # 直接跳过 LocalOnly 私有库的命中（本机库名就是 libName，命中行映射后 lib_name 会变成库主姓名，
+            # 所以必须在映射前按 libName 判定）。
+            departmentFallbackExcluded = 0
+            departmentFallbackWarn = ""
+            private_lib_names: set[str] = set()
+            if scope == "department" and str(payload.get("scopeApplied") or "").strip().lower() != "department":
+                private_lib_names = {
+                    str(lib.get("lib_name") or "").strip().lower()
+                    for lib in local
+                    if str(lib.get("scope") or "").strip().lower() == "localonly"
+                }
+                departmentFallbackWarn = (
+                    "本机桌面端版本较旧（未按 scope=department 过滤或未返回 scopeApplied），"
+                    "已在本机的 Skill 侧自行排除「仅本机自用」库的命中；建议把桌面端升级到 v1.3.4 以上。"
+                )
+
             all_rows = []
             for item in (payload.get("results") or []):
                 if not isinstance(item, dict):
@@ -1700,6 +1770,9 @@ def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, 
                     continue
                 owner = str(item.get("libOwner") or "").strip()
                 lib_name = str(item.get("libName") or "").strip()
+                if private_lib_names and is_self and lib_name.strip().lower() in private_lib_names:
+                    departmentFallbackExcluded += 1
+                    continue
                 if lib_filter and lib_filter not in (owner, lib_name):
                     continue
                 all_rows.append(
@@ -1718,6 +1791,9 @@ def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, 
                         "hub_proxy": not is_self,
                     }
                 )
+            if departmentFallbackWarn:
+                print(departmentFallbackWarn + (f"（本次排除 {departmentFallbackExcluded} 条）"
+                                                if departmentFallbackExcluded else ""), file=sys.stderr)
             if all_rows:
                 found.append({"lib": {"name": local[0]["name"] if local else "本机", "local": True},
                               "ok": True, "error": "", "results": all_rows, "elapsed_ms": 0.0})

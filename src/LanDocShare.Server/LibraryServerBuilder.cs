@@ -796,7 +796,9 @@ public static class LibraryServerBuilder
             }
             var resp = await host.Federation.SearchAcrossLibrariesAsync(
                 GetCurrentNode(ctx, dec.IsOwner), localForScope, dec.IsOwner, query, filter, extFilter, 10, 30, strictAnd, ctx.RequestAborted,
-                pathIsolation: !fullPaths, field: fieldMode, retryTargets: retryTargets, originalBroadcast: originalBroadcast);
+                pathIsolation: !fullPaths, field: fieldMode, retryTargets: retryTargets, originalBroadcast: originalBroadcast,
+                // v1.3.4 #6：回传 scopeApplied——旧版 Skill 客户端据此判断本机端到底有没有真的按 department 过滤
+                departmentScope: departmentOnly);
             // P1-7：非管理员（库主视角但不是管理员）→ 顶层 LibUrl 清空、LibKey 脱敏，
             // 并把 DuplicateSources 里非本机来源的 LibKey 一并脱敏（以前漏了这里，同事的内网 IP 会经联合检索响应泄露）
             if (dec.IsOwner && !host.IsCurrentUserAdmin || !fullPaths)
@@ -1478,6 +1480,27 @@ public static class LibraryServerBuilder
                     ignoredFailedDocs = detailed.IgnoredFailed
                 };
             }).ToList();
+            // v1.3.4 #3：迁移中的库已被摘出 _indices，但界面仍要看到这张卡片（显示「正在迁移…」并禁用操作）
+            foreach (var lib in host.Config.Libraries)
+            {
+                if (states.Any(x => x.profile.Id.Equals(lib.Id, StringComparison.OrdinalIgnoreCase))) continue;
+                var migratingProgress = host.Coordinator.GetMigratingLibraryProgress(lib.Id);
+                if (migratingProgress is null) continue;
+                states.Add(new
+                {
+                    profile = lib,
+                    progress = migratingProgress,
+                    mountNote = "正在迁移存储位置",
+                    primaryDbPath = "",
+                    markdownRootDir = "",
+                    sourceFolderStatuses = lib.SourceFolders
+                        .Select(f => new { path = f, exists = SafeDirectoryExists(f) }).ToList(),
+                    missingSourceFolders = new List<string>(),
+                    failures = new List<FailureRowDto>(),
+                    ignoredFailures = new List<FailureRowDto>(),
+                    ignoredFailedDocs = 0
+                });
+            }
 
             var env = FileProbe.InspectEnvironment(host.Config.AcrobatToolDir);
             var isAdminRole = host.IsCurrentUserAdmin;
@@ -1817,6 +1840,11 @@ public static class LibraryServerBuilder
             var existingLib = host.Config.Libraries.FirstOrDefault(
                 l => l.Id.Equals(incoming.Id, StringComparison.OrdinalIgnoreCase));
 
+            // v1.3.4 #3：正在迁移存储位置的库不接受并发写（复制期间改 DataDir 会搬两套、改配置会指向半成品）。
+            // 保存**其他库**照常不受影响——只挡同库。
+            if (existingLib is not null && host.Coordinator.IsLibraryMigrating(existingLib.Id))
+                return Results.Json(new { error = "该知识库正在迁移存储位置，请等待完成后再操作" }, statusCode: 409);
+
             if (incoming.Mode == LibraryMode.SourceFolders)
             {
                 incoming.SourceFolders = incoming.SourceFolders
@@ -2042,15 +2070,17 @@ public static class LibraryServerBuilder
                 if (live is null)
                     return Results.Json(new { error = "该库当前不可用（索引未加载），暂时无法重新定位；可先修好该库再试" }, statusCode: 400);
 
-                foreach (var (oldFull, newFull) in planned)
-                {
-                    var rst = live.RelocateSourceFolder(oldFull, newFull,
-                        LibraryIndexingCoordinator.GetFolderTopName(oldFull),
-                        LibraryIndexingCoordinator.GetFolderTopName(newFull));
-                    if (rst is null)
-                        return Results.Json(new { error = "重新定位失败：该库不支持就地改路径（可能在迁移中或已释放），请稍后重试" }, statusCode: 400);
-                }
-                incoming.SourceFolders = projected;
+            // v1.3.4 #2：平面重定位全部一次性提交（两阶段，支持 A↔B 顶层目录名互换）
+            var batch = planned
+                .Select(p => (OldFolder: p.OldFull, NewFolder: p.NewFull,
+                    OldTop: LibraryIndexingCoordinator.GetFolderTopName(p.OldFull),
+                    NewTop: LibraryIndexingCoordinator.GetFolderTopName(p.NewFull)))
+                .ToList();
+            var rst = live.RelocateSourceFoldersBatch(batch);
+            if (rst is null)
+                return Results.Json(new { error = "重新定位失败：该库不支持就地改路径（可能在迁移中或已释放），请稍后重试" }, statusCode: 400);
+
+            incoming.SourceFolders = projected;
             }
 
             if (idx >= 0)
@@ -2087,6 +2117,7 @@ public static class LibraryServerBuilder
             if (!HasJsonBody(ctx)) return JsonRequired();   // 复审第十轮 B-7
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             var id = doc.RootElement.TryGetProperty("id", out var p) ? p.GetString() ?? "" : "";
+            if (host.Coordinator.IsLibraryMigrating(id)) return Results.Json(new { ok = false, error = "该知识库正在迁移存储位置，请等待完成后再操作" }, statusCode: 409);
             host.Config.Libraries.RemoveAll(l => l.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
             host.SaveConfig();
             host.Coordinator.ReloadLibraries();
@@ -2100,10 +2131,14 @@ public static class LibraryServerBuilder
             if (!HasJsonBody(ctx)) return JsonRequired();
             using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
             var libId = doc.RootElement.TryGetProperty("libId", out var lp) ? lp.GetString() : null;
+            // v1.3.4 #3：迁移中的库索引已被摘下（ResolveTargetLibrary 会 404），所以**先**判迁移状态
+            if (!string.IsNullOrWhiteSpace(libId) && host.Coordinator.IsLibraryMigrating(libId))
+                return Results.Json(new { ok = false, error = "该知识库正在迁移存储位置，请等待完成后再操作" }, statusCode: 409);
             // P2-1：显式传了 libId 但查无此库 → 404。不能走 GetPrimaryOrById 的「回落主库」，
             // 否则前端点了一张已经被删掉的卡片的「立即更新」，实际扫的是另一个库。
             var target = ResolveTargetLibrary(host, libId);
             if (target is null) return Results.Json(new { ok = false, error = "没有这个知识库" }, statusCode: 404);
+
             // v1.3.2（反馈 #8）：返回受理状态——"running"（已开始）或 "queued"（已有其它库在转换，已加入队列）。
             // 前端据此区分提示，并在卡片上展示「排队中」。
             var (taskId, state) = host.Coordinator.ScanLibraryWithState(target.Profile.Id);
@@ -2203,6 +2238,9 @@ public static class LibraryServerBuilder
             var targetDir = (root.TryGetProperty("targetDir", out var tp) ? tp.GetString() ?? "" : "").Trim();
             bool cleanupOld = root.TryGetProperty("cleanupOld", out var coEl) && coEl.ValueKind == JsonValueKind.True;
 
+            // v1.3.4 #3：先判迁移状态（迁移中索引已被摘下，ResolveTargetLibrary 会 404）
+            if (host.Coordinator.IsLibraryMigrating(libId))
+                return Results.Json(new { ok = false, error = "该知识库正在迁移存储位置，请等待完成后再操作" }, statusCode: 409);
             var target = ResolveTargetLibrary(host, libId);
             if (target is null) return Results.Json(new { ok = false, error = "没有这个知识库" }, statusCode: 404);
             if (target.Profile.Mode != LibraryMode.SourceFolders)
@@ -2224,6 +2262,9 @@ public static class LibraryServerBuilder
                 return Results.Json(new { ok = false, error = "新目录与当前副本目录相同" }, statusCode: 400);
             if (LibraryIndexingCoordinator.IsUnderAnyRoot(newFull, [oldFull]) || LibraryIndexingCoordinator.IsUnderAnyRoot(oldFull, [newFull]))
                 return Results.Json(new { ok = false, error = "新目录与当前副本目录互相包含，无法迁移" }, statusCode: 400);
+            // v1.3.4 #7：与 /migrate-storage 一致的非空目标目录拦截——旧兼容路由不能覆盖用户目录里的已有文件
+            if (Directory.Exists(newFull) && Directory.EnumerateFileSystemEntries(newFull).Any())
+                return Results.Json(new { ok = false, error = $"目标目录已存在且非空：{newFull}，请另选一个空目录" }, statusCode: 400);
 
             // 2) 停止/等待该库当前扫描（按库协调锁：等活跃位与排队位都空闲，确保无并发写入）
             if (!host.Coordinator.WaitLibraryIdle(target.Profile.Id, TimeSpan.FromSeconds(90), ctx.RequestAborted))
@@ -2250,6 +2291,8 @@ public static class LibraryServerBuilder
                 SourceMarkdownDirPolicy.CreateHidden(Path.GetDirectoryName(newFull)!);
                 long copiedBytes = 0;
                 int copiedCount = 0;
+                // v1.3.4 #1/#7：与 /migrate-storage 同款的「逐文件清单」——校验与清理都只认它
+                var copiedManifest = new List<(string SrcPath, string DestPath, long Bytes)>();
                 foreach (var f in oldFiles)
                 {
                     ctx.RequestAborted.ThrowIfCancellationRequested();
@@ -2258,6 +2301,7 @@ public static class LibraryServerBuilder
                     File.Copy(f.Full, dest, overwrite: true);
                     copiedCount++;
                     copiedBytes += new FileInfo(dest).Length;
+                    copiedManifest.Add((f.Full, dest, SafeFileLength(f.Full)));
                 }
                 if (copiedCount != oldFiles.Count || copiedBytes != totalBytes)
                     throw new IOException($"复制后校验不一致（源 {oldFiles.Count} 个/{totalBytes} 字节，目标 {copiedCount} 个/{copiedBytes} 字节）");
@@ -2294,23 +2338,24 @@ public static class LibraryServerBuilder
                 host.Coordinator.ScanLibraryWithState(target.Profile.Id);
 
                 string? cleanupNote = null;
+                var preservedItems = new List<string>();
                 if (cleanupOld)
                 {
-                    // 仅当校验通过（旧目录没有比新目录多出的文件）才清理旧副本目录
-                    bool oldHasExtra = Directory.EnumerateFiles(oldFull, "*", SearchOption.AllDirectories)
-                        .Any(f => !File.Exists(Path.Combine(newFull, Path.GetRelativePath(oldFull, f))));
-                    if (oldHasExtra)
-                    {
-                        cleanupNote = "旧目录在校验后发现仍有未同步的新副本，未清理；可稍后重试一次「清理旧副本」";
-                    }
-                    else if (PdfAndOcrEngine.DeleteDirectoryWithRetry(oldFull))
-                    {
-                        cleanupNote = "旧副本目录已清理";
-                    }
+                    // v1.3.4 #1/#7：只删清单内已校验通过的源文件，再向上裁剪空目录；清单外的文件/子目录原样保留
+                    var (_, undeleted, preserved) = CleanupByManifest(copiedManifest, [oldFull]);
+                    preservedItems = preserved;
+                    var parts = new List<string>();
+                    if (preserved.Count == 0)
+                        parts.Add("旧副本目录已清理");
                     else
-                    {
-                        cleanupNote = "旧副本目录删除失败（可能有文件被占用），请稍后手工清理：" + oldFull;
-                    }
+                        parts.Add($"旧副本目录已清理（保留了 {preserved.Count} 项未迁移文件/子目录：{SummarizeItems(preserved)}）");
+                    if (undeleted > 0)
+                        parts.Add($"另有 {undeleted} 个已迁移源文件被占用未能删除，请稍后手工清理：{oldFull}");
+                    cleanupNote = string.Join("；", parts);
+                }
+                else
+                {
+                    preservedItems = EnumerateRemainingItems([oldFull]);
                 }
 
                 return Results.Json(new
@@ -2319,6 +2364,7 @@ public static class LibraryServerBuilder
                     migratedFiles = copiedCount,
                     migratedBytes = copiedBytes,
                     newDir = newFull,
+                    preservedItems,
                     note = cleanupNote ?? ""
                 });
             }
@@ -2359,6 +2405,7 @@ public static class LibraryServerBuilder
 
             var libIdx = host.Config.Libraries.FindIndex(l => l.Id.Equals(libId, StringComparison.OrdinalIgnoreCase));
             if (libIdx < 0) return Results.Json(new { ok = false, error = "没有这个知识库" }, statusCode: 404);
+            if (host.Coordinator.IsLibraryMigrating(libId)) return Results.Json(new { ok = false, error = "该知识库正在迁移存储位置，请等待完成后再操作" }, statusCode: 409);
             var prof = host.Config.Libraries[libIdx];
             if (prof.Mode != LibraryMode.SourceFolders)
                 return Results.Json(new { ok = false, error = "只有自建库（源目录转换）支持重新定位源文件夹" }, statusCode: 400);
@@ -2399,8 +2446,9 @@ public static class LibraryServerBuilder
                     string.Equals(LibraryIndexingCoordinator.GetFolderTopName(Path.GetFullPath(f)), newTop, StringComparison.OrdinalIgnoreCase)))
                 return Results.Json(new { ok = false, error = $"新文件夹的顶层目录名「{newTop}」与库内其它源文件夹重名，库内相对路径会冲突，请改名或选择上级目录" }, statusCode: 400);
 
-            var result = live.RelocateSourceFolder(oldFull, newFull, oldTop, newTop);
-            if (result is null)
+            // v1.3.4 #2：多对多重定位一次性提交（两阶段），并回报汇总
+            var rst = live.RelocateSourceFolder(oldFull, newFull, oldTop, newTop);
+            if (rst is null)
                 return Results.Json(new { ok = false, error = "重新定位失败：该库不支持就地改路径（可能在迁移中或已释放），请稍后重试" }, statusCode: 400);
 
             // 磁盘与索引都改好了，最后才动配置：source_path 已经指向 newFull，绝不会被 WithdrawUnconfiguredSources 误撤回
@@ -2415,9 +2463,9 @@ public static class LibraryServerBuilder
             return Results.Json(new
             {
                 ok = true,
-                updatedDocs = result.Value.UpdatedDocs,
-                updatedFailures = result.Value.UpdatedFailures,
-                movedMarkdownDir = result.Value.MovedMdDir,
+                updatedDocs = rst.Value.UpdatedDocs,
+                updatedFailures = rst.Value.UpdatedFailures,
+                movedMarkdownDir = rst.Value.MovedMdDir,
                 oldFolder = oldFull,
                 newFolder = newFull,
                 sourceFolders = projected
@@ -2437,6 +2485,7 @@ public static class LibraryServerBuilder
 
             var libIdx = host.Config.Libraries.FindIndex(l => l.Id.Equals(libId, StringComparison.OrdinalIgnoreCase));
             if (libIdx < 0) return Results.Json(new { ok = false, error = "没有这个知识库" }, statusCode: 404);
+            if (host.Coordinator.IsLibraryMigrating(libId)) return Results.Json(new { ok = false, error = "该知识库正在迁移存储位置，请等待完成后再操作" }, statusCode: 409);
             var prof = host.Config.Libraries[libIdx];
             if (prof.Mode != LibraryMode.SourceFolders)
                 return Results.Json(new { ok = false, error = "只有自建库（源目录转换）支持整库迁移存储位置；挂载库没有本地副本" }, statusCode: 400);
@@ -2491,6 +2540,8 @@ public static class LibraryServerBuilder
             try
             {
                 // ---- 复制：library.db / landoc_meta.db / logs\* → newExclusiveDir\；md\* → newExclusiveDir\md\ ----
+                // v1.3.4 #1：复制阶段同时构建「唯一逐文件清单」，后续校验与清理都只认这份清单——
+                // 旧目录里没被复制的东西（用户自己放进去的说明文件、别的子目录）绝不在删除范围里。
                 long needBytes = 0;
                 foreach (var f in EnumerateFilesSafe(oldDataFull)) needBytes += SafeFileLength(f);
                 if (!string.Equals(oldMdFull, oldDataFull, StringComparison.OrdinalIgnoreCase))
@@ -2504,36 +2555,33 @@ public static class LibraryServerBuilder
                 catch { /* 拿不到盘信息继续，后面复制失败会回滚 */ }
 
                 Directory.CreateDirectory(newFull);
+                var copiedManifest = new List<(string SrcPath, string DestPath, long Bytes)>();
                 foreach (var f in Directory.EnumerateFiles(oldDataFull, "*.db", SearchOption.TopDirectoryOnly))
                 {
                     ctx.RequestAborted.ThrowIfCancellationRequested();
-                    File.Copy(f, Path.Combine(newFull, Path.GetFileName(f)), overwrite: true);
+                    var dest = Path.Combine(newFull, Path.GetFileName(f));
+                    File.Copy(f, dest, overwrite: true);
+                    copiedManifest.Add((f, dest, SafeFileLength(f)));
                 }
                 var oldLogs = Path.Combine(oldDataFull, "logs");
                 if (Directory.Exists(oldLogs))
-                    CopyTree(oldLogs, Path.Combine(newFull, "logs"));
+                    copiedManifest.AddRange(CopyTreeWithManifest(oldLogs, Path.Combine(newFull, "logs")));
                 var newMdDir = Path.Combine(newFull, "md");
-                CopyTree(oldMdFull, newMdDir);
+                copiedManifest.AddRange(CopyTreeWithManifest(oldMdFull, newMdDir));
 
-                // ---- 校验：文件数与总字节数一致 ----
+                // ---- 校验：清单里每个目标文件都存在且字节数一致（逐条核验，不比对目录总数）----
                 long expectBytes = 0;
-                int expectCount = 0;
-                foreach (var f in Directory.EnumerateFiles(oldDataFull, "*.db", SearchOption.TopDirectoryOnly)) { expectCount++; expectBytes += SafeFileLength(f); }
-                if (Directory.Exists(oldLogs))
-                    foreach (var f in EnumerateFilesSafe(oldLogs)) { expectCount++; expectBytes += SafeFileLength(f); }
-                foreach (var f in EnumerateFilesSafe(oldMdFull)) { expectCount++; expectBytes += SafeFileLength(f); }
-
-                long gotBytes = 0;
-                int gotCount = 0;
-                foreach (var f in Directory.EnumerateFiles(newFull, "*.db", SearchOption.TopDirectoryOnly)) { gotCount++; gotBytes += SafeFileLength(f); }
-                foreach (var sub in new[] { "logs", "md" })
+                int expectCount = copiedManifest.Count;
+                foreach (var m in copiedManifest)
                 {
-                    var d = Path.Combine(newFull, sub);
-                    if (!Directory.Exists(d)) continue;
-                    foreach (var f in EnumerateFilesSafe(d)) { gotCount++; gotBytes += SafeFileLength(f); }
+                    expectBytes += m.Bytes;
+                    if (!File.Exists(m.DestPath))
+                        throw new IOException($"复制后校验失败：目标文件缺失 {m.DestPath}");
+                    if (SafeFileLength(m.DestPath) != m.Bytes)
+                        throw new IOException($"复制后校验失败：目标文件字节数不一致 {m.DestPath}（源 {m.Bytes}，目标 {SafeFileLength(m.DestPath)}）");
                 }
-                if (gotCount != expectCount || gotBytes != expectBytes)
-                    throw new IOException($"复制后校验不一致（源 {expectCount} 个/{expectBytes} 字节，目标 {gotCount} 个/{gotBytes} 字节）");
+                int gotCount = expectCount;
+                long gotBytes = expectBytes;
 
                 // ---- 原子更新配置：StorageRootDir / DataDir / SourceMarkdownOutputDir="" ----
                 prof.StorageRootDir = targetFull;
@@ -2556,18 +2604,32 @@ public static class LibraryServerBuilder
                 if (docsAfter != docsBefore)
                     throw new InvalidOperationException($"迁移后文档数不一致（前 {docsBefore} 篇，后 {docsAfter} 篇），将回滚配置");
 
+                // v1.3.4 #1：清理只按复制清单删「已校验通过的源文件」，再向上裁剪真正为空的目录。
+                // 旧目录里清单外的文件/子目录一律原样保留，并在 preservedItems 里回报给前端。
                 string? cleanupNote = null;
+                var preservedItems = new List<string>();
+                var cleanupRoots = new List<string>();
+                if (!string.Equals(oldMdFull, oldDataFull, StringComparison.OrdinalIgnoreCase) && !string.Equals(oldMdFull, newMdDir, StringComparison.OrdinalIgnoreCase))
+                    cleanupRoots.Add(oldMdFull);
+                if (!string.Equals(oldDataFull, newFull, StringComparison.OrdinalIgnoreCase))
+                    cleanupRoots.Add(oldDataFull);
                 if (cleanupOld)
                 {
-                    var leftovers = new List<string>();
-                    if (!string.Equals(oldMdFull, oldDataFull, StringComparison.OrdinalIgnoreCase) && !string.Equals(oldMdFull, newMdDir, StringComparison.OrdinalIgnoreCase))
-                        leftovers.Add(oldMdFull);
-                    if (!string.Equals(oldDataFull, newFull, StringComparison.OrdinalIgnoreCase))
-                        leftovers.Add(oldDataFull);
-                    var failed = leftovers.Where(d => Directory.Exists(d) && !PdfAndOcrEngine.DeleteDirectoryWithRetry(d)).ToList();
-                    cleanupNote = failed.Count == 0
-                        ? "旧目录已清理"
-                        : "旧目录删除失败（可能有文件被占用），请稍后手工清理：" + string.Join("、", failed);
+                    var (deleted, undeleted, preserved) = CleanupByManifest(copiedManifest, cleanupRoots);
+                    preservedItems = preserved;
+                    var parts = new List<string>();
+                    if (preserved.Count == 0)
+                        parts.Add("旧目录已清理");
+                    else
+                        parts.Add($"旧目录已清理（保留了 {preserved.Count} 项未迁移文件/子目录：{SummarizeItems(preserved)}）");
+                    if (undeleted > 0)
+                        parts.Add($"另有 {undeleted} 个已迁移源文件被占用未能删除，请稍后手工清理：{string.Join("、", cleanupRoots)}");
+                    cleanupNote = string.Join("；", parts);
+                }
+                else
+                {
+                    // 不清理时也如实回报旧目录里还剩什么，方便用户自己确认后再删
+                    preservedItems = EnumerateRemainingItems(cleanupRoots);
                 }
 
                 _ = host.Federation.SendHeartbeatOnceAsync();
@@ -2580,6 +2642,7 @@ public static class LibraryServerBuilder
                     migratedFiles = gotCount,
                     migratedBytes = gotBytes,
                     docs = host.Coordinator.GetPrimaryOrById(libId)?.Stats() ?? 0,
+                    preservedItems,
                     note = cleanupNote ?? ""
                 });
             }
@@ -2661,10 +2724,14 @@ public static class LibraryServerBuilder
             try { return new FileInfo(path).Length; } catch { return 0L; }
         }
 
-        /// <summary>v1.3.3：递归复制目录树（只建必要子目录，不动目标里已有的同名文件内容以外的东西）。</summary>
-        static void CopyTree(string sourceDir, string destDir)
+        /// <summary>
+        /// v1.3.4 #1：递归复制目录树，同时返回逐文件清单 (源,目标,字节数)。
+        /// 清单是后续「逐条校验」与「只删清单内源文件」的唯一依据。
+        /// </summary>
+        static List<(string SrcPath, string DestPath, long Bytes)> CopyTreeWithManifest(string sourceDir, string destDir)
         {
-            if (string.IsNullOrWhiteSpace(sourceDir) || !Directory.Exists(sourceDir)) return;
+            var manifest = new List<(string SrcPath, string DestPath, long Bytes)>();
+            if (string.IsNullOrWhiteSpace(sourceDir) || !Directory.Exists(sourceDir)) return manifest;
             Directory.CreateDirectory(destDir);
             foreach (var file in EnumerateFilesSafe(sourceDir))
             {
@@ -2672,8 +2739,92 @@ public static class LibraryServerBuilder
                 var dest = Path.Combine(destDir, rel);
                 Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
                 File.Copy(file, dest, overwrite: true);
+                manifest.Add((file, dest, SafeFileLength(file)));
             }
+            return manifest;
         }
+
+        /// <summary>
+        /// v1.3.4 #1：按复制清单清理旧目录。
+        /// ① 仅删除清单内且「目标仍存在、字节数一致」的源文件（以及已迁移 .db 对应的空闲 -wal/-shm 伴随文件）；
+        /// ② 随后仅向上裁剪真正为空的目录（停在每个 cleanupRoot 本身，绝不递归删非空旧目录）；
+        /// ③ 返回 (已删文件数, 删除失败的已迁移文件数, 清单外被保留的项)。
+        /// </summary>
+        static (int Deleted, int Undeleted, List<string> Preserved) CleanupByManifest(
+            List<(string SrcPath, string DestPath, long Bytes)> manifest, IReadOnlyList<string> cleanupRoots)
+        {
+            int deleted = 0, undeleted = 0;
+            foreach (var (src, dest, bytes) in manifest)
+            {
+                // 双保险：目标侧校验没过就绝不删源（复制不完整的极端情形）
+                if (!File.Exists(dest) || SafeFileLength(dest) != bytes) { undeleted++; continue; }
+                try
+                {
+                    File.Delete(src);
+                    deleted++;
+                    // 已迁移的 .db 可能留下空闲的 WAL / SHM 伴随文件：只在主库已搬走时顺手清理
+                    var ext = Path.GetExtension(src);
+                    if (ext.Equals(".db", StringComparison.OrdinalIgnoreCase))
+                    {
+                        foreach (var suffix in new[] { "-wal", "-shm" })
+                        {
+                            var side = src + suffix;
+                            try { if (File.Exists(side) && SafeFileLength(side) == 0) File.Delete(side); } catch { /* 占用中就不动 */ }
+                        }
+                    }
+                }
+                catch { undeleted++; }
+            }
+
+            // 只向上裁剪空目录：从最深的目录往上，遇到非空就停（绝不删含清单外文件的目录）
+            foreach (var root in cleanupRoots)
+            {
+                try
+                {
+                    if (!Directory.Exists(root)) continue;
+                    foreach (var sub in Directory.EnumerateDirectories(root, "*", SearchOption.AllDirectories)
+                                 .OrderByDescending(d => d.Length))
+                    {
+                        try { if (!Directory.EnumerateFileSystemEntries(sub).Any()) Directory.Delete(sub); } catch { }
+                    }
+                    if (!Directory.EnumerateFileSystemEntries(root).Any()) Directory.Delete(root);
+                }
+                catch { }
+            }
+
+            return (deleted, undeleted, EnumerateRemainingItems(cleanupRoots));
+        }
+
+        /// <summary>v1.3.4 #1：列出旧目录里还剩下的（清单外）文件与子目录，供回报与前端提示。</summary>
+        static List<string> EnumerateRemainingItems(IReadOnlyList<string> roots)
+        {
+            var items = new List<string>();
+            foreach (var root in roots)
+            {
+                try
+                {
+                    if (!Directory.Exists(root)) continue;
+                    foreach (var f in EnumerateFilesSafe(root))
+                        items.Add(Path.GetRelativePath(root, f));
+                    // 整个子目录都没迁移（里面一个文件都不在清单里）：直接以子目录为单位回报
+                    foreach (var dir in Directory.EnumerateDirectories(root, "*", SearchOption.AllDirectories))
+                    {
+                        try
+                        {
+                            if (!Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories).Any())
+                                items.Add(Path.GetRelativePath(root, dir) + "\\");
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+            }
+            return items.Distinct(StringComparer.OrdinalIgnoreCase).Take(20).ToList();
+        }
+
+        /// <summary>v1.3.4 #1：把保留项列表压成一句可读提示（最多列 5 项）。</summary>
+        static string SummarizeItems(IReadOnlyList<string> items)
+            => items.Count == 0 ? "" : string.Join("、", items.Take(5)) + (items.Count > 5 ? " 等" : "");
 
         app.MapPost("/api/v2/admin/open-local", async (HttpContext ctx) =>
         {

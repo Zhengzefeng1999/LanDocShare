@@ -1048,6 +1048,41 @@ public static class LibraryServerBuilder
     }
 
     /// <summary>v1.3.2：保存库时比较路径差异用的归一化（绝对路径、小写、去尾分隔符）。</summary>
+    /// <summary>
+    /// v1.3.3（模块 A）：算出「应用重定位之后」的源文件夹列表。
+    /// 以请求里提交的列表为准做 old→new 替换；若某一组重定位的旧目录已不在列表里（前端只发了新目录），
+    /// 也把新目录补进来，避免用户的迁移意图被静默丢掉。
+    /// </summary>
+    internal static List<string> projectedFolderList(
+        List<string>? requested, List<string>? existing, List<(string OldFull, string NewFull)> relocations)
+    {
+        bool Same(string a, string b) => string.Equals(
+            NormalizePathForCompare(a), NormalizePathForCompare(b), StringComparison.OrdinalIgnoreCase);
+        var result = new List<string>();
+        foreach (var raw in requested ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            var match = relocations.FirstOrDefault(r => Same(raw, r.OldFull));
+            var value = string.IsNullOrWhiteSpace(match.NewFull) ? raw.Trim() : match.NewFull;
+            if (!result.Any(x => Same(x, value))) result.Add(value);
+        }
+        foreach (var r in relocations)
+        {
+            if (result.Any(x => Same(x, r.OldFull))) continue;
+            if (result.Any(x => Same(x, r.NewFull))) continue;
+            if ((existing ?? []).Any(f => Same(f, r.OldFull))) result.Add(r.NewFull);
+        }
+        return result;
+    }
+
+    /// <summary>v1.3.3：目录存在性探测——非法路径 / 掉线共享盘都不抛异常（dashboard 绝不能因此 500）。</summary>
+    internal static bool SafeDirectoryExists(string? path)
+    {
+        var p = (path ?? "").Trim();
+        if (p.Length == 0) return false;
+        try { return Directory.Exists(p); } catch { return false; }
+    }
+
     internal static string NormalizePathForCompare(string? raw)
     {
         var t = (raw ?? "").Trim();
@@ -1431,6 +1466,12 @@ public static class LibraryServerBuilder
                     mountNote = x.Index.MountStatusNote,
                     primaryDbPath = x.Index.PrimaryDbPath,
                     markdownRootDir = x.Index.MarkdownRootDir,
+                    // v1.3.3：每个自建库的源文件夹是否还在盘上——界面据此标「目录不存在（可能已更名或移动）」并给「重新定位…」
+                    sourceFolderStatuses = x.Profile.SourceFolders
+                        .Select(f => new { path = f, exists = SafeDirectoryExists(f) }).ToList(),
+                    missingSourceFolders = x.Profile.Mode == LibraryMode.SourceFolders
+                        ? x.Profile.SourceFolders.Where(f => !SafeDirectoryExists(f)).ToList()
+                        : new List<string>(),
                     failures = detailed.Failures,
                     // v1.3.2：已忽略（持久跳过直到显式恢复）的失败文档，前端展示可展开的「已忽略（N）」列表
                     ignoredFailures = detailed.IgnoredFailures,
@@ -1732,6 +1773,7 @@ public static class LibraryServerBuilder
             var jsonOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
             LibraryProfile? incoming;
             bool reprobe;
+            var folderRelocations = new List<(string Old, string New)>();
             try
             {
                 // P2-9：先校内容类型（复审第十轮 B-7 的同类要求），避免 text/plain 简单请求直接进 JSON 解析
@@ -1740,6 +1782,20 @@ public static class LibraryServerBuilder
                 using var reqDoc = await JsonDocument.ParseAsync(ctx.Request.Body);
                 reprobe = reqDoc.RootElement.ValueKind == JsonValueKind.Object &&
                           reqDoc.RootElement.TryGetProperty("reprobe", out var rpEl) && rpEl.ValueKind == JsonValueKind.True;
+                // v1.3.3（模块 A）：编辑弹窗里点「重新定位…」或「删旧加新」时随保存一起提交的迁移映射
+                if (reqDoc.RootElement.ValueKind == JsonValueKind.Object &&
+                    reqDoc.RootElement.TryGetProperty("folderRelocations", out var frEl) && frEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in frEl.EnumerateArray())
+                    {
+                        if (item.ValueKind != JsonValueKind.Object) continue;
+                        var o = item.TryGetProperty("oldFolder", out var oe) ? (oe.GetString() ?? "").Trim() : "";
+                        var n = item.TryGetProperty("newFolder", out var ne) ? (ne.GetString() ?? "").Trim() : "";
+                        if (o.Length == 0 || n.Length == 0) continue;
+                        if (!folderRelocations.Any(x => string.Equals(x.Old, o, StringComparison.OrdinalIgnoreCase)))
+                            folderRelocations.Add((o, n));
+                    }
+                }
                 incoming = reqDoc.RootElement.Deserialize<LibraryProfile>(jsonOpts);
             }
             catch (JsonException)
@@ -1782,36 +1838,39 @@ public static class LibraryServerBuilder
                 if (conflict is not null)
                     return Results.Json(new { error = conflict }, statusCode: 400);
 
-                // v1.3.2 #7：自建库 Markdown 副本保存位置（对所有本机库主开放，但必须过硬安全守卫）。
-                // 老库留空 = 兼容沿用 DataDir/md，完全不动已有副本；新建单源库默认 <源目录>\.landocshare-md\<库ID>。
-                var requestedMdDir = (incoming.SourceMarkdownOutputDir ?? "").Trim();
-                if (requestedMdDir.Length > 0)
+                // v1.3.3（模块 B）：自建库的存储位置由用户显式指定，且 .db 与 md\ 严格同级自包含。
+                // - 新建库：必须填「存储位置」，否则 400 明确报错。绝不回落 C 盘 Documents，也不再默认 <源目录>\.landocshare-md。
+                // - 编辑已有库：保留原有 DataDir / SourceMarkdownOutputDir / StorageRootDir（改显示名不静默挪目录；搬迁走迁移接口）。
+                bool isExistingSourceLib = host.Config.Libraries.Any(l => l.Id.Equals(incoming.Id, StringComparison.OrdinalIgnoreCase));
+                if (!isExistingSourceLib)
                 {
-                    var mdErr = SourceMarkdownDirPolicy.Validate(requestedMdDir, MountedForbiddenRoots(host, incoming.Id));
-                    if (mdErr is not null)
-                        return Results.Json(new { error = $"Markdown 副本保存目录无效：{mdErr}" }, statusCode: 400);
-                    incoming.SourceMarkdownOutputDir = Path.GetFullPath(requestedMdDir);
-                }
-                else if (!host.Config.Libraries.Any(l => l.Id.Equals(incoming.Id, StringComparison.OrdinalIgnoreCase)))
-                {
-                    // 多源目录时默认第一个可写源目录的隐藏子目录；界面会提示可自定义统一存放目录
-                    string? chosen = null;
-                    string? firstUnwritable = null;
-                    foreach (var src in incoming.SourceFolders)
-                    {
-                        var cand = SourceMarkdownDirPolicy.DefaultHiddenDirFor(src, incoming.Id);
-                        var parent = Path.GetDirectoryName(cand);
-                        if (!string.IsNullOrWhiteSpace(parent) && SourceMarkdownDirPolicy.IsWritable(parent))
+                    var requestedStorage = (incoming.StorageRootDir ?? "").Trim();
+                    if (requestedStorage.Length == 0) requestedStorage = (incoming.DataDir ?? "").Trim();
+                    if (requestedStorage.Length == 0) requestedStorage = (incoming.SourceMarkdownOutputDir ?? "").Trim();   // 兼容老前端直传
+                    if (requestedStorage.Length == 0)
+                        return Results.Json(new
                         {
-                            chosen = cand;
-                            break;
-                        }
-                        firstUnwritable ??= src;
-                    }
-                    if (chosen is null)
-                        return Results.Json(new { error = $"源目录不可写（{firstUnwritable}），无法在其下创建隐藏副本目录「.landocshare-md」。请在同盘另选一个可写目录作为「Markdown 副本保存位置」，或改选可写的源目录。" }, statusCode: 400);
-                    SourceMarkdownDirPolicy.CreateHidden(Path.GetDirectoryName(chosen)!);
-                    incoming.SourceMarkdownOutputDir = Path.GetFullPath(chosen);
+                            error = "请先指定知识库存储位置（用于存放本库的索引数据库 .db 与 Markdown 副本，建议选非系统盘目录）"
+                        }, statusCode: 400);
+                    if (IsUnsafeLocalPath(requestedStorage)) return UnsafePathError(requestedStorage);
+
+                    var storageErr = SourceMarkdownDirPolicy.Validate(requestedStorage, MountedForbiddenRoots(host, incoming.Id));
+                    if (storageErr is not null)
+                        return Results.Json(new { error = $"知识库存储位置无效：{storageErr}" }, statusCode: 400);
+                    var storageFull = Path.GetFullPath(requestedStorage);
+                    if (!SourceMarkdownDirPolicy.IsWritable(storageFull))
+                        return Results.Json(new { error = $"无法写入所选存储位置（{storageFull}），请换一个本机可写目录" }, statusCode: 400);
+
+                    // 多库同选同一总目录：各自落到 <总目录>\<库名>_<库ID>，互不重叠（完全允许且自动隔离）
+                    var exclusiveDir = SourceMarkdownDirPolicy.ResolveExclusiveLibraryDir(storageFull, incoming.Name, incoming.Id);
+                    var collision = SourceMarkdownDirPolicy.CheckCollisionWithOtherLibraries(
+                        storageFull, exclusiveDir, host.Config.Libraries, incoming.Id);
+                    if (collision is not null)
+                        return Results.Json(new { error = collision }, statusCode: 400);
+
+                    incoming.StorageRootDir = Path.GetFullPath(requestedStorage);
+                    incoming.DataDir = exclusiveDir;
+                    incoming.SourceMarkdownOutputDir = "";   // 回归 DataDir\library.db + DataDir\md\ 严格同级自包含
                 }
             }
             else
@@ -1898,19 +1957,101 @@ public static class LibraryServerBuilder
                     return Results.Json(new { error = $"指定的 Markdown 目录不存在：{incoming.MountedMarkdownDir}" }, statusCode: 400);
             }
 
-            // P2-9 / P2-17：新建库未显式给范围时默认「仅本机自用」，不继承全局默认（可能是部门共享）；
-            // 非管理员不允许自定义任意 DataDir（否则能借索引写入落在任意目录，绕过挂载库只读的承诺）。
+            // P2-9 / P2-17：新建库未显式给范围时默认「仅本机自用」，不继承全局默认（可能是部门共享）。
             var idx = host.Config.Libraries.FindIndex(l => l.Id.Equals(incoming.Id, StringComparison.OrdinalIgnoreCase));
             bool isNewLibrary = idx < 0;
             if (isNewLibrary && !Enum.IsDefined(incoming.Scope))
                 incoming.Scope = ShareScope.LocalOnly;
             if (!string.IsNullOrWhiteSpace(incoming.DataDir) && IsUnsafeLocalPath(incoming.DataDir))
                 return UnsafePathError(incoming.DataDir);
-            // v1.3.2（本机同名库防撞）：新建库的默认 DataDir 恒带 _{库Id}，两个同名库绝不落到同一数据目录。
-            if (isNewLibrary && string.IsNullOrWhiteSpace(incoming.DataDir))
+
+            if (incoming.Mode == LibraryMode.SourceFolders)
+            {
+                // v1.3.3（模块 B-2）：自建库的存储位置由用户显式指定、统一走强路径安全校验，不再默认 C 盘
+                // Documents\LanDocShare，也不再默认 <源目录>\.landocshare-md；「非管理员强制覆写 DataDir 回 C 盘」
+                // 那条老规则已删除（它会让所有普通成员的自建库都挤在系统盘，违反「.db 与 .md 同目录自包含」）。
+                if (isNewLibrary)
+                {
+                    if (string.IsNullOrWhiteSpace(incoming.DataDir))
+                        return Results.Json(new
+                        {
+                            error = "请先指定知识库存储位置（用于存放本库的索引数据库 .db 与 Markdown 副本，建议选非系统盘目录）"
+                        }, statusCode: 400);
+                    var dataErr = SourceMarkdownDirPolicy.Validate(incoming.DataDir, MountedForbiddenRoots(host, incoming.Id));
+                    if (dataErr is not null)
+                        return Results.Json(new { error = $"知识库存储位置无效：{dataErr}" }, statusCode: 400);
+                    incoming.DataDir = Path.GetFullPath(incoming.DataDir);
+                }
+                else if (existingLib is not null)
+                {
+                    // 编辑已有库：磁盘位置一律以已保存配置为准（改显示名 / 改范围绝不静默挪动目录；搬迁走 migrate-storage）。
+                    incoming.DataDir = existingLib.DataDir;
+                    incoming.SourceMarkdownOutputDir = existingLib.SourceMarkdownOutputDir ?? "";
+                    incoming.StorageRootDir = existingLib.StorageRootDir ?? "";
+                }
+            }
+            else if (!host.IsCurrentUserAdmin || isNewLibrary && string.IsNullOrWhiteSpace(incoming.DataDir))
+            {
+                // 挂载库（MountedIndex）保持原有旁路只读逻辑：旁路索引与日志一律落在本地应用数据目录，
+                // 确保对被挂载的原库目录 0 写入（复审 P1-15 / P2-17 的承诺不变）。
                 incoming.DataDir = WorkspaceConfig.DefaultLibraryDir($"{incoming.Name}_{incoming.Id}");
-            if (!host.IsCurrentUserAdmin)
-                incoming.DataDir = WorkspaceConfig.DefaultLibraryDir($"{incoming.Name}_{incoming.Id}");
+            }
+
+            // v1.3.3（模块 A）：已保存的自建库换了源文件夹时，先做「零重转重定位」再保存。
+            // 顺序很关键：source_path 必须在 UpdateProfile 之前就指向 newFolder，
+            // 否则 ReloadLibraries → WithdrawUnconfiguredSources 会把整库误撤回成一堆「缺失」。
+            if (folderRelocations.Count > 0)
+            {
+                if (incoming.Mode != LibraryMode.SourceFolders || existingLib is null)
+                    return Results.Json(new { error = "只有已保存的自建库支持「重新定位源文件夹」；新建库请直接选择正确的文件夹" }, statusCode: 400);
+
+                var planned = new List<(string OldFull, string NewFull)>();
+                foreach (var (rawOld, rawNew) in folderRelocations)
+                {
+                    string oldFull, newFull;
+                    try
+                    {
+                        oldFull = Path.GetFullPath(rawOld.Trim());
+                        newFull = Path.GetFullPath(rawNew.Trim());
+                    }
+                    catch
+                    {
+                        return Results.Json(new { error = $"重新定位的路径无效：{rawOld} → {rawNew}" }, statusCode: 400);
+                    }
+                    if (IsUnsafeLocalPath(rawOld) || IsUnsafeLocalPath(rawNew))
+                        return UnsafePathError(rawNew);
+                    if (!existingLib.SourceFolders.Any(f =>
+                            string.Equals(NormalizePathForCompare(f), NormalizePathForCompare(oldFull), StringComparison.OrdinalIgnoreCase)))
+                        return Results.Json(new { error = $"「{rawOld}」不在该知识库的源文件夹列表里，无法重新定位" }, statusCode: 400);
+                    if (!Directory.Exists(newFull))
+                        return Results.Json(new { error = $"新的文件夹不存在，请确认路径：{rawNew}" }, statusCode: 400);
+                    if (!planned.Any(x => string.Equals(x.OldFull, oldFull, StringComparison.OrdinalIgnoreCase)))
+                        planned.Add((oldFull, newFull));
+                }
+
+                // 替换后的整组源文件夹必须仍能通过「同名顶层文件夹」校验，否则相对路径会互相覆盖
+                var projected = projectedFolderList(incoming.SourceFolders, existingLib.SourceFolders, planned);
+                var (conflict, _) = LibraryIndexingCoordinator.CheckDuplicateTopFolders(projected);
+                if (conflict is not null)
+                    return Results.Json(new { error = conflict }, statusCode: 400);
+
+                if (!host.Coordinator.WaitLibraryIdle(incoming.Id, TimeSpan.FromSeconds(90), ctx.RequestAborted))
+                    return Results.Json(new { error = "该库正在扫描（或排队），请先点「停止扫描」或稍后再试重新定位" }, statusCode: 409);
+
+                var live = host.Coordinator.GetPrimaryOrById(incoming.Id);
+                if (live is null)
+                    return Results.Json(new { error = "该库当前不可用（索引未加载），暂时无法重新定位；可先修好该库再试" }, statusCode: 400);
+
+                foreach (var (oldFull, newFull) in planned)
+                {
+                    var rst = live.RelocateSourceFolder(oldFull, newFull,
+                        LibraryIndexingCoordinator.GetFolderTopName(oldFull),
+                        LibraryIndexingCoordinator.GetFolderTopName(newFull));
+                    if (rst is null)
+                        return Results.Json(new { error = "重新定位失败：该库不支持就地改路径（可能在迁移中或已释放），请稍后重试" }, statusCode: 400);
+                }
+                incoming.SourceFolders = projected;
+            }
 
             if (idx >= 0)
                 host.Config.Libraries[idx] = incoming;
@@ -2199,6 +2340,267 @@ public static class LibraryServerBuilder
             }
         });
 
+
+        // v1.3.3（模块 A）：源文件夹更名 / 移动后的「零重转重定位」
+        app.MapPost("/api/v2/admin/libraries/relocate-folder", async (HttpContext ctx) =>
+        {
+            if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
+            if (!HasJsonBody(ctx)) return JsonRequired();
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var root = doc.RootElement;
+            var libId = (root.TryGetProperty("libId", out var lp) ? lp.GetString() ?? "" : "").Trim();
+            var oldFolder = (root.TryGetProperty("oldFolder", out var op) ? op.GetString() ?? "" : "").Trim();
+            var newFolder = (root.TryGetProperty("newFolder", out var np) ? np.GetString() ?? "" : "").Trim();
+
+            if (libId.Length == 0 || oldFolder.Length == 0 || newFolder.Length == 0)
+                return Results.Json(new { ok = false, error = "请提供知识库、原文件夹与新文件夹" }, statusCode: 400);
+            if (IsUnsafeLocalPath(oldFolder) || IsUnsafeLocalPath(newFolder))
+                return UnsafePathError(newFolder);
+
+            var libIdx = host.Config.Libraries.FindIndex(l => l.Id.Equals(libId, StringComparison.OrdinalIgnoreCase));
+            if (libIdx < 0) return Results.Json(new { ok = false, error = "没有这个知识库" }, statusCode: 404);
+            var prof = host.Config.Libraries[libIdx];
+            if (prof.Mode != LibraryMode.SourceFolders)
+                return Results.Json(new { ok = false, error = "只有自建库（源目录转换）支持重新定位源文件夹" }, statusCode: 400);
+
+            string oldFull, newFull;
+            try
+            {
+                oldFull = Path.GetFullPath(oldFolder);
+                newFull = Path.GetFullPath(newFolder);
+            }
+            catch
+            {
+                return Results.Json(new { ok = false, error = "路径无效，请重新选择" }, statusCode: 400);
+            }
+            if (!prof.SourceFolders.Any(f => string.Equals(
+                    NormalizePathForCompare(f), NormalizePathForCompare(oldFull), StringComparison.OrdinalIgnoreCase)))
+                return Results.Json(new { ok = false, error = "该文件夹不在这个知识库的源文件夹列表里" }, statusCode: 400);
+            if (!Directory.Exists(newFull))
+                return Results.Json(new { ok = false, error = $"新的文件夹不存在，请确认路径：{newFull}" }, statusCode: 400);
+
+            var projected = prof.SourceFolders
+                .Select(f => string.Equals(NormalizePathForCompare(f), NormalizePathForCompare(oldFull), StringComparison.OrdinalIgnoreCase) ? newFull : f)
+                .ToList();
+            var (conflict, _) = LibraryIndexingCoordinator.CheckDuplicateTopFolders(projected);
+            if (conflict is not null) return Results.Json(new { ok = false, error = conflict }, statusCode: 400);
+
+            if (!host.Coordinator.WaitLibraryIdle(libId, TimeSpan.FromSeconds(90), ctx.RequestAborted))
+                return Results.Json(new { ok = false, error = "该库正在扫描（或排队），请先点「停止扫描」或稍后再试" }, statusCode: 409);
+
+            var live = host.Coordinator.GetPrimaryOrById(libId);
+            if (live is null)
+                return Results.Json(new { ok = false, error = "该库当前不可用（索引未加载），暂时无法重新定位" }, statusCode: 400);
+
+            var oldTop = LibraryIndexingCoordinator.GetFolderTopName(oldFull);
+            var newTop = LibraryIndexingCoordinator.GetFolderTopName(newFull);
+            if (!string.Equals(oldTop, newTop, StringComparison.OrdinalIgnoreCase) && projected.Any(f =>
+                    !string.Equals(NormalizePathForCompare(f), NormalizePathForCompare(newFull), StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(LibraryIndexingCoordinator.GetFolderTopName(Path.GetFullPath(f)), newTop, StringComparison.OrdinalIgnoreCase)))
+                return Results.Json(new { ok = false, error = $"新文件夹的顶层目录名「{newTop}」与库内其它源文件夹重名，库内相对路径会冲突，请改名或选择上级目录" }, statusCode: 400);
+
+            var result = live.RelocateSourceFolder(oldFull, newFull, oldTop, newTop);
+            if (result is null)
+                return Results.Json(new { ok = false, error = "重新定位失败：该库不支持就地改路径（可能在迁移中或已释放），请稍后重试" }, statusCode: 400);
+
+            // 磁盘与索引都改好了，最后才动配置：source_path 已经指向 newFull，绝不会被 WithdrawUnconfiguredSources 误撤回
+            host.Config.Libraries[libIdx].SourceFolders = projected;
+            host.SaveConfig();
+            host.Coordinator.ReloadLibraries();
+            host.Coordinator.ScanLibraryWithState(libId);   // 一次轻量增量扫：未变文件全跳过，零重转
+            var afterRelocate = host.Coordinator.GetPrimaryOrById(libId);
+            if (afterRelocate is not null) host.Coordinator.RefreshSnapshotForLibrary(afterRelocate);
+            _ = host.Federation.SendHeartbeatOnceAsync();
+
+            return Results.Json(new
+            {
+                ok = true,
+                updatedDocs = result.Value.UpdatedDocs,
+                updatedFailures = result.Value.UpdatedFailures,
+                movedMarkdownDir = result.Value.MovedMdDir,
+                oldFolder = oldFull,
+                newFolder = newFull,
+                sourceFolders = projected
+            });
+        });
+
+        // v1.3.3（模块 B-3）：整库安全迁移——library.db + landoc_meta.db + logs\ + md\ 一起搬到新的独立库目录，零重转
+        app.MapPost("/api/v2/admin/libraries/migrate-storage", async (HttpContext ctx) =>
+        {
+            if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
+            if (!HasJsonBody(ctx)) return JsonRequired();
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var root = doc.RootElement;
+            var libId = (root.TryGetProperty("libId", out var lp) ? lp.GetString() ?? "" : "").Trim();
+            var targetDir = (root.TryGetProperty("targetDir", out var tp) ? tp.GetString() ?? "" : "").Trim();
+            bool cleanupOld = root.TryGetProperty("cleanupOld", out var coEl) && coEl.ValueKind == JsonValueKind.True;
+
+            var libIdx = host.Config.Libraries.FindIndex(l => l.Id.Equals(libId, StringComparison.OrdinalIgnoreCase));
+            if (libIdx < 0) return Results.Json(new { ok = false, error = "没有这个知识库" }, statusCode: 404);
+            var prof = host.Config.Libraries[libIdx];
+            if (prof.Mode != LibraryMode.SourceFolders)
+                return Results.Json(new { ok = false, error = "只有自建库（源目录转换）支持整库迁移存储位置；挂载库没有本地副本" }, statusCode: 400);
+            if (string.IsNullOrWhiteSpace(targetDir))
+                return Results.Json(new { ok = false, error = "请先选择新的存储位置" }, statusCode: 400);
+            if (IsUnsafeLocalPath(targetDir)) return UnsafePathError(targetDir);
+
+            var targetErr = SourceMarkdownDirPolicy.Validate(targetDir, MountedForbiddenRoots(host, libId));
+            if (targetErr is not null)
+                return Results.Json(new { ok = false, error = $"目标存储位置无效：{targetErr}" }, statusCode: 400);
+            var targetFull = Path.GetFullPath(targetDir);
+            if (!SourceMarkdownDirPolicy.IsWritable(targetFull))
+                return Results.Json(new { ok = false, error = $"无法写入目标目录（{targetFull}），请换一个本机可写目录" }, statusCode: 400);
+
+            var newExclusiveDir = SourceMarkdownDirPolicy.ResolveExclusiveLibraryDir(targetFull, prof.Name, prof.Id);
+            var collision = SourceMarkdownDirPolicy.CheckCollisionWithOtherLibraries(targetFull, newExclusiveDir, host.Config.Libraries, libId);
+            if (collision is not null) return Results.Json(new { ok = false, error = collision }, statusCode: 400);
+
+            var live = host.Coordinator.GetPrimaryOrById(libId);
+            var oldDataDir = prof.DataDir;
+            var originalStorageRoot = prof.StorageRootDir ?? "";
+            var originalSmdDir = prof.SourceMarkdownOutputDir ?? "";
+            var oldMdRoot = live?.MarkdownRootDir
+                ?? (string.IsNullOrWhiteSpace(prof.SourceMarkdownOutputDir) ? Path.Combine(prof.DataDir, "md") : prof.SourceMarkdownOutputDir!);
+            string oldDataFull, oldMdFull;
+            try
+            {
+                oldDataFull = Path.GetFullPath(oldDataDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                oldMdFull = Path.GetFullPath(oldMdRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
+            catch
+            {
+                return Results.Json(new { ok = false, error = "当前存储位置无法解析，请检查库配置" }, statusCode: 400);
+            }
+            var newFull = newExclusiveDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (newFull.Equals(oldDataFull, StringComparison.OrdinalIgnoreCase)
+                || LibraryIndexingCoordinator.IsUnderAnyRoot(newFull, [oldDataFull, oldMdFull])
+                || LibraryIndexingCoordinator.IsUnderAnyRoot(oldDataFull, [newFull]))
+                return Results.Json(new { ok = false, error = "新位置与当前库目录相同或互相包含，请另选一个目录" }, statusCode: 400);
+            if (Directory.Exists(newFull) && Directory.EnumerateFileSystemEntries(newFull).Any())
+                return Results.Json(new { ok = false, error = $"目标目录已存在且非空：{newFull}，请另选一个空目录或上级总目录" }, statusCode: 400);
+
+            // 迁移前的文档数（含撤回）：摘库后索引已 Dispose 就读不到了，必须提前取
+            int docsBefore = live?.Stats(includeWithdrawn: true) ?? 0;
+
+            // ---- 摘库：等空闲 → 刷盘 → 摘除 → Dispose → 清连接池（释放 Windows 文件锁）----
+            if (!host.Coordinator.TryDetachLibraryForMigration(libId, TimeSpan.FromSeconds(90), ctx.RequestAborted,
+                    out _, out var detachError))
+                return Results.Json(new { ok = false, error = detachError }, statusCode: 409);
+
+            bool createdNewRoot = !Directory.Exists(newFull);
+            try
+            {
+                // ---- 复制：library.db / landoc_meta.db / logs\* → newExclusiveDir\；md\* → newExclusiveDir\md\ ----
+                long needBytes = 0;
+                foreach (var f in EnumerateFilesSafe(oldDataFull)) needBytes += SafeFileLength(f);
+                if (!string.Equals(oldMdFull, oldDataFull, StringComparison.OrdinalIgnoreCase))
+                    foreach (var f in EnumerateFilesSafe(oldMdFull)) needBytes += SafeFileLength(f);
+                try
+                {
+                    var di = new DriveInfo(Path.GetPathRoot(newFull) ?? "");
+                    if (di.IsReady && di.AvailableFreeSpace < needBytes + (64L << 20))
+                        throw new InvalidOperationException($"目标盘可用空间不足：需约 {Math.Max(1, needBytes / (1024 * 1024))} MB（含余量），当前可用 {di.AvailableFreeSpace / (1024 * 1024)} MB");
+                }
+                catch { /* 拿不到盘信息继续，后面复制失败会回滚 */ }
+
+                Directory.CreateDirectory(newFull);
+                foreach (var f in Directory.EnumerateFiles(oldDataFull, "*.db", SearchOption.TopDirectoryOnly))
+                {
+                    ctx.RequestAborted.ThrowIfCancellationRequested();
+                    File.Copy(f, Path.Combine(newFull, Path.GetFileName(f)), overwrite: true);
+                }
+                var oldLogs = Path.Combine(oldDataFull, "logs");
+                if (Directory.Exists(oldLogs))
+                    CopyTree(oldLogs, Path.Combine(newFull, "logs"));
+                var newMdDir = Path.Combine(newFull, "md");
+                CopyTree(oldMdFull, newMdDir);
+
+                // ---- 校验：文件数与总字节数一致 ----
+                long expectBytes = 0;
+                int expectCount = 0;
+                foreach (var f in Directory.EnumerateFiles(oldDataFull, "*.db", SearchOption.TopDirectoryOnly)) { expectCount++; expectBytes += SafeFileLength(f); }
+                if (Directory.Exists(oldLogs))
+                    foreach (var f in EnumerateFilesSafe(oldLogs)) { expectCount++; expectBytes += SafeFileLength(f); }
+                foreach (var f in EnumerateFilesSafe(oldMdFull)) { expectCount++; expectBytes += SafeFileLength(f); }
+
+                long gotBytes = 0;
+                int gotCount = 0;
+                foreach (var f in Directory.EnumerateFiles(newFull, "*.db", SearchOption.TopDirectoryOnly)) { gotCount++; gotBytes += SafeFileLength(f); }
+                foreach (var sub in new[] { "logs", "md" })
+                {
+                    var d = Path.Combine(newFull, sub);
+                    if (!Directory.Exists(d)) continue;
+                    foreach (var f in EnumerateFilesSafe(d)) { gotCount++; gotBytes += SafeFileLength(f); }
+                }
+                if (gotCount != expectCount || gotBytes != expectBytes)
+                    throw new IOException($"复制后校验不一致（源 {expectCount} 个/{expectBytes} 字节，目标 {gotCount} 个/{gotBytes} 字节）");
+
+                // ---- 原子更新配置：StorageRootDir / DataDir / SourceMarkdownOutputDir="" ----
+                prof.StorageRootDir = targetFull;
+                prof.DataDir = newFull;
+                prof.SourceMarkdownOutputDir = "";
+                host.SaveConfig();
+                host.Coordinator.ReattachAfterMigration(libId);
+
+                var reloaded = host.Coordinator.GetPrimaryOrById(libId);
+                var unavailable = host.Coordinator.UnavailableLibraries.GetValueOrDefault(libId, "");
+                if (reloaded is null ||
+                    !string.Equals(NormalizePathForCompare(reloaded.PrimaryDbPath), NormalizePathForCompare(Path.Combine(newFull, "library.db")), StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(NormalizePathForCompare(reloaded.MarkdownRootDir), NormalizePathForCompare(newMdDir), StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"切换后索引未指向新目录（当前：{reloaded?.PrimaryDbPath ?? "（库不可用）"}{(string.IsNullOrEmpty(unavailable) ? "" : "：" + unavailable)}），将回滚配置");
+                }
+                // 文档数一致性：迁移前后必须完全一样（零重转）
+                int docsAfter = reloaded.Stats(includeWithdrawn: true);
+                if (docsAfter != docsBefore)
+                    throw new InvalidOperationException($"迁移后文档数不一致（前 {docsBefore} 篇，后 {docsAfter} 篇），将回滚配置");
+
+                string? cleanupNote = null;
+                if (cleanupOld)
+                {
+                    var leftovers = new List<string>();
+                    if (!string.Equals(oldMdFull, oldDataFull, StringComparison.OrdinalIgnoreCase) && !string.Equals(oldMdFull, newMdDir, StringComparison.OrdinalIgnoreCase))
+                        leftovers.Add(oldMdFull);
+                    if (!string.Equals(oldDataFull, newFull, StringComparison.OrdinalIgnoreCase))
+                        leftovers.Add(oldDataFull);
+                    var failed = leftovers.Where(d => Directory.Exists(d) && !PdfAndOcrEngine.DeleteDirectoryWithRetry(d)).ToList();
+                    cleanupNote = failed.Count == 0
+                        ? "旧目录已清理"
+                        : "旧目录删除失败（可能有文件被占用），请稍后手工清理：" + string.Join("、", failed);
+                }
+
+                _ = host.Federation.SendHeartbeatOnceAsync();
+                return Results.Json(new
+                {
+                    ok = true,
+                    newDir = newFull,
+                    newMarkdownDir = newMdDir,
+                    storageRootDir = targetFull,
+                    migratedFiles = gotCount,
+                    migratedBytes = gotBytes,
+                    docs = host.Coordinator.GetPrimaryOrById(libId)?.Stats() ?? 0,
+                    note = cleanupNote ?? ""
+                });
+            }
+            catch (OperationCanceledException)
+            {
+                RollbackStorageMove(host, libId, oldDataDir, originalStorageRoot, originalSmdDir, createdNewRoot, newFull);
+                return Results.Json(new { ok = false, error = "迁移已取消，旧路径未变" }, statusCode: 400);
+            }
+            catch (Exception ex)
+            {
+                RollbackStorageMove(host, libId, oldDataDir, originalStorageRoot, originalSmdDir, createdNewRoot, newFull);
+                // 前置校验类失败（目标相交 / 空间不足 / 目录已存在）一律 400，只有真正的 I/O 意外才 500
+                var invalid = ex is ArgumentException or InvalidOperationException;
+                return Results.Json(new
+                {
+                    ok = false,
+                    error = invalid ? ex.Message : $"迁移失败，已回滚并保持旧路径：{ex.Message}"
+                }, statusCode: invalid ? 400 : 500);
+            }
+        });
+
         /// <summary>迁移失败/取消时把 SourceMarkdownOutputDir 恢复成旧值并重载索引（幂等）。</summary>
         static void RollbackMarkdownDir(LanDocRuntimeHost host, string libId, string originalMdDir)
         {
@@ -2212,6 +2614,65 @@ public static class LibraryServerBuilder
                 host.Coordinator.ReloadLibraries();
             }
             catch { }
+        }
+
+        /// <summary>v1.3.3：整库迁移失败/取消时的回滚——配置原样恢复、旧库重新挂回、新的半成品目录清掉。</summary>
+        static void RollbackStorageMove(LanDocRuntimeHost host, string libId, string oldDataDir,
+            string oldStorageRoot, string oldSourceMarkdownOutputDir, bool createdNewRoot, string newFull)
+        {
+            try
+            {
+                var i = host.Config.Libraries.FindIndex(l => l.Id.Equals(libId, StringComparison.OrdinalIgnoreCase));
+                if (i >= 0)
+                {
+                    host.Config.Libraries[i].DataDir = oldDataDir;
+                    host.Config.Libraries[i].StorageRootDir = oldStorageRoot;
+                    host.Config.Libraries[i].SourceMarkdownOutputDir = oldSourceMarkdownOutputDir;
+                    host.SaveConfig();
+                }
+            }
+            catch { }
+            try { host.Coordinator.ReattachAfterMigration(libId); } catch { }
+            try
+            {
+                if (createdNewRoot && Directory.Exists(newFull)) Directory.Delete(newFull, recursive: true);
+            }
+            catch { }
+        }
+
+        /// <summary>v1.3.3：递归枚举文件（跳过符号链接/联接，出错/无权限一律当成 0 个，绝不抛）。</summary>
+        static IEnumerable<string> EnumerateFilesSafe(string dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) return [];
+            try
+            {
+                return Directory.EnumerateFiles(dir, "*", new EnumerationOptions
+                {
+                    RecurseSubdirectories = true,
+                    IgnoreInaccessible = true,
+                    AttributesToSkip = FileAttributes.ReparsePoint
+                });
+            }
+            catch { return []; }
+        }
+
+        static long SafeFileLength(string path)
+        {
+            try { return new FileInfo(path).Length; } catch { return 0L; }
+        }
+
+        /// <summary>v1.3.3：递归复制目录树（只建必要子目录，不动目标里已有的同名文件内容以外的东西）。</summary>
+        static void CopyTree(string sourceDir, string destDir)
+        {
+            if (string.IsNullOrWhiteSpace(sourceDir) || !Directory.Exists(sourceDir)) return;
+            Directory.CreateDirectory(destDir);
+            foreach (var file in EnumerateFilesSafe(sourceDir))
+            {
+                var rel = Path.GetRelativePath(sourceDir, file);
+                var dest = Path.Combine(destDir, rel);
+                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                File.Copy(file, dest, overwrite: true);
+            }
         }
 
         app.MapPost("/api/v2/admin/open-local", async (HttpContext ctx) =>

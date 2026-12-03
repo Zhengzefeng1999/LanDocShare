@@ -302,15 +302,34 @@ public sealed class AccountAndRoleTests : IDisposable
         });
         Assert.Equal(HttpStatusCode.OK, mountLibResp.StatusCode);
 
-        // 普通成员建库选择 Department 正常通过
+        // 普通成员建库选择 Department 正常通过（v1.3.3：必须显式给存储位置，且落到 <总目录>\<库名>_<库ID>，
+        // 不再被强制覆写到 C 盘 Documents\LanDocShare）
+        var memberKb = Path.Combine(_root, "member-kb");
         using var okLibResp = await http.PostAsJsonAsync("/api/v2/admin/libraries/save", new
         {
             name = "我的资料",
             mode = "SourceFolders",
+            storageRootDir = memberKb,
             sourceFolders = new[] { docsDir },
             scope = "Department"
         });
         okLibResp.EnsureSuccessStatusCode();
+        var okSaved = host.Config.Libraries.First(l => l.Name == "我的资料");
+        Assert.StartsWith(Path.GetFullPath(memberKb), Path.GetFullPath(okSaved.DataDir));
+        Assert.EndsWith("_" + okSaved.Id, okSaved.DataDir);
+        Assert.True(Directory.Exists(Path.Combine(okSaved.DataDir, "md")), "library.db 与 md 子目录必须同级自包含");
+
+        // 不给存储位置 → 400 明确报错（绝不回退 C 盘 Documents，也不建 .landocshare-md）
+        using var noStorageResp = await http.PostAsJsonAsync("/api/v2/admin/libraries/save", new
+        {
+            name = "没给位置",
+            mode = "SourceFolders",
+            sourceFolders = new[] { docsDir },
+            scope = "LocalOnly"
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, noStorageResp.StatusCode);
+        Assert.Contains("存储位置", await noStorageResp.Content.ReadAsStringAsync());
+        Assert.DoesNotContain(host.Config.Libraries, l => l.Name == "没给位置");
 
         // 普通成员禁止访问全院账号管理；但允许查看自己的访问与缺口审计（不含被拒记录）
         using var usersResp = await http.GetAsync("/api/v2/admin/hub/users");

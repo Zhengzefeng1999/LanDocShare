@@ -200,6 +200,52 @@ public sealed class LibraryIndex : IDisposable
         }
     }
 
+    /// <summary>
+    /// v1.3.3：整库迁移前的刷盘 + 释锁。对 library.db 与 landoc_meta.db 各做一次
+    /// <c>PRAGMA wal_checkpoint(TRUNCATE)</c>，把 WAL 里的改动写回主库并清空 -wal / -shm，
+    /// 之后才能安全地「搬文件」。
+    /// </summary>
+    public void CheckpointForMove()
+    {
+        if (_disposed) return;
+        lock (_writeLock)
+        {
+            foreach (var dbPath in new[] { PrimaryDbPath, _adminDbPath })
+            {
+                if (string.IsNullOrWhiteSpace(dbPath) || !File.Exists(dbPath)) continue;
+                try
+                {
+                    using var conn = new SqliteConnection(new SqliteConnectionStringBuilder
+                    {
+                        DataSource = dbPath,
+                        Mode = SqliteOpenMode.ReadWrite,
+                        DefaultTimeout = 10
+                    }.ToString());
+                    conn.Open();
+                    ExecuteNonQuery(conn, "PRAGMA wal_checkpoint(TRUNCATE);");
+                }
+                catch
+                {
+                    // 只读挂载（原位 index.db）压根不该走到这里；失败不阻断，由迁移方做文件级校验兜底
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// v1.3.3：迁移前确认「真的没人还在写我」——除了协调器的转换队列，
+    /// 还有快速通道（监听 → 明文秒级入库）会绕过队列直接调写接口。
+    /// 这里试着拿一次写锁：拿不到就说明有写入正在进行，调用方应稍后重试而不是硬搬文件。
+    /// </summary>
+    public bool IsIdleForMigration()
+        => !_disposed && Monitor.TryEnter(_writeLock, 0);
+
+    /// <summary>与 <see cref="IsIdleForMigration"/> 配对释放（拿到锁才需要释放）。</summary>
+    public void ReleaseMigrationLock()
+    {
+        try { Monitor.Exit(_writeLock); } catch { }
+    }
+
     public static (string? DetectedMarkdownDir, int DocCount, string ModeHint, string? Error) InspectExistingIndexDb(string dbFilePath)
     {
         if (string.IsNullOrWhiteSpace(dbFilePath) || !File.Exists(dbFilePath))
@@ -1326,6 +1372,251 @@ public sealed class LibraryIndex : IDisposable
             }
         }
         Profile = profile;
+    }
+
+    /// <summary>
+    /// v1.3.3（模块 A）：源文件夹被改名 / 移动后的「零重转重定位」。
+    /// <para>
+    /// 磁盘：当 <paramref name="oldTop"/> 与 <paramref name="newTop"/> 不同时，把
+    /// <c>&lt;MarkdownRootDir&gt;\&lt;oldTop&gt;</c> 搬到 <c>&lt;MarkdownRootDir&gt;\&lt;newTop&gt;</c>
+    /// （目标已存在时逐个文件安全迁入，绝不覆盖新目录里已有的同名文件，最后清掉空目录）。
+    /// </para>
+    /// <para>
+    /// 索引：单个事务里就地改写 <c>documents</c> 的 <c>source_path</c> 与（必要时）<c>rel_path</c>，
+    /// 并清掉 <c>withdrawn</c> / <c>source_missing</c> 标记。<b>故意不动 title / content</b>——
+    /// documents_au 触发器只监听 OF title, content，所以这次改写不会触发 FTS5 重建，秒级生效。
+    /// </para>
+    /// <para>调用方必须先 <c>WaitLibraryIdle</c> 确保该库没在扫，否则可能与扫描写事务撞车。</para>
+    /// </summary>
+    /// <returns>成功返回 (改写文档数, 改写失败记录数, 是否实际搬了 md 目录)；不适用（挂载库/已释放/参数无效）返回 null。</returns>
+    public (int UpdatedDocs, int UpdatedFailures, bool MovedMdDir)? RelocateSourceFolder(
+        string oldFolder, string newFolder, string oldTop, string newTop)
+    {
+        if (_disposed) return null;
+        if (Profile.Mode != LibraryMode.SourceFolders) return null;
+        if (string.IsNullOrWhiteSpace(oldFolder) || string.IsNullOrWhiteSpace(newFolder)) return null;
+
+        string oldRoot, newRoot;
+        try
+        {
+            oldRoot = NormDir(Path.GetFullPath(oldFolder.Trim()));
+            newRoot = NormDir(Path.GetFullPath(newFolder.Trim()));
+        }
+        catch { return null; }
+        if (oldRoot.Length == 0 || newRoot.Length == 0) return null;
+
+        bool topChanged = !string.Equals((oldTop ?? "").Trim(), (newTop ?? "").Trim(), StringComparison.OrdinalIgnoreCase);
+        var oldTopRel = NormalizeRelPath(oldTop ?? "").Trim('/');
+        var newTopRel = NormalizeRelPath(newTop ?? "").Trim('/');
+
+        lock (_writeLock)
+        {
+            if (_disposed) return null;
+
+            // ---------- 1) 磁盘 md 顶层目录搬移 ----------
+            bool movedMd = false;
+            if (topChanged && oldTopRel.Length > 0 && newTopRel.Length > 0 && !string.IsNullOrWhiteSpace(MarkdownRootDir))
+            {
+                var oldMdSub = Path.Combine(MarkdownRootDir, oldTopRel);
+                var newMdSub = Path.Combine(MarkdownRootDir, newTopRel);
+                if (Directory.Exists(oldMdSub))
+                {
+                    if (!Directory.Exists(newMdSub))
+                    {
+                        try
+                        {
+                            Directory.CreateDirectory(Path.GetDirectoryName(newMdSub)!);
+                            Directory.Move(oldMdSub, newMdSub);
+                            movedMd = true;
+                        }
+                        catch
+                        {
+                            // 跨卷搬移 / 被占用：退回「复制 + 保留旧目录」，索引改写照常进行
+                            CopyTreeBestEffort(oldMdSub, newMdSub);
+                        }
+                    }
+                    else
+                    {
+                        // 两边都在：逐文件迁入，不碰新目录里已有的同名文件（它可能是更新的一版）。
+                        // 目录搬移失败（被占用 / 跨卷）不能阻断索引改写——索引改对了才是用户要的效果，
+                        // 副本没搬动的，下一轮增量扫描会按 rel_path 重新写一份到新位置。
+                        try
+                        {
+                            foreach (var file in Directory.EnumerateFiles(oldMdSub, "*", SearchOption.AllDirectories))
+                            {
+                                var rel = Path.GetRelativePath(oldMdSub, file);
+                                var dest = Path.Combine(newMdSub, rel);
+                                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                                if (!File.Exists(dest)) File.Move(file, dest);
+                            }
+                            TryDeleteEmptyTree(oldMdSub);
+                        }
+                        catch { /* 尽力而为：索引已就绪，副本由增量扫描补齐 */ }
+                        movedMd = true;
+                    }
+                }
+            }
+
+            // ---------- 2) SQLite 单事务就地改写 ----------
+            using var conn = OpenPrimaryConnection(readOnly: false);
+            using var tx = conn.BeginTransaction();
+            int updatedDocs = 0, updatedFailures = 0;
+
+            // 2a) documents：先取快照，再逐行改（避免边读游标边写同一张表）
+            var docRows = new List<(long RowId, string Rel, string Src)>();
+            using (var sel = conn.CreateCommand())
+            {
+                sel.Transaction = tx;
+                sel.CommandText = "SELECT rowid, ifnull(rel_path, ''), ifnull(source_path, '') FROM documents";
+                using var r = sel.ExecuteReader();
+                while (r.Read())
+                {
+                    var rel = r.IsDBNull(1) ? "" : r.GetString(1);
+                    var src = r.IsDBNull(2) ? "" : r.GetString(2);
+                    if (UnderOldRoot(src, oldRoot) || UnderOldTop(rel, oldTopRel, topChanged))
+                        docRows.Add((r.GetInt64(0), rel, src));
+                }
+            }
+
+            foreach (var (rowId, rel, src) in docRows)
+            {
+                var newSrc = RemapSourcePath(src, oldRoot, newRoot);
+                var newRel = RemapRelPath(rel, oldTopRel, newTopRel, topChanged);
+                if (!string.Equals(newRel, rel, StringComparison.Ordinal))
+                {
+                    // rel_path 有唯一约束：先删掉「占着新 rel_path 的其它旧行」再改
+                    ExecuteNonQuery(conn, tx, "DELETE FROM documents WHERE rel_path = $r AND rowid != $id",
+                        ("$r", newRel), ("$id", rowId));
+                }
+                // 只动路径与标记：title / content 一列不碰 → documents_au 不触发，FTS5 零重建
+                updatedDocs += ExecuteNonQuery(conn, tx,
+                    "UPDATE documents SET rel_path = $rel, source_path = $src, withdrawn = 0, source_missing = 0 " +
+                    "WHERE rowid = $id AND (rel_path != $rel OR source_path != $src OR ifnull(withdrawn,0) != 0 OR ifnull(source_missing,0) != 0)",
+                    ("$rel", newRel), ("$src", newSrc), ("$id", rowId));
+            }
+
+            // 2b) failures：同步改路径并清 missing，失败清单才会跟着新目录走
+            if (HasTable(conn, "failures"))
+            {
+                var failRows = new List<(string Rel, string Src)>();
+                using (var sel = conn.CreateCommand())
+                {
+                    sel.Transaction = tx;
+                    sel.CommandText = "SELECT ifnull(rel_path, ''), ifnull(source_path, '') FROM failures";
+                    using var r = sel.ExecuteReader();
+                    while (r.Read())
+                    {
+                        var rel = r.IsDBNull(0) ? "" : r.GetString(0);
+                        var src = r.IsDBNull(1) ? "" : r.GetString(1);
+                        if (UnderOldRoot(src, oldRoot) || UnderOldTop(rel, oldTopRel, topChanged))
+                            failRows.Add((rel, src));
+                    }
+                }
+                foreach (var (rel, src) in failRows)
+                {
+                    var newSrc = RemapSourcePath(src, oldRoot, newRoot);
+                    var newRel = RemapRelPath(rel, oldTopRel, newTopRel, topChanged);
+                    if (!string.Equals(newRel, rel, StringComparison.Ordinal))
+                    {
+                        // 新 rel_path 已被别的失败行占着（两张旧行指向同一篇）：以本次为准，先清旧行
+                        ExecuteNonQuery(conn, tx, "DELETE FROM failures WHERE rel_path = $r", ("$r", newRel));
+                    }
+                    updatedFailures += ExecuteNonQuery(conn, tx,
+                        "UPDATE failures SET rel_path = $nr, source_path = $src, source_missing = 0 " +
+                        "WHERE rel_path = $r AND (rel_path != $nr OR source_path != $src OR ifnull(source_missing,0) != 0)",
+                        ("$nr", newRel), ("$src", newSrc), ("$r", rel));
+                }
+            }
+
+            tx.Commit();
+            InvalidateShortCache();
+            return (updatedDocs, updatedFailures, movedMd);
+        }
+    }
+
+    /// <summary>路径归一化（去尾分隔符、反斜杠统一），用于「旧根前缀」比较。</summary>
+    private static string NormDir(string full)
+        => (full ?? "").Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+    /// <summary>source_path 是否落在旧源目录之下（兼容正反斜杠，忽略大小写）。</summary>
+    private static bool UnderOldRoot(string sourcePath, string oldRoot)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath)) return false;
+        var normSrc = NormDir(sourcePath);
+        var normRoot = NormDir(oldRoot);
+        if (normSrc.Equals(normRoot, StringComparison.OrdinalIgnoreCase)) return true;
+        return normSrc.StartsWith(normRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>rel_path 是否以旧顶层目录名开头（<paramref name="topChanged"/> 为 false 时恒 false）。</summary>
+    private static bool UnderOldTop(string relPath, string oldTopRel, bool topChanged)
+    {
+        if (!topChanged || oldTopRel.Length == 0 || string.IsNullOrWhiteSpace(relPath)) return false;
+        var normRel = NormalizeRelPath(relPath).Trim('/');
+        return normRel.Equals(oldTopRel, StringComparison.OrdinalIgnoreCase)
+            || normRel.StartsWith(oldTopRel + "/", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>把旧源目录前缀替换成新源目录前缀（保留分隔符风格）。</summary>
+    private static string RemapSourcePath(string sourcePath, string oldRoot, string newRoot)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath)) return sourcePath ?? "";
+        var normSrc = NormDir(sourcePath);
+        var normRoot = NormDir(oldRoot);
+        if (normSrc.Equals(normRoot, StringComparison.OrdinalIgnoreCase)) return newRoot;
+        if (!normSrc.StartsWith(normRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            return sourcePath;
+        var tail = normSrc[normRoot.Length..];
+        return newRoot + tail;
+    }
+
+    /// <summary>把 rel_path 的旧顶层目录前缀换成新的（<paramref name="oldTopRel"/> 为空时原样返回）。</summary>
+    private static string RemapRelPath(string relPath, string oldTopRel, string newTopRel, bool topChanged)
+    {
+        if (!topChanged || oldTopRel.Length == 0 || newTopRel.Length == 0 || string.IsNullOrWhiteSpace(relPath))
+            return relPath;
+        var normRel = NormalizeRelPath(relPath).Trim('/');
+        var prefix = oldTopRel + "/";
+        if (normRel.Equals(oldTopRel, StringComparison.OrdinalIgnoreCase)) return newTopRel;
+        if (!normRel.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return relPath;
+        return newTopRel + normRel[oldTopRel.Length..];
+    }
+
+    /// <summary>跨卷 / 被占用时的兜底：递归复制（尽力而为，失败不抛）。</summary>
+    private static void CopyTreeBestEffort(string sourceDir, string destDir)
+    {
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(sourceDir, "*", SearchOption.AllDirectories))
+            {
+                var rel = Path.GetRelativePath(sourceDir, file);
+                var dest = Path.Combine(destDir, rel);
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                    if (!File.Exists(dest)) File.Copy(file, dest);
+                }
+                catch { }
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>逐层清理空目录（非空目录保留；尽力而为，失败不抛）。</summary>
+    private static void TryDeleteEmptyTree(string dir)
+    {
+        try
+        {
+            if (!Directory.Exists(dir)) return;
+            foreach (var sub in Directory.EnumerateDirectories(dir, "*", SearchOption.AllDirectories)
+                         .OrderByDescending(d => d.Length))
+            {
+                try { if (!Directory.EnumerateFileSystemEntries(sub).Any()) Directory.Delete(sub); } catch { }
+            }
+            if (!Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir);
+        }
+        catch { }
     }
 
     private void WithdrawUnconfiguredSources(IReadOnlyList<string> folders)

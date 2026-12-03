@@ -728,6 +728,10 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         {
             if (!string.IsNullOrWhiteSpace(lib.DataDir)) roots.Add(lib.DataDir);
             if (!string.IsNullOrWhiteSpace(lib.SourceMarkdownOutputDir)) roots.Add(lib.SourceMarkdownOutputDir);
+            // v1.3.3：v1.3.3 起新建库可能是 DataDir\md（SourceMarkdownOutputDir 为空），
+            // 索引还没加载时也要把这条路径算进排除根，否则另一个库扫同一目录会把它吞进去。
+            var mdOf = lib.MarkdownRootDirOf();
+            if (!string.IsNullOrWhiteSpace(mdOf)) roots.Add(mdOf);
         }
         foreach (var idx in _indices.Values)
         {
@@ -812,7 +816,7 @@ public sealed class LibraryIndexingCoordinator : IDisposable
         return $"{top}/{Path.GetRelativePath(baseFolder, fullPath).Replace('\\', '/')}";
     }
 
-    private void RebuildWatchers()
+    private void DisposeWatchers()
     {
         lock (_watcherLock)
         {
@@ -821,7 +825,14 @@ public sealed class LibraryIndexingCoordinator : IDisposable
                 try { w.EnableRaisingEvents = false; w.Dispose(); } catch { }
             }
             _watchers.Clear();
+        }
+    }
 
+    private void RebuildWatchers()
+    {
+        DisposeWatchers();
+        lock (_watcherLock)
+        {
             var cfg = _getConfig();
             foreach (var lib in cfg.Libraries)
             {
@@ -2013,6 +2024,102 @@ public sealed class LibraryIndexingCoordinator : IDisposable
             LastScanMessage: idx.LastScanMessage,
             IgnoredFailedDocs: counts.IgnoredFailed);
         StateChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// v1.3.3（模块 B-3）：整库迁移前的「安全挂起」。依次做：
+    /// ① 等该库空闲（无转换/无排队）；② 等该库索引的写锁拿得到（快速通道正在写也不行）；
+    /// ③ <c>CheckpointForMove()</c> 把 WAL 刷回主库；④ 从 <c>_indices</c> 摘下、卸监听器、
+    /// Dispose 索引并 <c>SqliteConnection.ClearAllPools()</c> 释放 Windows 文件句柄。
+    /// 任何一步失败都原样恢复（重新挂回去），保证调用方拿到的要么是「真的可以搬」的状态，
+    /// 要么是「什么都没变」的状态。
+    /// </summary>
+    public bool TryDetachLibraryForMigration(string libId, TimeSpan waitTimeout, CancellationToken ct,
+        out LibraryIndex? detached, out string error)
+    {
+        detached = null;
+        error = "";
+        if (string.IsNullOrWhiteSpace(libId)) { error = "缺少库 ID"; return false; }
+        if (!WaitLibraryIdle(libId, waitTimeout, ct))
+        {
+            error = "该库正在扫描（或排队），请先点「停止扫描」或稍后再试";
+            return false;
+        }
+        if (ct.IsCancellationRequested) { error = "已取消"; return false; }
+
+        // 摘除期间的「重新挂载」会被挡在这把锁外面（ReloadLibraries 也用它），避免搬一半被重建
+        lock (_reloadLock)
+        {
+            if (!_indices.TryGetValue(libId, out var idx) || idx is null)
+            {
+                error = "该库当前不可用（索引未加载）";
+                return false;
+            }
+
+            // 快速通道 / 实时监听可能绕过队列直接写：拿到写锁才算真的没人写
+            var sw = Stopwatch.StartNew();
+            var gotLock = false;
+            while (sw.Elapsed < waitTimeout)
+            {
+                if (idx.IsIdleForMigration()) { gotLock = true; break; }
+                if (ct.IsCancellationRequested) break;
+                Thread.Sleep(100);
+            }
+            if (!gotLock)
+            {
+                error = "该库还有写入正在进行（实时监听消化中），请稍后再试";
+                return false;
+            }
+
+            try
+            {
+                try { idx.CheckpointForMove(); }
+                finally { idx.ReleaseMigrationLock(); }
+
+                // 卸监听器：迁移期间不能有文件事件把已摘除的库又拉回来
+                DisposeWatchers();
+
+                if (!_indices.TryRemove(libId, out var removed) || removed is null)
+                {
+                    error = "该库索引刚刚被移除，请刷新后重试";
+                    return false;
+                }
+                try { removed.Dispose(); } catch { }
+                try { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); } catch { }
+                detached = removed;
+                _progress.TryRemove(libId, out _);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                try { idx.ReleaseMigrationLock(); } catch { }
+                error = "迁移前释锁失败：" + ex.Message;
+                return false;
+            }
+            finally
+            {
+                // 无论成没成，监听器都要重建（成功时监听的是旧目录，也已失效）
+                RebuildWatchers();
+                StateChanged?.Invoke();
+            }
+        }
+    }
+
+    /// <summary>
+    /// v1.3.3：迁移完成（或回滚）后重新挂载该库：重载索引、重建监听器并刷一次快照。
+    /// 配置必须已经改好（DataDir / SourceMarkdownOutputDir）。
+    /// </summary>
+    public void ReattachAfterMigration(string libId)
+    {
+        try { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); } catch { }
+        ReloadLibraries();
+        if (_indices.TryGetValue(libId, out var idx) && idx is not null)
+        {
+            RefreshSnapshotForLibrary(idx);
+            // 迁移只动了磁盘位置，内容未变：做一次轻量增量扫把「新目录下已有的 md」对齐（已知文档全跳过）
+            _pendingRetryLibs[libId] = 1;
+            _wakeWorker.Set();
+        }
     }
 
     public void Dispose()

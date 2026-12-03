@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using LanDocShare.Core.Security;
 using System.Text.Json.Serialization;
@@ -601,9 +602,105 @@ public static class SourceMarkdownDirPolicy
     /// <summary>源目录隐藏子目录的固定名称（Windows 上创建时会尝试加 Hidden 属性；扫描与监听按「点开头目录」规则天然跳过）。</summary>
     public const string HiddenSubDirName = ".landocshare-md";
 
-    /// <summary>单源库的默认副本目录：&lt;源目录&gt;\.landocshare-md\&lt;库ID&gt;。</summary>
+    /// <summary>单源库的默认副本目录：&lt;源目录&gt;\.landocshare-md\&lt;库ID&gt;（v1.3.3 起仅供兼容/测试使用，新建库不再默认落这里）。</summary>
     public static string DefaultHiddenDirFor(string sourceFolder, string libId)
         => Path.Combine(sourceFolder, HiddenSubDirName, libId);
+
+    /// <summary>库专属子目录名里「名称部分」的最大字符数：防 <c>D:\总目录\很长很长的库名_xxxxxxxx\md\深目录\...md</c> 超过 Windows 260 上限。</summary>
+    public const int MaxSafeNameChars = 48;
+
+    /// <summary>
+    /// v1.3.3：把库名清洗成 Windows 合法、可做目录名的短名称。
+    /// 去掉非法字符与控制字符，去掉尾部点/空格（Windows 会静默截断），超长截断到 <see cref="MaxSafeNameChars"/>。
+    /// </summary>
+    public static string SanitizeDirName(string? rawName)
+    {
+        var name = (rawName ?? "").Trim();
+        if (name.Length == 0) return "";
+        var invalid = Path.GetInvalidFileNameChars();
+        var sb = new StringBuilder(name.Length);
+        foreach (var ch in name)
+        {
+            if (char.IsControl(ch)) continue;
+            sb.Append(Array.IndexOf(invalid, ch) >= 0 ? '_' : ch);
+        }
+        var cleaned = sb.ToString().Trim().TrimEnd('.', ' ');
+        if (cleaned.Length > MaxSafeNameChars) cleaned = cleaned[..MaxSafeNameChars].Trim().TrimEnd('.', ' ');
+        return cleaned;
+    }
+
+    /// <summary>
+    /// v1.3.3：多库同选一个总目录时的「分舱目录名」= &lt;安全库名&gt;_&lt;库ID&gt;。
+    /// 名称部分为空时回退 <c>Library_&lt;库ID&gt;</c>，绝不返回空串（否则 Path.Combine 会退化成总目录本身）。
+    /// </summary>
+    public static string BuildLibrarySubDirName(string? libName, string libId)
+    {
+        var id = (libId ?? "").Trim();
+        if (id.Length == 0) id = Guid.NewGuid().ToString("N")[..8];
+        var safe = SanitizeDirName(libName);
+        return (safe.Length == 0 ? "Library" : safe) + "_" + id;
+    }
+
+    /// <summary>
+    /// v1.3.3：把用户选定的存储总目录解析成「本库专属目录」。
+    /// 若末级目录名已经以 <c>_&lt;库ID&gt;</c> 结尾（忽略大小写），直接返回规范化后的路径 —— 幂等、防套娃
+    /// （重复保存 / 迁移到自己专属目录时不会变成 <c>名称_id\名称_id</c>）。
+    /// </summary>
+    public static string ResolveExclusiveLibraryDir(string selectedDir, string? libName, string? libId)
+    {
+        var id = (libId ?? "").Trim();
+        var full = Path.GetFullPath((selectedDir ?? "").Trim())
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (full.Length == 0) return full;
+        if (id.Length > 0)
+        {
+            var leaf = Path.GetFileName(full);
+            if (leaf.EndsWith("_" + id, StringComparison.OrdinalIgnoreCase)) return full;
+        }
+        return Path.Combine(full, BuildLibrarySubDirName(libName, id));
+    }
+
+    /// <summary>
+    /// v1.3.3：多库同选同一个总目录是允许的（各自落到 <c>&lt;总目录&gt;\&lt;库名&gt;_&lt;库ID&gt;</c>，互不重叠），
+    /// 但「选中了别的库的专属目录 / 与之互相包含」会让两个库争同一个 library.db，必须拦下。
+    /// 返回 null 表示没问题；否则返回给界面展示的中文原因。
+    /// </summary>
+    public static string? CheckCollisionWithOtherLibraries(
+        string selectedDir, string resolvedExclusiveDir, IEnumerable<LibraryProfile>? otherLibraries, string? selfLibId = null)
+    {
+        string sel, resolved;
+        try
+        {
+            sel = Path.GetFullPath((selectedDir ?? "").Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            resolved = Path.GetFullPath((resolvedExclusiveDir ?? "").Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch
+        {
+            return "目录路径无效，请重新选择";
+        }
+        if (sel.Length == 0 || resolved.Length == 0) return "目录路径无效，请重新选择";
+        foreach (var other in otherLibraries ?? [])
+        {
+            if (other is null) continue;
+            if (!string.IsNullOrWhiteSpace(selfLibId) && string.Equals(other.Id, selfLibId, StringComparison.OrdinalIgnoreCase)) continue;
+            foreach (var ownedRaw in new[] { other.DataDir, other.MarkdownRootDirOf() })
+            {
+                var owned = (ownedRaw ?? "").Trim();
+                if (owned.Length == 0) continue;
+                string ownedFull;
+                try { ownedFull = Path.GetFullPath(owned).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar); }
+                catch { continue; }
+                if (ownedFull.Length == 0) continue;
+                // ① 总目录本身就落在别人的专属目录里（选了别人的库目录）
+                if (IsSameOrUnder(sel, ownedFull))
+                    return $"该目录已被知识库「{other.Name}」占用，请选择上级总目录（如 D:\\我的知识库）或另选空目录，系统会自动按库名分目录隔离存放";
+                // ② 算出来的专属目录与别人相同或互相包含（同库名 + 同 ID 不可能，但迁移/手改配置会造成）
+                if (IsSameOrUnder(resolved, ownedFull) || IsSameOrUnder(ownedFull, resolved))
+                    return $"该目录已被知识库「{other.Name}」占用，请选择上级总目录（如 D:\\我的知识库）或另选空目录，系统会自动按库名分目录隔离存放";
+            }
+        }
+        return null;
+    }
 
     /// <summary>
     /// 校验用户选择的副本目录。返回 null 表示合法；否则返回给界面展示的中文原因。
@@ -713,6 +810,18 @@ public sealed class LibraryProfile
 
     /// <summary>自建库的索引与 md 存放目录；挂载模式下用于存放非侵入式旁路索引</summary>
     public string DataDir { get; set; } = "";
+
+    /// <summary>
+    /// v1.3.3：用户选定的「存储总目录」（如 D:\我的知识库），仅用于界面展示与再次编辑时回填；
+    /// 实际生效的是 <see cref="DataDir"/> = 总目录\&lt;库名&gt;_&lt;库ID&gt;。空 = 老库/未登记（界面上按 DataDir 反推）。
+    /// </summary>
+    public string? StorageRootDir { get; set; } = "";
+
+    /// <summary>v1.3.3：本库 Markdown 副本目录的期望值（DataDir\md 或 SourceMarkdownOutputDir）。供路径冲突校验使用，不改任何状态。</summary>
+    public string MarkdownRootDirOf()
+        => string.IsNullOrWhiteSpace(SourceMarkdownOutputDir)
+            ? (string.IsNullOrWhiteSpace(DataDir) ? "" : Path.Combine(DataDir, "md"))
+            : SourceMarkdownOutputDir!.Trim();
 
     /// <summary>
     /// v1.3.2 第二批（反馈 #7）：自建库 Markdown 副本的保存目录。
@@ -926,6 +1035,7 @@ public sealed class WorkspaceConfig
         MountedMarkdownDir = src.MountedMarkdownDir,
         MountedMarkdownDirSource = src.MountedMarkdownDirSource,
         SourceMarkdownOutputDir = src.SourceMarkdownOutputDir,
+        StorageRootDir = src.StorageRootDir,
         Enabled = src.Enabled,
         Scope = src.Scope,
         UseCustomAccess = src.UseCustomAccess,

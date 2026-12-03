@@ -603,13 +603,14 @@ public sealed class V132Batch2Tests : IDisposable
         Assert.Equal("KWPS.Application hresult=0x800A175D", row.EngineInfo);
     }
 
-    // ================================================================== 5) Markdown 副本目录（默认隐藏子目录 / 老库兼容 / 迁移 / 防自吞）
+    // ================================================================== 5) Markdown 副本目录（Hidden 目录策略仍可用 / 老库兼容 / 迁移 / 防自吞）
 
     [Fact]
-    public void D1_New_Library_Defaults_To_Hidden_Subdir_Old_Library_Keeps_DataDir_Md()
+    public void D1_Hidden_Subdir_Policy_Still_Works_And_Old_Library_Keeps_DataDir_Md()
     {
-        // 新建单源库：save 端点把默认副本目录写进 SourceMarkdownOutputDir（D2 harness 已验证端到端默认生成），
-        // 这里验证索引对该字段的落地：<源目录>\.landocshare-md\<库ID>（Windows 上带 Hidden 属性）。
+        // v1.3.3 起新建库不再默认落 .landocshare-md（改为用户指定的存储位置 + DataDir\md），
+        // 但该目录策略仍然保留：显式配置 SourceMarkdownOutputDir 为 <源目录>\.landocshare-md\<库ID> 依然生效，
+        // 老库（该字段为空）继续沿用 DataDir\md，迁移路径不需要任何改变。
         var src = Directory.CreateDirectory(Path.Combine(_root, "srcD1")).FullName;
         var cfg = BaseConfig;
         cfg.Libraries = [SourceLib("d1", "自建库D1", Path.Combine(_root, "dD1"), src)];
@@ -782,6 +783,7 @@ public sealed class V132Batch2Tests : IDisposable
         public string SrcDir { get; private set; } = "";
         public string SourceLibId { get; private set; } = "";
         public string SourceRelMd { get; private set; } = "";
+        public string StorageDir { get; private set; } = "";
 
         public static async Task<HttpHarness> StartAsync()
         {
@@ -808,22 +810,24 @@ public sealed class V132Batch2Tests : IDisposable
                 h.Port = new Uri(h.App.Urls.First(u => u.StartsWith("http://", StringComparison.Ordinal))).Port;
                 h.Host.Coordinator.Start();
 
-                // 新建一个自建库（不传 sourceMarkdownOutputDir → 默认隐藏子目录）
+                // 新建一个自建库（v1.3.3：显式指定存储位置 → <总目录>\<库名>_<库ID>，library.db 与 md\ 同级自包含）
                 using var c0 = h.NewClient();
                 var save = await c0.PostAsJsonAsync("/api/v2/admin/libraries/save", new
                 {
                     id = "", name = "自建库", mode = "SourceFolders", dataDir = "",
+                    storageRootDir = Path.Combine(h.Root, "kb"),
                     sourceFolders = new[] { h.SrcDir },
                     enabled = true, scope = "LocalOnly", useCustomAccess = false, customAllowedPeers = Array.Empty<object>()
                 });
                 if (!save.IsSuccessStatusCode) throw new InvalidOperationException(await save.Content.ReadAsStringAsync());
                 var lib = (await save.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("library");
                 h.SourceLibId = lib.GetProperty("id").GetString()!;
-                var mdDir = lib.GetProperty("sourceMarkdownOutputDir").GetString()!;
-                Assert.Contains(".landocshare-md", mdDir);
+                h.StorageDir = lib.GetProperty("dataDir").GetString()!;
+                Assert.EndsWith("_" + h.SourceLibId, h.StorageDir);
+                Assert.Equal("", lib.GetProperty("sourceMarkdownOutputDir").GetString() ?? "");
 
                 h.WaitLocal(() => h.Host.Coordinator.GetPrimaryOrById(h.SourceLibId)!.Search("MIGRATEKEY", "", 10, false).Results.Count > 0,
-                    30000, "自建库默认副本目录扫描入库");
+                    30000, "自建库新存储位置扫描入库");
                 var profile = h.Config.Libraries.First(l => l.Id == h.SourceLibId);
                 h.SourceRelMd = LibraryIndexingCoordinator.TryGetRelPath(profile, Path.Combine(h.SrcDir, "迁移正文.txt"))! + ".md";
                 // 等一轮彻底结束，避免迁移端点撞上「库正忙」

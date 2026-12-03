@@ -125,6 +125,64 @@ function failureStageHint(row: FailureRow): string {
   return parts.length > 0 ? `（${parts.join(' · ')}）` : '';
 }
 
+/**
+ * v1.3.3：与服务端 SourceMarkdownDirPolicy.SanitizeDirName / BuildLibrarySubDirName /
+ * ResolveExclusiveLibraryDir 保持一致的前端预览实现（只用于提示「实际保存至：…」，判定仍以服务端为准）。
+ */
+const WIN_INVALID = ['<', '>', ':', '"', '/', '|', '?', '*'];
+
+/** v1.3.3：与服务端 SourceMarkdownDirPolicy.SanitizeDirName 一致的预览清洗（判定仍以服务端为准）。 */
+function sanitizeDirName(raw: string): string {
+  let cleaned = Array.from(String(raw ?? ''))
+    .filter((ch) => WIN_INVALID.indexOf(ch) < 0 && ch.charCodeAt(0) >= 32)
+    .join('')
+    .trim()
+    .replace(/[. ]+$/g, '');
+  if (cleaned.length > 48) cleaned = cleaned.slice(0, 48).trim().replace(/[. ]+$/g, '');
+  return cleaned;
+}
+
+/** 去掉尾部路径分隔符（正反斜杠都算）。 */
+function trimSep(p: string): string {
+  return String(p ?? '').trim().replace(/[\\/]+$/, '');
+}
+
+/** 「实际保存至」预览：<所选目录>\<库名>_<库ID>\（内含 library.db 与 md\）。 */
+function previewExclusiveDir(selected: string, libName: string, libId: string): string {
+  const dir = trimSep(selected);
+  if (!dir) return '';
+  if (libId) {
+    const leaf = dir.split(/[\\/]/).pop() || '';
+    if (leaf.toLowerCase().endsWith('_' + libId.toLowerCase())) return dir;
+  }
+  const safeName = sanitizeDirName(libName) || 'Library';
+  return dir + '\\' + safeName + '_' + (libId || '<库ID>');
+}
+
+/** 是否落在系统盘（C:）——只用于「建议选非系统盘」的温和提示，绝不阻止保存。 */
+function isOnSystemDrive(raw: string): boolean {
+  const m = /^([A-Za-z]):/.exec(String(raw ?? '').trim());
+  return !!m && m[1].toUpperCase() === 'C';
+}
+
+/** v1.3.3：老库布局提示——.db 仍在 C 盘「文档\LanDocShare」，或 .db 与 md 目录分离。 */
+function storageLayoutWarning(item: DashboardLibraryItem): string {
+  if (item.profile.mode !== 'SourceFolders') return '';
+  const dataDir = String(item.profile.dataDir ?? '');
+  const mdDir = String(item.profile.sourceMarkdownOutputDir ?? '');
+  const normData = dataDir.replace(/\//g, '\\').toLowerCase();
+  if (normData.includes('\\documents\\landocshare')) {
+    return '索引库还在系统盘「文档\\LanDocShare」下，建议迁移到非系统盘（整目录可直接拷走）';
+  }
+  if (mdDir) {
+    const expected = (trimSep(dataDir) + '\\md').replace(/\//g, '\\').toLowerCase();
+    if (trimSep(mdDir).replace(/\//g, '\\').toLowerCase() !== expected) {
+      return '索引 .db 与 Markdown 副本分处两个目录，迁移后可同目录自包含';
+    }
+  }
+  return '';
+}
+
 const SCOPE_LABELS: Record<'Department' | 'LocalOnly', string> = {
   LocalOnly: '仅本机自用',
   Department: '部门共享（中心名单全员可查）',
@@ -151,6 +209,20 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
   const [expandedIgnored, setExpandedIgnored] = useState<Record<string, boolean>>({});
   // v1.3.2：编辑挂载库时点「重新探测」→ 保存请求带 reprobe=true，服务端切回自动探测
   const [reprobeOnSave, setReprobeOnSave] = useState(false);
+  // v1.3.3（模块 A）：编辑弹窗里登记的「旧文件夹 → 新文件夹」重定位映射（随保存一次提交）
+  const [folderRelocations, setFolderRelocations] = useState<{ oldFolder: string; newFolder: string }[]>([]);
+  // v1.3.3（模块 A）：「删旧加新」防呆确认框（未显式配对时弹）——待用户拍板的配对
+  const [relocatePrompt, setRelocatePrompt] = useState<{
+    pairs: { oldFolder: string; newFolder: string }[];
+    next: LibraryProfile;
+  } | null>(null);
+  // v1.3.3（模块 B）：新建库的存储位置（必填，无默认值）
+  const [storageRoot, setStorageRoot] = useState('');
+  // v1.3.3（模块 B）：整库迁移存储位置弹窗
+  const [migratingStorageLib, setMigratingStorageLib] = useState<DashboardLibraryItem | null>(null);
+  const [storageTarget, setStorageTarget] = useState('');
+  const [storageCleanup, setStorageCleanup] = useState(false);
+  const [storageBusy, setStorageBusy] = useState(false);
 
   const isAdmin = dashboard.account?.isAdmin ?? true;
   const anyBuilding = dashboard.libraries.some((l) => l.progress.phase === 'converting');
@@ -163,6 +235,9 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     setDbInspect(null);
     setFolderInput('');
     setReprobeOnSave(false);
+    setFolderRelocations([]);
+    setRelocatePrompt(null);
+    setStorageRoot('');   // v1.3.3：存储位置无默认值，必须由用户显式指定
     autoFilledMdDirRef.current = '';
     // 默认先「仅本机自用」：让库主显式决定要不要向部门开放，
     // 避免新建库一落地就全员可查（复审第四轮 #4）。
@@ -185,7 +260,9 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
       useCustomAccess: false,
       customAllowedPeers: [],
       sourceMarkdownOutputDir: '',
+      storageRootDir: '',
     });
+    setStorageRoot('');
   };
 
   // 记录「上一次自动探测填进来的 Markdown 路径」。
@@ -318,20 +395,70 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
   const saveLibrary = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editing) return;
+                  {/* v1.3.3（模块 B）：新建自建库必须指定存储位置，.db 与 md 子目录严格同级；编辑已有库只读展示 + 去迁移 */}
+    if (!editing.id && editing.mode === 'SourceFolders' && !storageRoot.trim()) {
+      onNotify('请先选择知识库存储位置（存放本库的 .db 与 md 子目录），建议选非系统盘目录');
+      return;
+    }
+    // v1.3.3（模块 A）：「删旧加新」防呆——移除了旧目录又加了新目录，且没显式「重新定位…」已拉起的配对
+    if (editing.id && editing.mode === 'SourceFolders') {
+      const prev = dashboard.libraries.find((x) => x.profile.id === editing.id)?.profile;
+      const pairs = detectRelocationPairs(prev, editing, folderRelocations);
+      if (pairs.length > 0) {
+        setRelocatePrompt({ pairs, next: editing });
+        return;
+      }
+    }
+    await submitSave(editing, folderRelocations);
+  };
+
+  /** 找出「旧目录被移除 + 新目录被添加」且尚未配对的候选，供防呆弹窗确认。 */
+  const detectRelocationPairs = (
+    prev: LibraryProfile | undefined,
+    next: LibraryProfile,
+    explicit: { oldFolder: string; newFolder: string }[]
+  ): { oldFolder: string; newFolder: string }[] => {
+    if (!prev) return [];
+    const lc = (v: string) => String(v ?? '').trim().toLowerCase();
+    const removed = (prev.sourceFolders ?? []).filter(
+      (f) => !(next.sourceFolders ?? []).some((n) => lc(n) === lc(f)) && !explicit.some((r) => lc(r.oldFolder) === lc(f))
+    );
+    const added = (next.sourceFolders ?? []).filter(
+      (f) => !(prev.sourceFolders ?? []).some((o) => lc(o) === lc(f)) && !explicit.some((r) => lc(r.newFolder) === lc(f))
+    );
+    const pairs: { oldFolder: string; newFolder: string }[] = [];
+    // 用户一次换一个目录（最常见）：直接配成一对，不去猜「哪个配哪个」
+    if (removed.length > 0 && added.length > 0) {
+      const n = Math.min(removed.length, added.length);
+      for (let i = 0; i < n; i++) pairs.push({ oldFolder: removed[i], newFolder: added[i] });
+    }
+    return pairs;
+  };
+
+  /** 真正提交保存。extraRelocations 非空时随请求带 folderRelocations（服务端先做零重转迁移再改配置）。 */
+  const submitSave = async (
+    target: LibraryProfile,
+    extraRelocations: { oldFolder: string; newFolder: string }[],
+    opts?: { reprobe?: boolean }
+  ) => {
     setSaving(true);
     try {
-      await apiFetch('/api/v2/admin/libraries/save', {
-        method: 'POST',
-        // v1.3.2：点过「重新探测」时显式带 reprobe=true，服务端把 Markdown 目录切回自动探测
-        body: JSON.stringify(reprobeOnSave ? { ...editing, reprobe: true } : editing),
-      });
+      const payload: Record<string, unknown> = { ...target };
+      if (opts?.reprobe ?? reprobeOnSave) payload.reprobe = true;
+      if (extraRelocations.length > 0) payload.folderRelocations = extraRelocations;
+      if (target.mode === 'SourceFolders' && storageRoot.trim()) payload.storageRootDir = storageRoot.trim();
+      await apiFetch('/api/v2/admin/libraries/save', { method: 'POST', body: JSON.stringify(payload) });
       onNotify(
-        editing.mode === 'MountedIndex'
+        target.mode === 'MountedIndex'
           ? '已保存挂载配置，索引进度可在知识库列表查看（只在新建或换库时做一次增量同步，不重扫其它库）'
-          : '知识库保存成功，只在新建或源目录变化时扫描这一个库'
+          : extraRelocations.length > 0
+            ? '已按新位置就地迁移索引（免重转），并只更新了这一个知识库'
+            : '知识库保存成功，只在新建或源目录变化时扫描这一个库'
       );
       setEditing(null);
       setReprobeOnSave(false);
+      setFolderRelocations([]);
+      setRelocatePrompt(null);
       onRefresh();
     } catch (err: any) {
       onNotify(err.message || '保存失败');
@@ -529,51 +656,52 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
     }
   };
 
-  // ---------------- v1.3.2 #7：Markdown 副本目录迁移 ----------------
-  const [migratingLib, setMigratingLib] = useState<DashboardLibraryItem | null>(null);
-  const [migrateTarget, setMigrateTarget] = useState('');
-  const [migrateCleanup, setMigrateCleanup] = useState(false);
-  const [migratingBusy, setMigratingBusy] = useState(false);
-
-  const openMigrateModal = (item: DashboardLibraryItem) => {
-    setMigrateTarget(item.profile.sourceMarkdownOutputDir || '');
-    setMigrateCleanup(false);
-    setMigratingLib(item);
+  // ---------------- v1.3.3（模块 A）：源文件夹「重新定位…」----------------
+  const handleRelocateFolder = async (oldFolder: string) => {
+    const picked = await pickNativePath('folder', '选择这个文件夹改名/移动后的新位置（索引会就地迁移，免重建库）');
+    if (!picked || !picked.trim()) return;
+    const lc = (v: string) => String(v ?? '').trim().toLowerCase();
+    setFolderRelocations((prev) => [
+      ...prev.filter((r) => lc(r.oldFolder) !== lc(oldFolder)),
+      { oldFolder, newFolder: picked.trim() },
+    ]);
   };
 
-  const handleBrowseMigrateTarget = async () => {
-    const picked = await pickNativePath('folder', '选择迁移后的 Markdown 副本保存目录');
-    if (picked) setMigrateTarget(picked);
+  // ---------------- v1.3.3（模块 B）：整库迁移存储位置 ----------------
+  const openStorageMigrateModal = (item: DashboardLibraryItem) => {
+    setStorageTarget(item.profile.storageRootDir || '');
+    setStorageCleanup(false);
+    setMigratingStorageLib(item);
   };
 
-  const submitMigrate = async (e: React.FormEvent) => {
+  const submitStorageMigrate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!migratingLib) return;
-    setMigratingBusy(true);
+    if (!migratingStorageLib) return;
+    setStorageBusy(true);
     try {
-      const res = await apiFetch<{ migratedFiles?: number; newDir?: string; note?: string }>('/api/v2/admin/libraries/migrate-markdown', {
-        method: 'POST',
-        body: JSON.stringify({
-          libId: migratingLib.profile.id,
-          targetDir: migrateTarget,
-          cleanupOld: migrateCleanup,
-        }),
-      });
-      onNotify(
-        `副本迁移完成：${res.migratedFiles ?? 0} 篇已搬至 ${res.newDir}（索引零重转）${res.note ? '；' + res.note : ''}`
+      const res = await apiFetch<{ newDir?: string; newMarkdownDir?: string; migratedFiles?: number; docs?: number; note?: string }>(
+        '/api/v2/admin/libraries/migrate-storage',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            libId: migratingStorageLib.profile.id,
+            targetDir: storageTarget.trim(),
+            cleanupOld: storageCleanup,
+          }),
+        }
       );
-      setMigratingLib(null);
+      onNotify(
+        `整库迁移完成：${res.migratedFiles ?? 0} 个文件已搬到 ${res.newDir}（${res.docs ?? 0} 篇文档零重转）${
+          res.note ? '；' + res.note : ''
+        }`
+      );
+      setMigratingStorageLib(null);
       onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '迁移失败（旧路径未变）');
     } finally {
-      setMigratingBusy(false);
+      setStorageBusy(false);
     }
-  };
-
-  const handleBrowseMdOutputDir = async () => {
-    const picked = await pickNativePath('folder', '选择 Markdown 副本保存目录（留空则默认保存在源目录隐藏子目录）');
-    if (picked && editing) setEditing({ ...editing, sourceMarkdownOutputDir: picked });
   };
 
   return (
@@ -709,11 +837,11 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                   {profile.mode === 'SourceFolders' && (
                     <button
                       type="button"
-                      onClick={() => openMigrateModal(item)}
+                      onClick={() => openStorageMigrateModal(item)}
                       className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                      title="把 Markdown 副本搬到另一个目录（索引零重转）"
+                      title="把整个知识库（索引 .db 与 md 子目录）搬到新的独立目录，已入库内容零重转"
                     >
-                      迁移副本目录
+                      迁移存储位置
                     </button>
                   )}
                   <button
@@ -770,11 +898,42 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                 ) : (
                   <div className="space-y-1">
                     <div className="font-medium text-slate-500">已监控的源文档目录（实时监听明文改动）：</div>
-                    {profile.sourceFolders.map((f, fi) => (
-                      <div key={fi} className="font-mono text-slate-700 dark:text-zinc-200">
-                        • {f}
+                    {profile.sourceFolders.map((f, fi) => {
+                      const missing = (item.missingSourceFolders ?? []).some((m) => m.toLowerCase() === f.toLowerCase());
+                      return (
+                        <div key={fi} className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-slate-700 dark:text-zinc-200">• {f}</span>
+                          {missing && (
+                            <span className="inline-flex items-center gap-1 rounded bg-amber-50 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-amber-800 dark:bg-amber-950/50 dark:text-amber-300">
+                              <AlertTriangle className="h-3 w-3" />
+                              目录不存在（可能已更名或移动），可在「修改配置」里重新定位
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+                    <div className="mt-1.5 border-t border-slate-200/70 pt-1.5 dark:border-zinc-700/60">
+                      <div className="text-slate-500">库目录（.db 与 md 子目录同级）：</div>
+                      <div className="font-mono text-slate-700 dark:text-zinc-200">
+                        • {item.primaryDbPath || profile.dataDir}
                       </div>
-                    ))}
+                      <div className="font-mono text-slate-700 dark:text-zinc-200">• {item.markdownRootDir || profile.sourceMarkdownOutputDir || '—'}</div>
+                      {storageLayoutWarning(item) && (
+                        <div className="mt-1 flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center gap-1 rounded bg-amber-50 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-amber-800 dark:bg-amber-950/50 dark:text-amber-300">
+                            <AlertTriangle className="h-3 w-3" />
+                            {storageLayoutWarning(item)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => openStorageMigrateModal(item)}
+                            className="font-sans text-[10px] font-semibold text-blue-600 hover:underline"
+                          >
+                            迁移存储位置
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>
@@ -1128,54 +1287,142 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
                     {editing.sourceFolders.length === 0 && (
                       <div className="py-4 text-center text-xs text-slate-400">尚未添加任何文件夹</div>
                     )}
-                    {editing.sourceFolders.map((f, idx) => (
-                      <div
-                        key={idx}
-                        className="flex items-center justify-between rounded-lg bg-white px-3 py-1.5 font-mono text-xs shadow-2xs dark:bg-zinc-900"
-                      >
-                        <span className="truncate">{f}</span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setEditing({
-                              ...editing,
-                              sourceFolders: editing.sourceFolders.filter((_, i) => i !== idx),
-                            })
-                          }
-                          className="ml-2 text-slate-400 hover:text-rose-600"
+                    {editing.sourceFolders.map((f, idx) => {
+                      const status = (dashboard.libraries.find((x) => x.profile.id === editing.id)?.sourceFolderStatuses ?? [])
+                        .find((s) => s.path.toLowerCase() === f.toLowerCase());
+                      const missing = status ? !status.exists : false;
+                      const relocation = folderRelocations.find((r) => r.oldFolder.toLowerCase() === f.toLowerCase());
+                      return (
+                        <div
+                          key={idx}
+                          className={`rounded-lg bg-white px-3 py-1.5 text-xs shadow-2xs dark:bg-zinc-900 ${
+                            missing && !relocation ? 'ring-1 ring-inset ring-amber-300 dark:ring-amber-800' : ''
+                          }`}
                         >
-                          移除
-                        </button>
-                      </div>
-                    ))}
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate font-mono">{f}</span>
+                            <div className="flex shrink-0 items-center gap-2">
+                              {editing.id && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRelocateFolder(f)}
+                                  className="text-blue-600 hover:underline"
+                                  title="这个文件夹改了名或换了位置？指到新位置即可就地改索引，免重建（秒级生效）"
+                                >
+                                  重新定位…
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setFolderRelocations(folderRelocations.filter((r) => r.oldFolder.toLowerCase() !== f.toLowerCase()));
+                                  setEditing({
+                                    ...editing,
+                                    sourceFolders: editing.sourceFolders.filter((_, i) => i !== idx),
+                                  });
+                                }}
+                                className="text-slate-400 hover:text-rose-600"
+                              >
+                                移除
+                              </button>
+                            </div>
+                          </div>
+                          {missing && !relocation && (
+                            <span className="mt-1 inline-flex items-center gap-1 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-950/50 dark:text-amber-300">
+                              <AlertTriangle className="h-3 w-3" />
+                              目录不存在（可能已更名或移动）
+                            </span>
+                          )}
+                          {relocation && (
+                            <div className="mt-1">
+                              <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300">
+                                <CheckCircle2 className="h-3 w-3" />
+                                将迁移原索引（免重转）→ {relocation.newFolder}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setFolderRelocations(folderRelocations.filter((r) => r.oldFolder.toLowerCase() !== f.toLowerCase()))}
+                                className="ml-2 text-[10px] text-slate-400 hover:text-rose-600"
+                              >
+                                取消迁移
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
 
-                  {/* v1.3.2 #7：Markdown 副本保存位置（留空 = 默认源目录隐藏子目录 .landocshare-md\库ID） */}
+                  {/* v1.3.3（模块 B）：新建自建库必须指定存储位置，.db 与 md 子目录严格同级；编辑已有库只读展示 + 去迁移 */}
                   <div className="mt-3">
-                    <label htmlFor="library-md-output-path" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
-                      Markdown 副本保存位置（可选；检索索引与打开副本用的就是它）
+                    <label htmlFor="library-storage-root" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                      知识库存储位置 {editing.id ? '' : '*'}
+                      <span className="ml-1 font-normal text-slate-500 dark:text-zinc-400">
+                        （存放本库索引 .db 与 .md 副本，本库自包含在一个目录里）
+                      </span>
                     </label>
-                    <div className="flex gap-2">
-                      <input
-                        type="text"
-                        id="library-md-output-path"
-                        value={editing.sourceMarkdownOutputDir ?? ''}
-                        onChange={(e) => setEditing({ ...editing, sourceMarkdownOutputDir: e.target.value })}
-                        placeholder="默认：第一个源目录\.landocshare-md\本库ID（隐藏目录）"
-                        className="min-w-0 flex-1 rounded-xl border border-slate-200 px-3 py-1.5 font-mono text-xs focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
-                      />
-                      <button
-                        type="button"
-                        onClick={handleBrowseMdOutputDir}
-                        className="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-zinc-700"
-                      >
-                        选择目录…
-                      </button>
-                    </div>
-                    <p className="mt-1.5 text-xs text-slate-500 dark:text-zinc-400">
-                      默认保存在源目录的隐藏子目录「.landocshare-md\本库ID」里；多源目录时保存在第一个可写源目录下。
-                      若源目录对同事开放读写（共享盘），建议改选同盘的私有目录；已有副本也可在卡片上用「迁移副本目录」搬移（索引零重转）。
-                    </p>
+                    {editing.id ? (
+                      <>
+                        <div className="break-all rounded-xl bg-slate-50 px-3 py-2 font-mono text-xs text-slate-600 dark:bg-zinc-800/60 dark:text-zinc-300">
+                          {editing.dataDir || '（未配置）'}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const item = dashboard.libraries.find((x) => x.profile.id === editing.id);
+                            if (item) {
+                              setEditing(null);
+                              openStorageMigrateModal(item);
+                            }
+                          }}
+                          className="mt-1.5 text-xs font-semibold text-blue-600 hover:underline"
+                        >
+                          去迁移存储位置…
+                        </button>
+                        <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
+                          改显示名不会挪动磁盘目录；要换位置请点上面按钮，整库（.db 与 md 子目录）一起搬，已入库内容零重转。
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            id="library-storage-root"
+                            required
+                            value={storageRoot}
+                            onChange={(e) => setStorageRoot(e.target.value)}
+                            placeholder="例如：D:\我的知识库（选一个总目录即可，不需要为每个库单独建目录）"
+                            className="min-w-0 flex-1 rounded-xl border border-slate-200 px-3 py-1.5 font-mono text-xs focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
+                          />
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const picked = await pickNativePath('folder', '选择知识库存储位置（存放索引 .db 与 Markdown 副本）');
+                              if (picked) setStorageRoot(picked);
+                            }}
+                            className="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-zinc-700"
+                          >
+                            选择目录…
+                          </button>
+                        </div>
+                        {storageRoot.trim() && (
+                          <p className="mt-1.5 break-all rounded-lg bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-600 dark:bg-zinc-800/60 dark:text-zinc-300">
+                            实际保存至：{previewExclusiveDir(storageRoot, editing.name, editing.id)}
+                            {'（'}内含 library.db 与 md 子目录{'）'}
+                          </p>
+                        )}
+                        <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
+                          多个库可以选同一个总目录，系统会自动按「库名_库ID」分目录隔离存放。
+                        </p>
+                        {storageRoot.trim() && isOnSystemDrive(storageRoot) && (
+                          <p className="mt-1.5 flex items-center gap-1 rounded-lg bg-amber-50 px-2.5 py-1.5 text-xs text-amber-700 dark:bg-amber-950/40 dark:text-amber-300">
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                            建议选择非系统盘（如 D:\），更换电脑时可直接整目录拷走
+                          </p>
+                        )}
+                      </>
+                    )}
                   </div>
                 </div>
               )}
@@ -1217,67 +1464,138 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
         </div>
       )}
 
-      {/* v1.3.2 #7：迁移 Markdown 副本目录弹窗 */}
-      {migratingLib && (
+      {/* v1.3.3（模块 A）：「删旧加新」防呆确认——把新目录当成旧目录的迁移目标，还是全新建库 */}
+      {relocatePrompt && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[1px]">
-          <form
-            onSubmit={submitMigrate}
+          <div
             role="dialog"
             aria-modal="true"
-            aria-labelledby="migrate-md-title"
+            aria-labelledby="relocate-prompt-title"
             className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl sm:p-6 dark:border-zinc-800 dark:bg-zinc-900"
           >
+            <h3 id="relocate-prompt-title" className="text-base font-semibold text-slate-900 dark:text-zinc-100">
+              这个文件夹像是换了位置
+            </h3>
+            <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-zinc-400">
+              你移除了原来的文件夹，又添加了一个新的。如果它其实是同一个文件夹改了名或换了位置，直接「迁移原索引」最省事：
+              已入库的内容一篇都不用重新转换，秒级生效。
+            </p>
+            <div className="mt-3 space-y-2 rounded-xl bg-slate-50 p-3 text-xs dark:bg-zinc-800/50">
+              {relocatePrompt.pairs.map((p, i) => (
+                <div key={i} className="break-all font-mono text-slate-700 dark:text-zinc-200">
+                  <div>旧：{p.oldFolder}</div>
+                  <div className="mt-0.5 text-emerald-700 dark:text-emerald-300">新：{p.newFolder}</div>
+                </div>
+              ))}
+            </div>
+            <div className="mt-5 flex flex-wrap justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setRelocatePrompt(null)}
+                className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-300"
+              >
+                返回修改
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = relocatePrompt.next;
+                  setRelocatePrompt(null);
+                  void submitSave(next, []);
+                }}
+                className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-200"
+              >
+                作为全新目录（重新建库）
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const { next, pairs } = relocatePrompt;
+                  setRelocatePrompt(null);
+                  void submitSave(next, pairs);
+                }}
+                className="rounded-xl bg-blue-600 px-5 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+              >
+                迁移原索引（推荐，免重转）
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* v1.3.3（模块 B）：整库迁移存储位置弹窗（.db + md 子目录一起搬，零重转） */}
+      {migratingStorageLib && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[1px]">
+          <form
+            onSubmit={submitStorageMigrate}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="migrate-storage-title"
+            className="max-h-full w-full max-w-lg overflow-y-auto rounded-2xl border border-slate-200 bg-white p-4 shadow-2xl sm:p-6 dark:border-zinc-800 dark:bg-zinc-900"
+          >
             <div className="mb-4 flex items-center justify-between">
-              <h3 id="migrate-md-title" className="text-base font-semibold text-slate-900 dark:text-zinc-100">
-                迁移副本目录 — {migratingLib.profile.name}
+              <h3 id="migrate-storage-title" className="text-base font-semibold text-slate-900 dark:text-zinc-100">
+                迁移存储位置 — {migratingStorageLib.profile.name}
               </h3>
               <button
                 type="button"
                 aria-label="关闭迁移弹窗"
-                onClick={() => setMigratingLib(null)}
+                onClick={() => setMigratingStorageLib(null)}
                 className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
               >
                 <X className="h-5 w-5" />
               </button>
             </div>
             <div className="space-y-4 text-sm">
-              <div className="rounded-xl bg-slate-50/80 p-3 text-xs text-slate-600 dark:bg-zinc-800/50 dark:text-zinc-300">
-                <div>当前副本目录：<span className="font-mono">{migratingLib.profile.sourceMarkdownOutputDir || migratingLib.markdownRootDir || '（DataDir/md）'}</span></div>
-                <div className="mt-1">迁移过程：先复制并校验文件数与字节数，再原子切换索引指向；任何一步失败都保持旧路径，已入库内容零重转。</div>
+              <div className="break-all rounded-xl bg-slate-50/80 p-3 text-xs text-slate-600 dark:bg-zinc-800/50 dark:text-zinc-300">
+                <div>当前库目录：<span className="font-mono">{migratingStorageLib.profile.dataDir || '—'}</span></div>
+                <div className="mt-1 font-mono">当前 md 目录：{migratingStorageLib.markdownRootDir || '—'}</div>
+                <div className="mt-1">
+                  迁移过程：先复制 library.db / landoc_meta.db / logs 与全部 .md 并校验文件数与字节数，
+                  再原子切换配置重新挂载；任何一步失败都自动回滚，已入库内容零重转。
+                </div>
               </div>
               <div>
-                <label htmlFor="migrate-md-target" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
-                  新的保存目录（本机硬盘，不能是网络盘 / 系统目录 / 挂载库目录内）
+                <label htmlFor="migrate-storage-target" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                  新的存储总目录（本机硬盘，不能是网络盘 / 系统目录 / 挂载库目录内）
                 </label>
                 <div className="flex gap-2">
                   <input
                     type="text"
-                    id="migrate-md-target"
+                    id="migrate-storage-target"
                     required
-                    value={migrateTarget}
-                    onChange={(e) => setMigrateTarget(e.target.value)}
-                    placeholder="例如：D:\我的副本\知识库A"
+                    value={storageTarget}
+                    onChange={(e) => setStorageTarget(e.target.value)}
+                    placeholder="例如：D:\我的知识库"
                     className="min-w-0 flex-1 rounded-xl border border-slate-200 px-3.5 py-2 font-mono text-xs focus:border-blue-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800"
                   />
                   <button
                     type="button"
-                    onClick={handleBrowseMigrateTarget}
+                    onClick={async () => {
+                      const picked = await pickNativePath('folder', '选择新的知识库存储位置');
+                      if (picked) setStorageTarget(picked);
+                    }}
                     className="rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-medium hover:bg-slate-50 dark:border-zinc-700"
                   >
                     浏览选择…
                   </button>
                 </div>
+                {storageTarget.trim() && (
+                  <p className="mt-1.5 break-all rounded-lg bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-600 dark:bg-zinc-800/60 dark:text-zinc-300">
+                    实际保存至：{previewExclusiveDir(storageTarget, migratingStorageLib.profile.name, migratingStorageLib.profile.id)}
+                  </p>
+                )}
               </div>
               <label className="flex items-start gap-2 text-xs text-slate-600 dark:text-zinc-300">
                 <input
                   type="checkbox"
-                  checked={migrateCleanup}
-                  onChange={(e) => setMigrateCleanup(e.target.checked)}
+                  checked={storageCleanup}
+                  onChange={(e) => setStorageCleanup(e.target.checked)}
                   className="mt-0.5 h-3.5 w-3.5"
                 />
-                迁移校验通过后清理旧副本目录（不勾选则旧副本保留在原地）
+                迁移校验通过后清理旧目录（不勾选则旧目录保留在原地，可手工确认后再删）
               </label>
-              {migratingLib.progress.phase === 'converting' && (
+              {migratingStorageLib.progress.phase === 'converting' && (
                 <p className="rounded-lg bg-amber-50 px-2.5 py-1.5 text-xs text-amber-700 dark:bg-amber-950/40 dark:text-amber-300">
                   该库正在扫描：提交后会等待当前扫描结束（最多 90 秒），建议先点「停止扫描」再迁移。
                 </p>
@@ -1286,22 +1604,23 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
             <div className="mt-6 flex justify-end gap-2.5">
               <button
                 type="button"
-                onClick={() => setMigratingLib(null)}
+                onClick={() => setMigratingStorageLib(null)}
                 className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-300"
               >
                 取消
               </button>
               <button
                 type="submit"
-                disabled={migratingBusy || !migrateTarget.trim()}
+                disabled={storageBusy || !storageTarget.trim()}
                 className="rounded-xl bg-blue-600 px-5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
               >
-                {migratingBusy ? '迁移中…' : '开始迁移'}
+                {storageBusy ? '迁移中…' : '开始迁移'}
               </button>
             </div>
           </form>
         </div>
       )}
+
     </div>
   );
 };

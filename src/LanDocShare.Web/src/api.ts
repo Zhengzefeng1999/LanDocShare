@@ -139,6 +139,8 @@ export interface LibraryProfile {
   mountedMarkdownDirSource?: string;
   /** v1.3.2 #7：自建库 Markdown 副本保存目录；空 = 沿用 dataDir/md（老库兼容） */
   sourceMarkdownOutputDir?: string;
+  /** v1.3.3：用户选定的存储总目录（如 D:\我的知识库），仅用于界面展示与回填；实际生效的是 dataDir */
+  storageRootDir?: string;
   enabled: boolean;
   scope: 'Department' | 'LocalOnly';
   useCustomAccess: boolean;
@@ -197,6 +199,10 @@ export interface DashboardLibraryItem {
   primaryDbPath: string;
   markdownRootDir: string;
   failures: FailureRow[];
+  /** v1.3.3：自建库每个源文件夹是否还在盘上（已更名/移动 → exists=false，界面标「目录不存在」并给「重新定位…」） */
+  sourceFolderStatuses?: { path: string; exists: boolean }[];
+  /** v1.3.3：已失效的源文件夹列表（= sourceFolderStatuses 里 exists=false 的那些） */
+  missingSourceFolders?: string[];
   /** v1.3.2：已忽略（持久跳过直到显式恢复）的失败文档清单，与活跃失败分开 */
   ignoredFailures?: FailureRow[];
   ignoredFailedDocs?: number;

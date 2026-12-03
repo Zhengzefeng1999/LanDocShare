@@ -743,34 +743,41 @@ public sealed class V132Batch1Tests : IDisposable
         long tickB = coord.RefreshSnapshotForLibrary(coordB, false).ScanDoneTick;
         var srcC = Directory.CreateDirectory(Path.Combine(h.Root, "srcC")).FullName;
         File.WriteAllText(Path.Combine(srcC, "新库.txt"), "新建库正文，KEYNEWC。");
+        // v1.3.3：新建自建库必须显式指定存储位置（不再默认 C 盘 Documents），落到「<总目录>\<库名>_<库ID>」
         var newLibResp = await http.PostAsJsonAsync("/api/v2/admin/libraries/save", new
         {
             id = "", name = "自建新库", mode = "SourceFolders",
-            dataDir = "",                                   // 空 → 默认目录恒带 _{id}
+            dataDir = "",
+            storageRootDir = Path.Combine(h.Root, "kb"),
             sourceFolders = new[] { srcC },
             enabled = true, scope = "LocalOnly", useCustomAccess = false, customAllowedPeers = Array.Empty<object>()
         });
         Assert.Equal(HttpStatusCode.OK, newLibResp.StatusCode);
         var newLib = (await newLibResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("library");
         var newLibId = newLib.GetProperty("id").GetString()!;
-        Assert.Contains("_" + newLibId, newLib.GetProperty("dataDir").GetString());
+        var newLibData = newLib.GetProperty("dataDir").GetString()!;
+        Assert.EndsWith("_" + newLibId, newLibData);
+        Assert.StartsWith(Path.GetFullPath(Path.Combine(h.Root, "kb")), Path.GetFullPath(newLibData));
         WaitUntil(() => coord.GetAllLibraryStates().Any(x => x.Profile.Id == newLibId &&
                 x.Index.Search("KEYNEWC", "", 10, false).Results.Count > 0), 25000, "新库只扫自己并完成入库");
         Assert.Equal(tickB, coord.RefreshSnapshotForLibrary(coordB, false).ScanDoneTick);
 
-        // 5) 同名库防撞：两个同名新库的默认 DataDir 必须不同
+        // 5) 同名库防撞 + 多库同选一个总目录自动分舱：两个同名新库的 DataDir 必须不同
+        var sameKb = Path.Combine(h.Root, "kb-shared");
         var same1 = await http.PostAsJsonAsync("/api/v2/admin/libraries/save", new
         {
-            id = "", name = "同名库", mode = "SourceFolders", dataDir = "",
+            id = "", name = "同名库", mode = "SourceFolders", dataDir = "", storageRootDir = sameKb,
             sourceFolders = new[] { Directory.CreateDirectory(Path.Combine(h.Root, "sameA")).FullName },
             enabled = true, scope = "LocalOnly", useCustomAccess = false, customAllowedPeers = Array.Empty<object>()
         });
         var same2 = await http.PostAsJsonAsync("/api/v2/admin/libraries/save", new
         {
-            id = "", name = "同名库", mode = "SourceFolders", dataDir = "",
+            id = "", name = "同名库", mode = "SourceFolders", dataDir = "", storageRootDir = sameKb,
             sourceFolders = new[] { Directory.CreateDirectory(Path.Combine(h.Root, "sameB")).FullName },
             enabled = true, scope = "LocalOnly", useCustomAccess = false, customAllowedPeers = Array.Empty<object>()
         });
+        Assert.Equal(HttpStatusCode.OK, same1.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, same2.StatusCode);
         var dd1 = (await same1.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("library").GetProperty("dataDir").GetString();
         var dd2 = (await same2.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("library").GetProperty("dataDir").GetString();
         Assert.NotEqual(dd1, dd2);

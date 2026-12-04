@@ -14,7 +14,14 @@
     python query.py tables --path "某文档.docx.md"    # 兼容旧写法（仅本人/管理员可用）
     python query.py bind --name 张三 --code 123456   # 办公 Wi-Fi：用 6 位激活码换只读凭据
     python query.py libs                             # 看有哪些库在线（排障用）
-    python query.py whoami                           # 看脚本认到的是谁、怎么认的
+    python query.py whoami                           # 看脚本认到的是谁、怎么认的（首行对比中心最新版本）
+    python query.py selfupdate                       # 从登记中心自助更新本 skill（--check 只看不下更）
+
+版本检查（v3.3）：每次运行在后台静默向中心核对 skill 版本（GET /api/v2/hub/skill/version，
+结果缓存 1 小时，最多拖慢 1.5 秒，正常路径不发请求），只在**落后**或**内容不一致**时于结果末尾
+（stderr）提醒一行；LANLIB_NO_VERSION_CHECK=1 或 config.json 的 version_check:false 可关闭，
+LANLIB_VERSION_CHECK=1 强制开启。判定用「版本号 + 内容指纹」：指纹 = UTF-8 解码（非法字节按 U+FFFD）
+→ 去掉开头一个 BOM → CRLF/CR 统一成 LF → SHA-256，与中心逐字一致。
 
 两条通道（自动选择，不用配置）：
 1) **本机装了 LanDocShare 且正在运行** → 走本机回环通道（127.0.0.1 上的窗口服务）。
@@ -31,6 +38,9 @@
 - 所有请求都**绕过系统代理**（ProxyHandler({})）：Clash 之类的代理会劫持内网/回环请求并可能拿走令牌。
 - 本机管理令牌只会发往由本机 .landoc-ready / workspace.json 确认的 127.0.0.1:<port>，
   绝不因为「中心名单里某条写了 local:true」就带令牌——那是外部可控数据。
+- selfupdate 只接受 zip 内 lan-lib-search/ 下的普通文件（拒绝 .. 段 / 绝对路径 / 反斜杠 / 盘符），
+  绝不覆盖 scripts/config.json；新 query.py 只做 UTF-8 严格解码与 compile() 语法检查，**绝不执行**；
+  证书失败绝不降级（退出码 5），中心是明文 http 且非回环地址时必须加 --allow-http。
 """
 
 from __future__ import annotations
@@ -39,16 +49,19 @@ import argparse
 import base64
 import hashlib
 import ipaddress
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -57,7 +70,29 @@ from pathlib import Path
 #   scripts/config.json（中心 /skill.zip 下发时写入）
 DEFAULT_REGISTRY = ""
 # v1.3.2 #5：Skill 自身版本号。whoami 会打印它，同事一眼就能确认自己手上的脚本是不是最新的。
-SKILL_VERSION = "3.2"
+# v3.3 规矩：改 scripts/query.py 或 SKILL.md 必须同步升它——中心按「版本号 + 内容指纹」判定是否落后，
+# 只改内容不升版本号会被判成「内容不一致」并提醒 selfupdate。
+SKILL_VERSION = "3.3"
+# ---- 版本检查 / selfupdate（v3.3）----
+SKILL_RELEASE_ENDPOINT = "/api/v2/hub/skill/version"   # 中心新增：无需身份，返回 skillVersion / skillDigest
+SKILL_ZIP_PATH = "/skill.zip"
+RELEASE_CACHE_FILE = "skill_release.json"
+RELEASE_TTL_OK_S = 3600.0        # ok / unsupported：1 小时内不再问
+RELEASE_TTL_FAIL_S = 600.0       # unreachable / ssl：10 分钟后再试
+VERSION_CHECK_BUDGET_S = 1.5     # main() 结束时最多等后台线程这么久（从 main 启动算起），超时不提醒
+VERSION_FETCH_TIMEOUT_S = 1.2    # 后台版本检查的请求超时
+WHOAMI_VERSION_TIMEOUT_S = 3.0   # whoami 是诊断命令：实时查、说清楚
+SELFUPDATE_TIMEOUT_S = 15.0      # 下载 skill.zip
+SKILL_ZIP_MAX_BYTES = 16 * 1024 * 1024
+SKILL_ZIP_ENTRY_MAX_BYTES = 4 * 1024 * 1024
+SKILL_SCRIPT_MAX_BYTES = 2 * 1024 * 1024
+SKILL_PACKAGE_PREFIX = "lan-lib-search/"
+SKILL_CONFIG_ENTRY = "lan-lib-search/scripts/config.json"   # 绝不覆盖
+SKILL_SCRIPT_ENTRY = "lan-lib-search/scripts/query.py"
+SKILL_DOC_ENTRY = "lan-lib-search/SKILL.md"
+# 与中心端 RegistryHubService.SkillVersionPattern 逐字一致（行首、区分大小写、只认双引号）：
+# 两端对同一个文件解析出的版本号必须相同，否则「版本号 + 指纹」的判定在两端会得出不同结论。
+_SKILL_VERSION_RE = re.compile(r'^SKILL_VERSION\s*=\s*"([^"]+)"', re.M)
 PER_LIB_LIMIT = 8
 TAKE = 20
 TIMEOUT = 1.2  # 单库默认超时：睡着的库最多拖 1.2 s（原来是 2 s）
@@ -256,6 +291,12 @@ def _make_opener(ctx=None) -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(*handlers)
 
 
+def _is_ssl_error(exc: BaseException) -> bool:
+    """是不是「SSL 证书校验失败」：裸 ssl.SSLError，或 reason 为 ssl.SSLError 的 urllib.error.URLError。"""
+    reason = getattr(exc, "reason", None)
+    return isinstance(exc, ssl.SSLError) or isinstance(reason, ssl.SSLError)
+
+
 def _abort_on_ssl_error(exc: BaseException) -> None:
     """P2-6：识别「SSL 证书校验失败」并立即报错退出（非 0），绝不静默降级。
 
@@ -264,11 +305,10 @@ def _abort_on_ssl_error(exc: BaseException) -> None:
     24h 缓存名单或旧直连地址」等于把身份送给冒充者，所以宁可终止也不降级。
     调用方必须把本函数放在 except 的**最前面**（在任何「失败降级到缓存」之前）。
     """
-    reason = getattr(exc, "reason", None)
-    if not (isinstance(exc, ssl.SSLError) or isinstance(reason, ssl.SSLError)):
+    if not _is_ssl_error(exc):
         return
     print(
-        f"与登记中心/库的 HTTPS 连接证书校验失败（{_clean(str(reason or exc), 160)}）。"
+        f"与登记中心/库的 HTTPS 连接证书校验失败（{_clean(str(getattr(exc, 'reason', None) or exc), 160)}）。"
         "为防中间人窃听查询词与姓名，本次拒绝降级到缓存/旧直连模式，直接终止。",
         file=sys.stderr,
     )
@@ -2148,6 +2188,526 @@ def cmd_tables(args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- 版本检查（v3.3）
+#
+# 中心按「版本号 + 内容指纹」下发最新 skill（GET /api/v2/hub/skill/version，无需身份）。这里每次运行
+# 在后台静默核对一次：缓存没过期就直接用（不发请求）；否则起 daemon 线程刷新，子命令结束后最多再等
+# VERSION_CHECK_BUDGET_S。只在「落后」或「内容不一致」时于结果末尾（stderr）提醒，其余状态一个字不打印。
+# 指纹算法与中心逐字一致：UTF-8 解码（非法字节按 U+FFFD）→ 去掉开头一个 BOM → CRLF/CR 统一成 LF
+# → UTF-8 编码 → SHA-256。本仓库检出的 query.py 是 CRLF、别处可能是 LF，不归一化会永远「不一致」。
+def skill_digest(data: bytes) -> str:
+    """skill.py 内容指纹（与登记中心逐字相同的归一化规则）。"""
+    text = data.decode("utf-8", errors="replace")
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def local_skill_digest() -> str:
+    """本机 scripts/query.py 的内容指纹；读不到文件返回空串（此时不可能判成 latest）。"""
+    try:
+        return skill_digest((script_dir() / "query.py").read_bytes())
+    except OSError:
+        return ""
+
+
+def _version_cmp(a, b) -> int:
+    """按数字段比较版本号，返回 -1 / 0 / 1："3.10" > "3.9"，"3.3.1" > "3.3"。
+    任一方没有数字时无法判定方向，返回 0。"""
+    ka = [int(p) for p in re.findall(r"\d+", str(a or ""))]
+    kb = [int(p) for p in re.findall(r"\d+", str(b or ""))]
+    if not ka or not kb:
+        return 0
+    width = max(len(ka), len(kb))
+    ka += [0] * (width - len(ka))
+    kb += [0] * (width - len(kb))
+    return (ka > kb) - (ka < kb)
+
+
+def fetch_skill_release(timeout: float | None = None) -> dict | None:
+    """向中心查一次最新 skill 版本，返回缓存条目（status: ok / unsupported / unreachable / ssl）。
+
+    没配置中心地址返回 None。opener 选择与 _get_json 相同（https 时带指纹固定的 context、绕过系统代理）。
+    这是后台非关键路径：证书校验失败**不**调 _abort_on_ssl_error（不能因为版本检查中断检索），只记 ssl；
+    selfupdate 才是关键路径，那里绝不降级。
+    """
+    try:
+        base = registry_url()
+    except SystemExit:
+        return None   # 中心地址配置非法：由正式子命令去报错退出（退出码 2），后台检查不抢话
+    if not base:
+        return None
+    url = base + SKILL_RELEASE_ENDPOINT
+    opener = _OPENER
+    if url.lower().startswith("https://"):
+        ctx = _ssl_context(url)
+        if ctx is not None:
+            opener = _make_opener(ctx)
+    timeout = VERSION_FETCH_TIMEOUT_S if timeout is None else timeout
+    try:
+        with opener.open(urllib.request.Request(url), timeout=timeout) as resp:
+            payload = json.loads(resp.read(MAX_RESPONSE_BYTES + 1).decode("utf-8") or "{}")
+    except urllib.error.HTTPError as exc:
+        # 老中心没有这个路由 → 404/405，按「不支持」缓存 1 小时；其它 HTTP 错误按暂时不可达
+        return {"status": "unsupported" if exc.code in (404, 405) else "unreachable"}
+    except Exception as exc:  # noqa: BLE001
+        if _is_ssl_error(exc):
+            return {"status": "ssl"}
+        if not isinstance(exc, (OSError, ValueError, urllib.error.URLError)):
+            raise
+        return {"status": "unreachable"}
+    if not isinstance(payload, dict):
+        return {"status": "unreachable"}
+    return {"status": "ok", "release": payload}
+
+
+def _release_cache_path() -> Path:
+    return data_dir() / RELEASE_CACHE_FILE
+
+
+def load_release_cache() -> dict | None:
+    """读版本缓存。没有 / 不是 JSON 对象 / 缺 status → None。"""
+    try:
+        raw = json.loads(_release_cache_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict) or raw.get("status") not in ("ok", "unsupported", "unreachable", "ssl"):
+        return None
+    return raw
+
+
+def release_cache_fresh(entry: dict | None, now: float | None = None) -> bool:
+    """ok / unsupported 缓存 1 小时；unreachable / ssl 10 分钟。缺时间戳或格式不对视为过期。"""
+    if not entry:
+        return False
+    ttl = RELEASE_TTL_OK_S if entry.get("status") in ("ok", "unsupported") else RELEASE_TTL_FAIL_S
+    age = (time.time() if now is None else now) - _ref_time(entry.get("fetched_at"))
+    return 0 <= age < ttl
+
+
+def save_release_cache(entry: dict | None) -> None:
+    """原子写（tmp + os.replace）；写不下来不影响任何查询。"""
+    if not entry:
+        return
+    try:
+        path = _release_cache_path()
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"fetched_at": time.time(), **entry}, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def skill_release_status(entry: dict | None) -> dict:
+    """把缓存条目判成五种状态之一：unknown / behind / ahead / latest / mismatch。"""
+    local_version = SKILL_VERSION
+    local_digest = local_skill_digest()
+    hub_version = hub_digest = ""
+    state = "unknown"
+    release = entry.get("release") if isinstance(entry, dict) else None
+    if isinstance(entry, dict) and entry.get("status") == "ok" and isinstance(release, dict):
+        hub_version = str(release.get("skillVersion") or "").strip()
+        hub_digest = str(release.get("skillDigest") or "").strip().lower()
+        if hub_version:
+            order = _version_cmp(local_version, hub_version)
+            if order < 0:
+                state = "behind"
+            elif order > 0:
+                state = "ahead"
+            else:
+                # 版本相同：两边都有指纹且相等才是最新、不等才是「内容不一致」。任一边缺指纹
+                # （中心没给 / 本机读不到自己的 query.py）是「不知道」——不能硬说中心那份与本机不一致。
+                if hub_digest and local_digest:
+                    state = "latest" if hub_digest == local_digest else "mismatch"
+    return {"state": state, "local_version": local_version, "hub_version": hub_version,
+            "local_digest": local_digest, "hub_digest": hub_digest}
+
+
+def _env_flag(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def version_check_enabled() -> bool:
+    """LANLIB_VERSION_CHECK=1 强制开启 > LANLIB_NO_VERSION_CHECK=1 关闭 > config.json version_check:false 关闭
+    > pytest 下默认关闭（免得既有用例去连真实中心）。"""
+    if _env_flag("LANLIB_VERSION_CHECK"):
+        return True
+    if _env_flag("LANLIB_NO_VERSION_CHECK"):
+        return False
+    setting = load_config().get("version_check")
+    if setting is False or setting == 0 or (isinstance(setting, str) and setting.strip().lower() in ("false", "0", "off", "no")):
+        return False
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    return True
+
+
+def version_reminder(status: dict) -> str:
+    """只在落后 / 内容不一致时有内容；其它状态返回空串（一个字都不打印）。只用 GBK 可编码字符。"""
+    state = status.get("state")
+    if state == "behind":
+        return (f"【Skill 版本提醒】本机 lan-lib-search v{status.get('local_version')} 落后于中心 "
+                f"v{status.get('hub_version')}。运行 python scripts/query.py selfupdate 即可自助更新"
+                "（需能访问登记中心），或向管理员获取最新 skill 包。")
+    if state == "mismatch":
+        return (f"【Skill 版本提醒】本机 lan-lib-search v{status.get('local_version')} 与中心下发的 "
+                f"v{status.get('hub_version')} 内容不一致（可能被改动，或发布时版本号未同步）。"
+                "运行 python scripts/query.py selfupdate 可覆盖为中心版本。")
+    return ""
+
+
+class _VersionCheck:
+    """main() 的后台静默版本检查。缓存没过期 → 直接用缓存、不起线程；否则起 daemon 线程刷新，
+    finish() 时最多等到 main 启动后 VERSION_CHECK_BUDGET_S，超时就不提醒（下次再查）。"""
+
+    def __init__(self) -> None:
+        self.started = time.monotonic()
+        self.entry: dict | None = None
+        self.thread: threading.Thread | None = None
+        self._done = threading.Event()
+
+    def start(self) -> None:
+        try:
+            cached = load_release_cache()
+        except OSError:   # data_dir() 建不出来（磁盘只读等）：当作没缓存
+            cached = None
+        if release_cache_fresh(cached):
+            self.entry = cached
+            return
+        self.thread = threading.Thread(target=self._refresh, name="lanlib-version-check", daemon=True)
+        self.thread.start()
+
+    def _refresh(self) -> None:
+        try:
+            entry = fetch_skill_release()
+            if entry is not None:
+                save_release_cache(entry)
+                self.entry = entry
+        except Exception:  # noqa: BLE001 - 非关键路径，任何失败都只等于「这次没查到」
+            pass
+        finally:
+            self._done.set()
+
+    def finish(self) -> dict:
+        """子命令结束后调用（main 的 try/finally）：等线程到预算为止，再把提醒打到 stderr。返回状态 dict。"""
+        if self.thread is not None:
+            remaining = VERSION_CHECK_BUDGET_S - (time.monotonic() - self.started)
+            if remaining > 0:
+                self._done.wait(remaining)
+        status = skill_release_status(self.entry)
+        text = version_reminder(status)
+        if text:
+            try:
+                sys.stdout.flush()   # 2>&1 合流时提醒一定出现在结果之后
+            except (OSError, ValueError):
+                pass
+            print(text, file=sys.stderr)
+        return status
+
+
+def _skill_version_note(timeout: float | None = None) -> str:
+    """whoami 首行括号里的版本状态说明：实时查一次中心（默认 3 秒，不管缓存过没过期），查不到就写明原因。"""
+    if not version_check_enabled():
+        return "版本检查已关闭"
+    entry = fetch_skill_release(WHOAMI_VERSION_TIMEOUT_S if timeout is None else timeout)
+    if entry is None:
+        return "未配置登记中心"
+    status = entry.get("status")
+    if status == "unsupported":
+        return "中心不支持版本查询"
+    if status == "unreachable":
+        return "中心不可达"
+    if status == "ssl":
+        return "中心证书校验失败"
+    save_release_cache(entry)   # 顺手刷新缓存，下次运行就不用再问
+    st = skill_release_status(entry)
+    hub = st["hub_version"]
+    return {
+        "behind": f"中心最新 v{hub}，落后",
+        "ahead": f"中心为 v{hub}，本机更新",
+        "latest": f"中心最新 v{hub}，已是最新",
+        "mismatch": f"与中心下发的 v{hub} 内容不一致",
+    }.get(st["state"], "中心未提供版本号")
+
+
+# ---------------------------------------------------------------- selfupdate（v3.3）
+def _is_loopback_host(host: str) -> bool:
+    host = (host or "").strip().lower().strip("[]").rstrip(".")
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _download_bytes(url: str, timeout: float, limit: int) -> bytes:
+    """GET 二进制内容。与 _get_json 相同的 opener / 指纹固定 / 绕过代理逻辑；超过 limit 字节直接拒绝。"""
+    opener = _OPENER
+    if url.lower().startswith("https://"):
+        ctx = _ssl_context(url)
+        if ctx is not None:
+            opener = _make_opener(ctx)
+    with opener.open(urllib.request.Request(url), timeout=timeout) as resp:
+        data = resp.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"响应超过 {limit // (1024 * 1024)} MB 上限")
+    return data
+
+
+def _zip_entry_problem(name: str) -> str:
+    """zip 条目名安全检查，返回问题描述（空串 = 没问题）：.. 段 / 绝对路径 / 反斜杠 / 盘符 / 空段一律拒绝。"""
+    if "\\" in name:
+        return "含反斜杠"
+    if ":" in name:
+        return "含盘符或冒号"
+    if name.startswith("/"):
+        return "绝对路径"
+    parts = name.rstrip("/").split("/")
+    if ".." in parts:
+        return "含 .. 段"
+    if "." in parts or "" in parts:
+        return "含空段或 . 段"
+    return ""
+
+
+def parse_skill_zip(data: bytes) -> dict[str, bytes]:
+    """内存里解析 skill.zip → {条目名: 内容}。只收 lan-lib-search/ 下的普通文件；危险条目名一律拒绝；
+    绝不收 lan-lib-search/scripts/config.json（本机配置不能被覆盖）。不合法抛 ValueError。"""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except (zipfile.BadZipFile, OSError, ValueError, EOFError):
+        raise ValueError("不是有效的 zip 文件") from None
+    files: dict[str, bytes] = {}
+    with zf:
+        for info in zf.infolist():
+            name = info.filename
+            problem = _zip_entry_problem(name)
+            if problem:
+                raise ValueError(f"条目名不安全（{problem}）：{name!r}")
+            if info.is_dir() or not name.startswith(SKILL_PACKAGE_PREFIX):
+                continue   # 中心 zip 外的顶层文件（如说明文档）与目录项不收
+            if name == SKILL_CONFIG_ENTRY:
+                continue   # 绝不覆盖本机配置
+            parts = name.rstrip("/").split("/")
+            if any(p in ("__pycache__", ".pytest_cache") for p in parts) or name.endswith(".pyc"):
+                continue   # 缓存目录不随 skill 下发（中心嵌入资源清单里混有 .pytest_cache/… 条目）
+            if info.file_size > SKILL_ZIP_ENTRY_MAX_BYTES:
+                raise ValueError(f"条目过大（{info.file_size} 字节）：{name}")
+            # 分块读、按**实际解压出来**的字节数再设一道上限（纵深防御）：标准库 zipfile 本身只解压到条目头
+            # 声明的大小、到点校验 CRC，谎报大小的条目会在那里以 BadZipFile 败露；这里不依赖这层实现细节，
+            # 自己保证不会把超过上限的数据攒进内存
+            chunks: list[bytes] = []
+            total = 0
+            try:
+                with zf.open(info) as fh:
+                    while True:
+                        chunk = fh.read(256 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > SKILL_ZIP_ENTRY_MAX_BYTES:
+                            raise ValueError(f"条目过大（解压后超过 {SKILL_ZIP_ENTRY_MAX_BYTES} 字节）：{name}")
+                        chunks.append(chunk)
+            except ValueError:
+                raise
+            except Exception:  # noqa: BLE001 - 加密 / CRC 错 / 解压失败都算坏包
+                raise ValueError(f"条目无法读取（损坏或加密）：{name}") from None
+            files[name] = b"".join(chunks)
+    missing = [n for n in (SKILL_SCRIPT_ENTRY, SKILL_DOC_ENTRY) if n not in files]
+    if missing:
+        raise ValueError("缺少必需文件：" + "、".join(missing))
+    return files
+
+
+def validate_skill_script(data: bytes) -> tuple[str, str]:
+    """校验 zip 里的 query.py：大小、UTF-8 严格可解码、compile() 语法通过（**绝不执行**）、含 SKILL_VERSION。
+    返回 (新版本号, 归一化摘要)。不合法抛 ValueError。"""
+    if not 1 <= len(data) <= SKILL_SCRIPT_MAX_BYTES:
+        raise ValueError(f"query.py 大小 {len(data)} 字节，不在 1 字节～2 MB 之间")
+    try:
+        text = data.decode("utf-8")   # 严格：非法字节直接拒绝（指纹计算才用 errors="replace"）
+    except UnicodeDecodeError:
+        raise ValueError("query.py 不是合法的 UTF-8") from None
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    try:
+        compile(text, "query.py", "exec")
+    except SyntaxError as exc:
+        raise ValueError(f"query.py 语法错误（第 {exc.lineno} 行：{exc.msg}）") from None
+    match = _SKILL_VERSION_RE.search(text)
+    if not match or not match.group(1).strip():
+        raise ValueError('query.py 里没有 SKILL_VERSION = "…"')
+    return match.group(1).strip(), skill_digest(data)
+
+
+class _SelfUpdateError(Exception):
+    """selfupdate 落盘失败（已尽力回滚）；message 里写明回滚情况。"""
+
+
+def _selfupdate_targets(root: Path, files: dict[str, bytes]) -> dict[str, Path]:
+    """条目名 → 目标路径（已 resolve），并防御性地确认每个目标都在 root 之内。"""
+    root_resolved = root.resolve()
+    targets: dict[str, Path] = {}
+    for name in files:
+        target = (root / name[len(SKILL_PACKAGE_PREFIX):]).resolve()
+        try:
+            target.relative_to(root_resolved)
+        except ValueError:
+            raise ValueError(f"条目会落到 skill 目录之外，拒绝：{name}") from None
+        targets[name] = target
+    return targets
+
+
+def _unlink_quietly(paths) -> None:  # noqa: ANN001
+    for path in paths:
+        try:
+            Path(path).unlink()
+        except OSError:
+            pass
+
+
+def _apply_selfupdate(targets: dict[str, Path], files: dict[str, bytes]) -> None:
+    """落盘：先把全部文件写成同目录下的临时文件（**全部成功后**才动原文件），再逐个 os.replace，
+    query.py 放最后一个。中途失败：用内存里的旧内容尽力回滚已替换的文件，然后抛 _SelfUpdateError。
+    磁盘只读 / 权限不足在写临时文件阶段就会暴露，原文件分毫不动。"""
+    order = sorted(targets, key=lambda n: (n == SKILL_SCRIPT_ENTRY, n))   # query.py 最后
+    tmps: dict[str, Path] = {}
+    old: dict[str, bytes | None] = {}
+    try:
+        for name in order:
+            target = targets[name]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists() and not os.access(target, os.W_OK):
+                raise PermissionError(f"目标文件只读：{target}")
+            old[name] = target.read_bytes() if target.exists() else None
+            tmp = target.with_name(target.name + ".selfupdate-tmp")
+            tmp.write_bytes(files[name])
+            tmps[name] = tmp
+    except OSError as exc:
+        _unlink_quietly(tmps.values())
+        raise _SelfUpdateError(f"写入前检查失败，原文件未改动（{exc.__class__.__name__}: {exc}）") from None
+
+    replaced: list[str] = []
+    failure = ""
+    try:
+        for name in order:
+            os.replace(tmps[name], targets[name])
+            replaced.append(name)
+    except OSError as exc:
+        failure = f"{exc.__class__.__name__}: {exc}"
+    if not failure:
+        return   # 临时文件都已被 replace 走，没有残留
+    not_restored: list[str] = []
+    for name in reversed(replaced):
+        target = targets[name]
+        try:
+            if old[name] is None:
+                target.unlink()
+            else:
+                target.write_bytes(old[name])
+        except OSError:
+            not_restored.append(name)
+    _unlink_quietly(tmps.values())
+    detail = f"替换中途失败（{failure}），已回滚 {len(replaced) - len(not_restored)} 个文件"
+    if not_restored:
+        detail += "；以下文件未能回滚，请向管理员获取 skill 包手动覆盖：" + "、".join(not_restored)
+    raise _SelfUpdateError(detail)
+
+
+def cmd_selfupdate(args) -> int:
+    base = registry_url()   # 中心地址配置非法 → registry_url 自己报错并退出 2
+    if not base:
+        print("没有配置登记中心地址（config.json 的 registry 或环境变量 LANLIB_REGISTRY），无法自助更新。", file=sys.stderr)
+        return 3
+    parts = urllib.parse.urlsplit(base)
+    if parts.scheme.lower() == "http" and not _is_loopback_host(parts.hostname or "") and not args.allow_http:
+        print(
+            f"登记中心是明文 HTTP（{base}）：拒绝通过明文下载可执行脚本。请改用 https://，"
+            "或确认内网可信后加 --allow-http。",
+            file=sys.stderr,
+        )
+        return 3
+    url = base + SKILL_ZIP_PATH
+    try:
+        data = _download_bytes(url, SELFUPDATE_TIMEOUT_S, SKILL_ZIP_MAX_BYTES)
+    except urllib.error.HTTPError as exc:
+        print(f"下载 skill.zip 失败（HTTP {exc.code}）：{url}", file=sys.stderr)
+        return 4
+    except Exception as exc:  # noqa: BLE001
+        # P2-6：证书类失败在通用网络失败之前拦截——selfupdate 是关键路径，绝不降级
+        _abort_on_ssl_error(exc)
+        if not isinstance(exc, (OSError, ValueError, urllib.error.URLError)):
+            raise
+        print(f"下载 skill.zip 失败：{_clean(exc, 200)}", file=sys.stderr)
+        return 4
+    try:
+        files = parse_skill_zip(data)
+        new_version, new_digest = validate_skill_script(files[SKILL_SCRIPT_ENTRY])
+        root = script_dir().parent
+        targets = _selfupdate_targets(root, files)
+    except ValueError as exc:
+        print(f"skill.zip 校验失败，未写任何文件：{exc}", file=sys.stderr)
+        return 4
+
+    local_version, local_digest = SKILL_VERSION, local_skill_digest()
+    changed = [name for name in sorted(targets)
+               if not (targets[name].is_file() and targets[name].read_bytes() == files[name])]
+    order = _version_cmp(new_version, local_version)
+
+    if args.check:
+        print(f"本机：lan-lib-search v{local_version}  {local_digest or '（读不到 query.py）'}")
+        print(f"中心：lan-lib-search v{new_version}  {new_digest}（skill.zip 内）")
+        if changed:
+            print(f"将更新 {len(changed)} 个文件：")
+            for name in changed:
+                print(f"  {name}")
+        else:
+            print("内容一致，无需更新。")
+        print(f"{SKILL_CONFIG_ENTRY} 不会覆盖；本机 tests/ 目录不随更新变化。")
+        if order < 0 and not args.force:
+            sys.stdout.flush()   # stdout 走管道时是块缓冲：先刷出来，保证这行「注意」在合流输出里排在正文之后
+            print("注意：中心版本比本机旧，实际更新需加 --force。", file=sys.stderr)
+        print("（--check：只检查，未写任何文件）")
+        sys.stdout.flush()
+        return 0
+    if order < 0 and not args.force:
+        print(f"中心 zip 里的 skill 是 v{new_version}，比本机 v{local_version} 旧；如确实要降级覆盖请加 --force。",
+              file=sys.stderr)
+        return 4
+    if order == 0 and new_digest == local_digest:
+        # 版本与 query.py 指纹都相同就是最新——与每次运行的提醒口径一致（这种情况下脚本本来就不会提醒）。
+        # 中心包里别的文件（如 SKILL.md）哪怕只是换行符不同（不同机器构建）也会算进 changed，
+        # 不能因此把「最新」说成「已更新」；确实想把它们覆盖成中心的那一份，显式加 --force。
+        others = [n for n in changed if n != SKILL_SCRIPT_ENTRY]
+        if not others or not args.force:
+            print(f"已是最新（v{local_version}），无需更新")
+            if others:
+                print(f"中心包里另有 {len(others)} 个文件与本机不同（如 {others[0]}）；"
+                      "如需一并覆盖为中心版本请加 --force。", file=sys.stderr)
+            return 0
+    try:
+        _apply_selfupdate(targets, files)
+    except _SelfUpdateError as exc:
+        print(f"更新失败：{exc}", file=sys.stderr)
+        return 6
+    try:
+        _release_cache_path().unlink()   # 下次运行重新核对
+    except OSError:
+        pass
+    count = len(targets)
+    if order == 0:
+        print(f"已更新：lan-lib-search v{local_version}（内容已覆盖为中心版本；{count} 个文件；config.json 未改动）")
+    else:
+        print(f"已更新：lan-lib-search v{local_version} → v{new_version}（{count} 个文件；config.json 未改动）")
+    if (root / "tests").is_dir():
+        print("本机的 tests/ 目录不随更新变化（中心 zip 不含测试）。")
+    print("下次运行即用新版本；可运行 python scripts/query.py whoami 核对。")
+    return 0
+
+
 def cmd_bind(args) -> int:
     name = (args.name or "").strip() or personal_name()
     if not name:
@@ -2212,7 +2772,8 @@ def cmd_whoami(args) -> int:
         print(f"已记下：{args.set.strip() or '（空，将匿名查询）'} → {path}")
         return 0
     current = personal_name()
-    print(f"lan-lib-search Skill v{SKILL_VERSION}")
+    # v3.3：首行对比中心最新版本（实时查一次），落后 / 不一致 / 查不到的原因都说清楚
+    print(f"lan-lib-search Skill v{SKILL_VERSION}（{_skill_version_note()}）")
     print(f"当前身份：{current or '（未登记，查询时匿名）'}")
     print(f"文件：{path}")
     node = local_node(with_secret=False)
@@ -2273,9 +2834,17 @@ def build_parser() -> argparse.ArgumentParser:
     bind.add_argument("--device", default="", help="设备名，便于管理员在后台识别")
     bind.set_defaults(func=cmd_bind)
 
-    whoami = sub.add_parser("whoami", help="登记/查看自己的名字与当前通道")
+    whoami = sub.add_parser("whoami", help="登记/查看自己的名字与当前通道（首行对比中心最新版本）")
     whoami.add_argument("--set", default=None)
     whoami.set_defaults(func=cmd_whoami)
+
+    upd = sub.add_parser("selfupdate", help="从登记中心下载 skill.zip 自助更新本 skill（绝不覆盖 config.json）")
+    upd.add_argument("--check", action="store_true",
+                     help="只对比本机与中心的版本/内容指纹并列出将更新的文件，不写任何文件")
+    upd.add_argument("--force", action="store_true", help="允许用比本机旧的版本覆盖（降级）")
+    upd.add_argument("--allow-http", action="store_true", dest="allow_http",
+                     help="中心是明文 http:// 且主机不是回环地址时也允许下载（确认内网可信后才用）")
+    upd.set_defaults(func=cmd_selfupdate)
     return parser
 
 
@@ -2284,7 +2853,18 @@ def main(argv: list[str] | None = None) -> int:
     # --take 只有 search 有；其它命令用默认值
     if not hasattr(args, "take"):
         args.take = TAKE
-    return args.func(args)
+    # v3.3：除 selfupdate（自己处理版本）外，每次运行在后台静默核对 skill 版本；缓存没过期就不发请求，
+    # 否则起 daemon 线程刷新，结束后最多再等 VERSION_CHECK_BUDGET_S。try/finally 保证非 0 退出 / SystemExit
+    # 时也能走到 finish()；提醒只打 stderr，stdout 的 --json 输出保持纯净。
+    checker = None
+    if args.func is not cmd_selfupdate and version_check_enabled():
+        checker = _VersionCheck()
+        checker.start()
+    try:
+        return args.func(args)
+    finally:
+        if checker is not None:
+            checker.finish()
 
 
 if __name__ == "__main__":  # pragma: no cover

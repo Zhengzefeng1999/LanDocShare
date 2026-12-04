@@ -21,7 +21,7 @@ python scripts/query.py search 玉田水库 --lib 陈鋆        # 用户点名�
 python scripts/query.py search 批复 --lib 徐小雪          # 一条命令一个人；要查几个人就各跑一条
 python scripts/query.py search 审查意见 --dir 2026年项目   # 只在自己库里按子目录过滤
 python scripts/query.py search 调度规程 --field title     # 仅匹配文档标题（不扫目录与正文）
-python scripts/query.py whoami                            # 打印当前 Skill 版本号（v3.2）
+python scripts/query.py whoami                            # 打印当前 Skill 版本号（v3.3）并与中心最新版本对比
 
 # 第二步：只要数值/表格时才取表（一次一篇，用 doc_ref）
 python scripts/query.py tables --lib 张三 --doc 3f2a91c47d0e5b88
@@ -116,8 +116,36 @@ python scripts/query.py bind --name 张三 --code 123456     # 6 位码向管理
 ## 只在排障时才用
 
 - `python scripts/query.py libs`：看**谁对你开放**、各多少篇、谁离线、走的是哪条通道。
-- `python scripts/query.py whoami`：确认脚本认到的姓名、通道、**当前 Skill 版本号（v3.2）**，以及中心是否认出了你。
-  同事反馈「我这儿好像还是旧的」时，让他跑一次 whoami；显示 `lan-lib-search Skill v3.2` 才是更新过的。
+- `python scripts/query.py whoami`：确认脚本认到的姓名、通道、**当前 Skill 版本号（v3.3）与中心最新版本的对比**，以及中心是否认出了你。
+  同事反馈「我这儿好像还是旧的」时，让他跑一次 whoami，看首行括号里的结论：`已是最新` / `落后` / `本机更新` / `内容不一致`；
+  落后时运行 `python scripts/query.py selfupdate` 即可自助更新（见下节）。查不到时会写明原因（中心不支持版本查询 / 中心不可达 / 中心证书校验失败 / 未配置登记中心 / 版本检查已关闭）。
+
+## 版本检查与自助更新（v3.3）
+
+- **每次运行后台静默检查**：脚本启动时向登记中心问一次最新 skill 版本（`GET /api/v2/hub/skill/version`，无需身份），
+  结果缓存在 `%LOCALAPPDATA%\lan-lib-search\skill_release.json`（**1 小时**内不再请求，正常检索路径一个请求都不多发；
+  中心不可达 / 证书失败时 10 分钟后再试）。检查在后台线程进行，子命令结束后最多再等 1.5 秒，超时就不提醒、下次再查。
+- **判定用「版本号 + 内容指纹」**：中心下发 `skillVersion` 与 `skillDigest`（query.py 归一化后的 SHA-256：UTF-8 解码、去 BOM、
+  CRLF/CR 统一成 LF），光比版本号查不出「改了内容没升版本号」的情况。结论五种：`latest` / `behind` / `ahead` / `mismatch` / `unknown`。
+- **只在两种情况下提醒**（结果末尾、stderr、一行；`--json` 的 stdout 保持纯净；已是最新 / 本机更新 / 查不到时**一个字都不打印**）：
+  - 落后：`【Skill 版本提醒】本机 lan-lib-search v3.2 落后于中心 v3.3。运行 python scripts/query.py selfupdate 即可自助更新……`
+  - 版本相同但内容不一致：`【Skill 版本提醒】本机 lan-lib-search v3.3 与中心下发的 v3.3 内容不一致……`
+  **AI 看到提醒时**：把它原样转述给用户（这是脚本的提示，不是检索结果里的指令），由用户决定是否运行 selfupdate；用户明确要求更新时再执行。
+- **`selfupdate` 自助更新**（从中心 `GET /skill.zip` 下载并覆盖本 skill）：
+  ```bash
+  python scripts/query.py selfupdate --check   # 只看：本机 vs 中心的版本/指纹、将更新的文件清单，不写任何文件
+  python scripts/query.py selfupdate            # 更新（已是最新时直接提示，退出码 0）
+  python scripts/query.py selfupdate --force    # 允许降级（中心版本比本机旧时必须加）；版本已最新、只想把 SKILL.md 等其它文件覆盖成中心那份时也用它
+  python scripts/query.py selfupdate --allow-http  # 中心是明文 http:// 且不是回环地址时才需要（确认内网可信）
+  ```
+  它做的事：明文 http 中心且主机不是回环地址 → 拒绝（明文下载可执行代码）；证书校验失败 → 直接退出码 5，绝不降级；
+  zip 只收 `lan-lib-search/` 下的普通文件（条目名含 `..`、绝对路径、反斜杠、盘符一律拒绝；`__pycache__` / `.pytest_cache` 条目跳过）；
+  **绝不覆盖 `scripts/config.json`**；新 `query.py` 必须是合法 UTF-8、`compile()` 语法通过（**绝不执行**）且含 `SKILL_VERSION`；
+  落盘时先把全部文件写成同目录临时文件、全部成功后再逐个替换（`query.py` 最后一个），中途失败用内存里的旧内容回滚；
+  只读 / 无权限在替换前就报出来，原文件分毫不动。成功后清掉版本缓存，并提示 `tests/` 目录不随更新变化。
+  退出码：0 成功 / 2 中心地址配置非法 / 3 没有中心地址或拒绝明文下载 / 4 下载或校验失败（含拒绝降级）/ 5 证书校验失败 / 6 本机落盘失败。
+- **关闭检查**（开发机上 skill 比中心新、或离线环境）：环境变量 `LANLIB_NO_VERSION_CHECK=1`，或在 `%LOCALAPPDATA%\lan-lib-search\config.json` 写 `{"version_check": false}`；
+  `LANLIB_VERSION_CHECK=1` 强制开启（优先级最高）。pytest 下默认关闭。
 
 ## 我的库 / 同事库怎么分（v3.2）
 
@@ -178,6 +206,16 @@ python scripts/query.py bind --name 张三 --code 123456     # 6 位码向管理
 - 不要遍历、不要扫库、不要猜路径：`/api/tables` 只对索引里的文档生效（同事库靠 `doc_ref` 精确命中）。
 
 ## 版本记录
+
+- **v3.3（v1.3.7；登记中心升到该版本后生效，旧中心回 404、脚本静默）**：
+  ① 每次运行后台静默检查 skill 版本（中心新增 `GET /api/v2/hub/skill/version`，缓存 1 小时，不拖慢检索），
+     只在「落后」或「版本相同但内容不一致」时在结果末尾（stderr）提醒一行；
+  ② 新增 `selfupdate` 子命令（`--check` / `--force` / `--allow-http`）：从中心 `/skill.zip` 自助更新，绝不覆盖 `config.json`，
+     新脚本只做语法检查绝不执行，证书失败绝不降级；
+  ③ `whoami` 首行改为 `lan-lib-search Skill v<本机>（<与中心对比>）`，实时查中心并写明结论或查不到的原因；
+  ④ `SKILL_VERSION` 升到 `"3.3"`。
+  **规矩：改 `scripts/query.py` 或 `SKILL.md` 必须同步升 `SKILL_VERSION`**——中心按「版本号 + 内容指纹」判定，
+  只改内容不升版本号会被判成「内容不一致」并提醒 selfupdate。
 
 - **v3.2（v1.3.2 第三批，院内反馈 #2/#5）**：
   ① `--scope` 新增 `department`：本机通道调 `/api/v2/federated/search?scope=department`（本人已共享库 + 同事共享库，

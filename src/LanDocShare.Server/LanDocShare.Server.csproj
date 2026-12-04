@@ -7,12 +7,14 @@
   <ItemGroup>
     <!-- AI Skill 模板作为嵌入资源编进程序集：发布包不再需要带 skill 目录，
          需要的人从软件里「下载 AI Skill」按需自取（BuildClientSkillZip 从资源里读）。
-         第二批：skill 的 Python 单测（tests/）与 __pycache__ 不进下发包——用户只需要脚本与说明。 -->
+         第二批：skill 的 Python 单测（tests/）与 __pycache__ 不进下发包——用户只需要脚本与说明。
+         .pytest_cache：在 skill 目录里跑 pytest 留下的缓存（曾被打进下发包），同样排除。 -->
     <EmbeddedResource Include="..\..\skill\lan-lib-search\**\*">
       <LogicalName>skill/%(RecursiveDir)%(Filename)%(Extension)</LogicalName>
     </EmbeddedResource>
     <EmbeddedResource Remove="..\..\skill\lan-lib-search\tests\**\*" />
     <EmbeddedResource Remove="..\..\skill\lan-lib-search\**\__pycache__\**\*" />
+    <EmbeddedResource Remove="..\..\skill\lan-lib-search\**\.pytest_cache\**\*" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\LanDocShare.Core\LanDocShare.Core.csproj" />

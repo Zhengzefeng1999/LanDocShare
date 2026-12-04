@@ -8,7 +8,7 @@
   · `--scope others` 严格排除 `is_self == true` 的行（即使服务端把它们返回了）；
   · `--scope all / department / self / others` 四个取值都能被 argparse 接受；
   · `--field all|title` 会透传到本机 `/api/v2/federated/search` 与 `/api/search`；
-  · `SKILL_VERSION` 存在且 whoami 会打印它。
+  · `SKILL_VERSION` 存在且 whoami 会打印它（v3.3 起首行还带「与中心对比」的状态说明）。
 
 跑法：
     python -m unittest discover -s skill/lan-lib-search/tests -v
@@ -135,20 +135,30 @@ class _TempHome(unittest.TestCase):
 
 
 class SkillVersionTests(unittest.TestCase):
-    def test_version_is_3_2(self):
-        self.assertEqual("3.2", q.SKILL_VERSION)
+    def test_version_is_3_3(self):
+        self.assertEqual("3.3", q.SKILL_VERSION)
+        self.assertEqual("3.3", q.skill_release_status(None)["local_version"])
 
     def test_whoami_prints_skill_version(self):
+        # v3.3：首行改为「lan-lib-search Skill v<本机>（<与中心对比的状态说明>）」。
+        # 这里关掉版本检查（不联网、不读真实数据目录），状态说明固定为「版本检查已关闭」；
+        # 四种对比状态与查不到的原因见 test_v133_skill_version.WhoamiVersionLineTests。
         out = io.StringIO()
         with mock.patch.object(q, "personal_name", return_value="张三"), \
              mock.patch.object(q, "local_available", return_value=False), \
              mock.patch.object(q, "_local_installed", return_value=False), \
              mock.patch.object(q, "load_skill_token", return_value={}), \
              mock.patch.object(q, "skill_whoami", return_value={"ok": True, "username": "张三", "authMode": "StaticIp"}), \
+             mock.patch.object(q, "fetch_skill_release", return_value={"status": "unsupported"}) as fetch, \
+             mock.patch.dict(os.environ, {"LANLIB_NO_VERSION_CHECK": "1"}), \
              mock.patch("sys.stdout", out):
             q.cmd_whoami(mock.Mock(set=None))
         text = out.getvalue()
-        self.assertIn("lan-lib-search Skill v3.2", text)
+        first = text.splitlines()[0]
+        self.assertTrue(first.startswith("lan-lib-search Skill v3.3（"), first)
+        self.assertEqual("lan-lib-search Skill v3.3（版本检查已关闭）", first)
+        self.assertEqual(0, fetch.call_count)   # 关闭时不去问中心
+        self.assertIn("中心认定身份：张三（StaticIp）", text)
 
 
 # ---------------------------------------------------------------- argparse

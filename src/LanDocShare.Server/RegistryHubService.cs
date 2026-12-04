@@ -3217,6 +3217,23 @@ public static class RegistryHubServerHost
             });
         });
 
+        // Skill 端每次运行静默核对「中心下发的最新 skill 是什么版本」：**不要求身份**（还没 bind 的人也要能查），只过内网围栏。
+        // skillVersion / skillDigest 与 /skill.zip 打进包里的 lan-lib-search/scripts/query.py 完全同源（见 SkillTemplateFingerprint）。
+        app.MapGet("/api/v2/hub/skill/version", (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out _)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var fingerprint = SkillTemplateFingerprint.Value;
+            return Results.Json(new
+            {
+                ok = true,
+                service = "landoc-registry",
+                appVersion = AppConstants.Version,
+                skillVersion = fingerprint.Version,
+                skillDigest = fingerprint.Digest,
+                skillDownloadPath = "/skill.zip"
+            });
+        });
+
         app.MapGet("/api/v2/hub/skill/libs", (HttpContext ctx) =>
         {
             if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
@@ -3727,40 +3744,16 @@ public static class RegistryHubServerHost
         {
             // skill 模板已作为嵌入资源编进程序集（发布包不再附带 skill 目录）；
             // 开发期直接跑源码时若没嵌入，则回退到磁盘上的模板目录。
-            var asm = typeof(RegistryHubServerHost).Assembly;
-            var embedded = asm.GetManifestResourceNames()
-                .Where(n => n.StartsWith("skill/", StringComparison.OrdinalIgnoreCase))
-                .ToList();
-
-            if (embedded.Count > 0)
+            // 与 /api/v2/hub/skill/version 共用 EnumerateSkillTemplateFiles()：打进包里的 scripts/query.py
+            // 与端点报出的版本 / 摘要一定是同一份字节。
+            foreach (var (rel, read) in EnumerateSkillTemplateFiles())
             {
-                foreach (var name in embedded)
-                {
-                    if (name.Contains("__pycache__", StringComparison.OrdinalIgnoreCase)) continue;
-                    // 复审第九轮 #8a：Windows 上嵌入资源的 LogicalName 带反斜杠（scripts\query.py），ZIP 条目统一用 /
-                    var rel = name.Substring("skill/".Length).Replace('\\', '/');
-                    var entry = zf.CreateEntry($"lan-lib-search/{rel}");
-                    using var es = entry.Open();
-                    using var rs = asm.GetManifestResourceStream(name);
-                    if (rs is null) continue;
-                    rs.CopyTo(es);
-                }
-            }
-            else
-            {
-                var skillDir = FindSkillTemplateDir();
-                if (skillDir is not null && Directory.Exists(skillDir))
-                {
-                    foreach (var file in Directory.EnumerateFiles(skillDir, "*", SearchOption.AllDirectories))
-                    {
-                        if (file.Contains("__pycache__", StringComparison.OrdinalIgnoreCase)) continue;
-                        var rel = Path.GetRelativePath(skillDir, file).Replace(Path.DirectorySeparatorChar, '/');
-                        var entry = zf.CreateEntry($"lan-lib-search/{rel}");
-                        using var es = entry.Open();
-                        var data = File.ReadAllBytes(file);
-                        es.Write(data, 0, data.Length);
-                    }
-                }
+                var data = read();
+                if (data is null) continue;
+                // 复审第九轮 #8a：Windows 上嵌入资源的 LogicalName 带反斜杠（scripts\query.py），ZIP 条目统一用 /
+                var entry = zf.CreateEntry($"lan-lib-search/{rel}");
+                using var es = entry.Open();
+                es.Write(data, 0, data.Length);
             }
 
             // 连带下发证书指纹，Python 客户端才能对自签名 HTTPS 中心做指纹校验
@@ -3781,6 +3774,115 @@ public static class RegistryHubServerHost
         }
         return ms.ToArray();
     }
+
+    /// <summary>
+    /// skill 模板文件清单：相对模板根目录、统一用 / 分隔的路径 + 读原始字节的函数。
+    /// 优先程序集嵌入资源；一个都没有时才回退到磁盘模板目录 FindSkillTemplateDir()（开发期直接跑源码）。
+    /// /skill.zip 打包与 /api/v2/hub/skill/version 读 scripts/query.py 都走这里，不会各找各的。
+    /// tests\（Python 单测）、__pycache__、.pytest_cache 一律不进下发包，判定见 IsShippedSkillTemplatePath
+    /// （嵌入模式靠 csproj Remove + 这里的过滤，磁盘回退模式只靠这里的过滤，两条路径口径一致）。
+    /// </summary>
+    private static List<(string Rel, Func<byte[]?> Read)> EnumerateSkillTemplateFiles()
+    {
+        var asm = typeof(RegistryHubServerHost).Assembly;
+        // 复审第九轮 #8a：Windows 上嵌入资源的 LogicalName 带反斜杠（skill/scripts\query.py），先统一换成 / 再用
+        var embedded = asm.GetManifestResourceNames()
+            .Where(n => n.StartsWith("skill/", StringComparison.OrdinalIgnoreCase))
+            .Select(n => (Name: n, Rel: n.Substring("skill/".Length).Replace('\\', '/')))
+            .Where(x => IsShippedSkillTemplatePath(x.Rel))
+            .ToList();
+        if (embedded.Count > 0)
+        {
+            return embedded.Select(x => (x.Rel, (Func<byte[]?>)(() =>
+            {
+                using var rs = asm.GetManifestResourceStream(x.Name);
+                if (rs is null) return null;
+                using var buf = new MemoryStream();
+                rs.CopyTo(buf);
+                return buf.ToArray();
+            }))).ToList();
+        }
+
+        var skillDir = FindSkillTemplateDir();
+        if (skillDir is null || !Directory.Exists(skillDir)) return [];
+        return Directory.EnumerateFiles(skillDir, "*", SearchOption.AllDirectories)
+            .Select(full => (Full: full,
+                Rel: Path.GetRelativePath(skillDir, full).Replace(Path.DirectorySeparatorChar, '/')))
+            .Where(x => IsShippedSkillTemplatePath(x.Rel))
+            .Select(x => (x.Rel, (Func<byte[]?>)(() => File.Exists(x.Full) ? File.ReadAllBytes(x.Full) : null)))
+            .ToList();
+    }
+
+    /// <summary>
+    /// 下发的 skill 包里只该有用户需要的脚本与说明：任一路径段是 __pycache__ 或 .pytest_cache（在 skill 目录里跑
+    /// pytest 留下的缓存，曾被打进 /skill.zip），或顶层目录是 tests\（Python 单测），都不算下发文件。
+    /// rel 是相对模板根目录、统一用 / 分隔的路径。
+    /// </summary>
+    internal static bool IsShippedSkillTemplatePath(string rel)
+    {
+        var parts = (rel ?? "").Split('/');
+        if (parts.Length == 0 || parts[0].Length == 0) return false;
+        if (parts[0].Equals("tests", StringComparison.OrdinalIgnoreCase)) return false;
+        return !parts.Any(p => p.Equals("__pycache__", StringComparison.OrdinalIgnoreCase)
+                               || p.Equals(".pytest_cache", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>按 skill 模板内的相对路径（如 scripts/query.py）读原始字节：嵌入资源优先、其次磁盘模板目录；取不到为 null。</summary>
+    internal static byte[]? TryReadSkillTemplateFile(string relPath)
+    {
+        relPath = relPath.Replace('\\', '/').TrimStart('/');
+        foreach (var (rel, read) in EnumerateSkillTemplateFiles())
+        {
+            // 嵌入资源名以 skill/ 为前缀，rel 已是相对模板根目录的路径（scripts/query.py）；
+            // 为稳妥也接受带 lan-lib-search/ 前缀的写法
+            if (rel.Equals(relPath, StringComparison.OrdinalIgnoreCase) ||
+                rel.Equals("lan-lib-search/" + relPath, StringComparison.OrdinalIgnoreCase))
+                return read();
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// 嵌入的 scripts/query.py 的 (版本, 归一化摘要)，供 GET /api/v2/hub/skill/version 返回。
+    /// 进程内缓存：嵌入资源在进程生命周期内不变，不必每次请求重算。取不到文件时为 ("", "")。
+    /// </summary>
+    private static readonly Lazy<(string Version, string Digest)> SkillTemplateFingerprint = new(() =>
+    {
+        var bytes = TryReadSkillTemplateFile("scripts/query.py");
+        return bytes is null ? ("", "") : SkillFingerprintOf(bytes);
+    }, LazyThreadSafetyMode.ExecutionAndPublication);
+
+    private static readonly System.Text.RegularExpressions.Regex SkillVersionPattern = new(
+        "^SKILL_VERSION\\s*=\\s*\"([^\"]+)\"",
+        System.Text.RegularExpressions.RegexOptions.Multiline | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// skill 文本归一化（与 Python 端 skill/lan-lib-search/scripts/query.py 逐字一致，两端各自拿它算指纹）：
+    /// 字节 → UTF-8 解码（非法字节按 U+FFFD 替换）→ 去掉开头一个 BOM（U+FEFF）→ "\r\n" 全部换成 "\n"，
+    /// 剩余孤立的 "\r" 也换成 "\n"。仓库没有 .gitattributes：Windows 检出是 CRLF、别处可能是 LF，
+    /// 不归一化的话两端指纹必然对不上。
+    /// </summary>
+    internal static string NormalizeSkillTextForDigest(byte[] bytes)
+    {
+        // UTF8Encoding(false, false)：不出 BOM、非法字节不抛而替换成 U+FFFD（同 Python bytes.decode("utf-8", "replace")）
+        var text = new UTF8Encoding(false, false).GetString(bytes);
+        if (text.Length > 0 && text[0] == '\uFEFF') text = text[1..];
+        return text.Replace("\r\n", "\n").Replace('\r', '\n');
+    }
+
+    /// <summary>原始字节 → 归一化 → UTF-8 编码 → SHA-256 小写 hex。</summary>
+    internal static string SkillDigestOf(byte[] bytes) =>
+        Sha256HexLower(Encoding.UTF8.GetBytes(NormalizeSkillTextForDigest(bytes)));
+
+    /// <summary>原始字节 → (多行正则 ^SKILL_VERSION\s*=\s*"x.y" 取到的版本号，取不到为空串；归一化摘要)。</summary>
+    internal static (string Version, string Digest) SkillFingerprintOf(byte[] bytes)
+    {
+        var text = NormalizeSkillTextForDigest(bytes);
+        var m = SkillVersionPattern.Match(text);
+        return (m.Success ? m.Groups[1].Value : "", Sha256HexLower(Encoding.UTF8.GetBytes(text)));
+    }
+
+    private static string Sha256HexLower(byte[] data) => Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
 
     private static string? FindSkillTemplateDir()
     {

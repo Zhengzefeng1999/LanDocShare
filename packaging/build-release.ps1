@@ -31,8 +31,8 @@ if ($WithFlavor) {
 # ---- 版本号：三处必须一致（脚本字面量 / Directory.Build.props / AppConstants.Version）----
 # 踩过的坑（2026-11-29）：改完代码忘了升版本号，中心发布的版本号与已装机器相同，
 # 结果「已装机器永远看不到更新」，只能手工换包。这里硬拦：同一版本号不允许重新打包。
-$newVersion = "1.3.6"
-$manifestVersion = "1.3.6"
+$newVersion = "1.3.7"
+$manifestVersion = "1.3.7"
 if ($manifestVersion -ne $newVersion) { throw "脚本内部版本号不一致：`$newVersion=$newVersion，清单 version=$manifestVersion" }
 $propsText = Get-Content -LiteralPath (Join-Path $root "Directory.Build.props") -Raw
 $mProps = [regex]::Match($propsText, '<VersionPrefix>\s*([0-9]+\.[0-9]+\.[0-9]+)\s*</VersionPrefix>')
@@ -229,12 +229,15 @@ $notes = @()
 if ($NotesFile -and (Test-Path $NotesFile)) {
     $notes = @(Get-Content -LiteralPath $NotesFile -Encoding UTF8 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
 } else {
-    # 面向普通用户的更新说明：只写「这次修了什么、要不要动」，历史流水在 CHANGELOG.md
+    # 面向普通用户的更新说明：只写「这次改了什么、要不要动」，历史流水在 CHANGELOG.md
+    # （发版时必须随版本一起改：这段会签进 latest.json，客户端更新提示里显示的就是它）
     $notes = @(
-        "知识库「修改配置」里的源文件夹改了名/搬了家，以前点完「重新定位…」再保存会报「目录不存在：<旧路径>」，配置存不进去；现在能正常保存并按新位置就地迁移索引（免重转）",
-        "同时改了名又新增了同顶层名目录（如 A\docs 改名后新增 B\docs）不再误报「同名顶层文件夹」冲突",
-        "「重新定位…」只对已保存的源目录显示；选到同一个目录会提示「无需重新定位」而不是生成一条空迁移",
-        "索引与检索行为不变，升级不需要调整任何库设置"
+        "新增：AI 检索技能包（lan-lib-search）每次运行时在后台静默核对版本，落后时在检索结果末尾提醒一行；已是最新时不打扰",
+        "新增：技能包自助更新 python scripts/query.py selfupdate（--check 只看不更新）；绝不覆盖本机的 config.json，新脚本只做语法检查、绝不执行",
+        "改进：python scripts/query.py whoami 首行直接给出结论（已是最新 / 落后 / 内容不一致），查不到时写明原因",
+        "修复：登记中心「下载 AI 检索技能包」的 zip 不再混入 .pytest_cache 缓存目录",
+        "这一版只涉及技能包与登记中心：需要升级的只有登记中心那一台，普通同事的客户端不升级也不受影响；索引与检索行为不变，不需要调整任何库设置",
+        "注意：手上还是旧技能包（v3.2 及更早）的同事，这一次仍需从登记中心首页重新下载技能包覆盖一次；从 v3.3 起，以后的更新会自动提醒并可自助升级"
     )
 }
 $manifestTable = @{

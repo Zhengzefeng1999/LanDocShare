@@ -14,6 +14,12 @@ using LanDocShare.Core.Storage;
 
 namespace LanDocShare.Core.Discovery;
 
+/// <summary>
+/// v1.3.7：一座「实际对外部门共享」的知识库的轻量明细（id + 名字 + 篇数）。
+/// 只承载对外公告需要的三个字段，绝不含路径 / 目录 / 库内统计之外的任何信息。
+/// </summary>
+public sealed record SharedLibraryInfo(string Id, string Name, int DocCount);
+
 public sealed record DiscoveredLibraryDto(
     string Key,
     string OwnerName,
@@ -33,7 +39,11 @@ public sealed record DiscoveredLibraryDto(
     string Department = "",
     string Scope = "",
     bool Verified = false,
-    string LibNames = "");
+    string LibNames = "",
+    /// <summary>
+    /// v1.3.7：本节点各「部门共享」库的分库明细。老中心 / 老节点不下发时为 null（界面按单库回退）。
+    /// </summary>
+    IReadOnlyList<SharedLibraryInfo>? SharedLibraries = null);
 
 /// <summary>折叠后保留的单个来源，带自己的库标识与路径，便于逐个打开表格。</summary>
 /// <param name="DocRef">不透明文档句柄（第二批 P1-9）：普通成员查同事库时只有它 + 纯文件名可用。</param>
@@ -208,6 +218,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
     private readonly NodeIdentityStore _identity;
     private readonly Func<(int Port, int TotalDocs, string PrimaryLibName)> _getSelfState;
     private readonly Func<int>? _getSharedDocs;
+    /// <summary>v1.3.7：本机「实际对外部门共享」的分库明细（已按 enabled + Department 过滤，绝不含 LocalOnly）。</summary>
+    private readonly Func<List<SharedLibraryInfo>>? _getSharedLibraries;
     private readonly Func<int> _getLocalPort;
     private readonly Func<bool> _isShareHttps;
     private readonly Func<bool> _isAdmin;
@@ -287,7 +299,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
         Func<bool>? isAdmin = null,
         Func<bool>? isSessionMissing = null,
         Func<IReadOnlyList<AuthorizedPeer>>? getDeptPeers = null,
-        Func<int>? getSharedDocs = null)
+        Func<int>? getSharedDocs = null,
+        Func<List<SharedLibraryInfo>>? getSharedLibraries = null)
     {
         _getConfig = getConfig;
         _fence = fence;
@@ -299,6 +312,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
         _isSessionMissing = isSessionMissing ?? (() => false);
         _getDeptPeers = getDeptPeers ?? (() => Array.Empty<AuthorizedPeer>());
         _getSharedDocs = getSharedDocs;
+        _getSharedLibraries = getSharedLibraries;
         _http.MaxResponseContentBufferSize = 2_000_000;
     }
 
@@ -389,7 +403,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
         {
             var isAdmin = _isAdmin();
             var effectiveScope = PeerAuthService.GetEffectiveScope(cfg, null, forceLocalOnly: _isSessionMissing());
-            var (port, publicDocs, publicName, libNames) = GetPublicAnnouncement(cfg, isAdmin);
+            var (port, publicDocs, publicName, libNames, sharedLibs) = GetPublicAnnouncement(cfg, isAdmin);
             var allowPeopleDict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var sourcePeers = effectiveScope == ShareScope.Department ? _getDeptPeers() : Array.Empty<AuthorizedPeer>();
             foreach (var p in sourcePeers)
@@ -428,6 +442,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 lib_name = publicName,
                 // 第九轮 #8c：老字段 lib_name 只带第一个共享库，Skill 把它当单库参数会漏掉同一库主的其它共享库
                 lib_names = libNames,
+                // v1.3.7：新增分库明细（id/name/doc_count）。老中心不认识这个字段会忽略，完全向前兼容。
+                shared_libraries = sharedLibs.Select(s => new { id = s.Id, name = s.Name, doc_count = s.DocCount }),
                 port,
                 https = _isShareHttps(),
                 doc_count = publicDocs,
@@ -527,7 +543,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 var effectiveScope = PeerAuthService.GetEffectiveScope(cfg, null, forceLocalOnly: _isSessionMissing());
                 if (cfg.EnableLanDiscovery && !cfg.Paused && _fence.Current.IsAllowedToShare && effectiveScope == ShareScope.Department)
                 {
-                    var (port, publicDocs, publicName, libNames) = GetPublicAnnouncement(cfg, isAdmin);
+                    var (port, publicDocs, publicName, libNames, _) = GetPublicAnnouncement(cfg, isAdmin);
                     var activeIp = (_fence.Current.ActiveIp ?? "").Trim();
                     if (port > 0 && !string.IsNullOrWhiteSpace(activeIp) && IPAddress.TryParse(activeIp, out var bindAddr))
                     {
@@ -903,10 +919,14 @@ public sealed class DiscoveryAndFederationService : IDisposable
         var port = _getLocalPort();
         var cfg = _getConfig();
         var libNames = string.Join(';', GetSharedLibraryNames(cfg));
+        // v1.3.7：带上分库明细。它来自 GetSharedLibraries()，已按 enabled + EffectiveScope==Department 过滤，
+        // LocalOnly / 已停用 / 暂停（返回空列表）绝不会出现在这里。
+        List<SharedLibraryInfo>? sharedInfos = null;
+        try { sharedInfos = _getSharedLibraries?.Invoke(); } catch { sharedInfos = null; }
         return new DiscoveredLibraryDto(isOwner ? $"127.0.0.1:{port}" : "self", cfg.OwnerName, libraryName,
             isOwner ? "127.0.0.1" : "", isOwner ? port : 0, docCount, AppConstants.Version,
             DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), 0, true, isOwner ? $"http://127.0.0.1:{port}/" : "/", "local", IsSelf: true,
-            Department: cfg.Department ?? "", LibNames: libNames);
+            Department: cfg.Department ?? "", LibNames: libNames, SharedLibraries: sharedInfos);
     }
 
     /// <summary>本机全部 Department 共享库名（对外公告 lib_names，';' 分隔；第九轮 #8c）。</summary>
@@ -922,29 +942,91 @@ public sealed class DiscoveryAndFederationService : IDisposable
             .ToList();
     }
 
-    private (int Port, int DocCount, string Name, string LibNames) GetPublicAnnouncement(WorkspaceConfig cfg, bool isAdmin = true)
+    private (int Port, int DocCount, string Name, string LibNames, List<SharedLibraryInfo> SharedLibraries) GetPublicAnnouncement(
+        WorkspaceConfig cfg, bool isAdmin = true)
     {
         var (port, totalDocs, _) = _getSelfState();
-        var enabled = cfg.Libraries.Where(l => l.Enabled).ToList();
         var sessionMissing = _isSessionMissing();
-        var sharedLibraries = cfg.Paused || sessionMissing
-            ? []
-            : enabled.Where(l =>
-            {
-                var eff = PeerAuthService.GetEffectiveScope(cfg, l, forceLocalOnly: sessionMissing);
-                return eff == ShareScope.Department;
-            }).ToList();
+        // fail-closed：暂停共享 / 会话缺失时对外一律「0 库 0 篇」，绝不下发分库明细
+        if (cfg.Paused || sessionMissing)
+            return (port, 0, $"{cfg.OwnerName}的资料库", "", []);
 
-        int count = 0;
+        // v1.3.7 首选：由运行时直接给出「已按 enabled + EffectiveScope==Department 过滤」的分库明细。
+        // 它比按 cfg.Libraries 现算更准（能带上各库真实篇数），且天然不含 LocalOnly / 已停用库。
+        if (_getSharedLibraries is not null)
+        {
+            var sharedList = _getSharedLibraries() ?? [];
+            var count = sharedList.Sum(x => Math.Max(0, x.DocCount));
+            var names = sharedList
+                .Select(x => string.IsNullOrWhiteSpace(x.Name) ? "我的资料库" : x.Name.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            return (port, Math.Max(0, count),
+                names.FirstOrDefault() ?? $"{cfg.OwnerName}的资料库",
+                string.Join(';', names), sharedList);
+        }
+
+        // 老构造（测试 / 未注入）：保持原有语义 —— 按配置算名字与总篇数
+        var enabled = cfg.Libraries.Where(l => l.Enabled).ToList();
+        var sharedLibraries = enabled.Where(l =>
+        {
+            var eff = PeerAuthService.GetEffectiveScope(cfg, l, forceLocalOnly: sessionMissing);
+            return eff == ShareScope.Department;
+        }).ToList();
+
+        int legacyCount = 0;
         if (sharedLibraries.Count > 0)
         {
-            count = _getSharedDocs is not null
+            legacyCount = _getSharedDocs is not null
                 ? _getSharedDocs()
                 : (sharedLibraries.Count == enabled.Count ? totalDocs : 0);
         }
-        var names = sharedLibraries.Select(l => string.IsNullOrWhiteSpace(l.Name) ? "我的资料库" : l.Name.Trim())
+        legacyCount = Math.Max(0, legacyCount);
+        var legacyNames = sharedLibraries.Select(l => string.IsNullOrWhiteSpace(l.Name) ? "我的资料库" : l.Name.Trim())
             .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        return (port, Math.Max(0, count), names.FirstOrDefault() ?? $"{cfg.OwnerName}的资料库", string.Join(';', names));
+        // 单库时篇数即分库篇数；多库时分库篇数未知 —— 留空列表，让界面走「老客户端多库」回退分支（显示待升级）
+        List<SharedLibraryInfo> legacyInfos = [];
+        if (sharedLibraries.Count == 1)
+        {
+            var only = sharedLibraries[0];
+            legacyInfos.Add(new SharedLibraryInfo(
+                only.Id ?? "",
+                string.IsNullOrWhiteSpace(only.Name) ? "我的资料库" : only.Name.Trim(),
+                legacyCount));
+        }
+        return (port, legacyCount,
+            legacyNames.FirstOrDefault() ?? $"{cfg.OwnerName}的资料库",
+            string.Join(';', legacyNames), legacyInfos);
+    }
+
+    /// <summary>
+    /// v1.3.7：解析中心 /register 通告里的分库明细数组（<c>shared_libraries</c> 或 camelCase）。
+    /// 逐条容错：格式不对就跳过该条，任何情况下都不抛异常、不因一条坏数据丢掉整批。
+    /// </summary>
+    public static List<SharedLibraryInfo> ParseSharedLibraries(JsonElement root)
+    {
+        var list = new List<SharedLibraryInfo>();
+        if (root.ValueKind != JsonValueKind.Object) return list;
+        JsonElement arr;
+        if (root.TryGetProperty("shared_libraries", out var snake) && snake.ValueKind == JsonValueKind.Array) arr = snake;
+        else if (root.TryGetProperty("sharedLibraries", out var camel) && camel.ValueKind == JsonValueKind.Array) arr = camel;
+        else return list;
+
+        foreach (var item in arr.EnumerateArray())
+        {
+            if (list.Count >= 64) break;
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            var id = item.TryGetProperty("id", out var idP) && idP.ValueKind == JsonValueKind.String ? (idP.GetString() ?? "").Trim() : "";
+            var name = item.TryGetProperty("name", out var nmP) && nmP.ValueKind == JsonValueKind.String ? (nmP.GetString() ?? "").Trim() : "";
+            if (name.Length == 0) continue;
+            int docCount = 0;
+            if (item.TryGetProperty("doc_count", out var dcP) && dcP.TryGetInt32(out var dcV)) docCount = dcV;
+            else if (item.TryGetProperty("docCount", out var dcC) && dcC.TryGetInt32(out var dcW)) docCount = dcW;
+            if (id.Length > 64) id = id[..64];
+            if (name.Length > 60) name = name[..60];
+            list.Add(new SharedLibraryInfo(id, name, Math.Max(0, docCount)));
+        }
+        return list;
     }
 
     public List<DiscoveredLibraryDto> GetDirectVisitorLibraries() =>
@@ -1050,6 +1132,12 @@ public sealed class DiscoveryAndFederationService : IDisposable
         return false;
     }
 
+    /// <summary>v1.3.7 测试钩子：直接驱动中心 /libraries 载荷的合并解析（不经过网络）。</summary>
+    internal RegistryMergeResult MergeRegistryPayloadForTest(
+        string json, string sourceTag, string selfIp, int selfPort,
+        Dictionary<string, DiscoveredLibraryDto> target)
+        => MergeRegistryPayload(json, sourceTag, selfIp, selfPort, target);
+
     private RegistryMergeResult MergeRegistryPayload(
         string json,
         string sourceTag,
@@ -1100,6 +1188,9 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 var libName = item.TryGetProperty("lib_name", out var lbP) && lbP.ValueKind == JsonValueKind.String ? lbP.GetString() : null;
                 libName = string.IsNullOrWhiteSpace(libName) ? $"{name}的资料库" : libName!;
                 var libNames = item.TryGetProperty("lib_names", out var lnP) && lnP.ValueKind == JsonValueKind.String ? lnP.GetString() ?? "" : "";
+                // v1.3.7：中心可能下发分库明细；老中心没有这个字段 → 解析结果为 null（界面按单库回退）
+                var sharedLibs = ParseSharedLibraries(item);
+                IReadOnlyList<SharedLibraryInfo>? sharedLibsOrNull = sharedLibs.Count > 0 ? sharedLibs : null;
                 var ver = item.TryGetProperty("version", out var vP) && vP.ValueKind == JsonValueKind.String ? vP.GetString() ?? "" : "";
                 var dept = item.TryGetProperty("department", out var dpP) && dpP.ValueKind == JsonValueKind.String ? dpP.GetString() ?? "" : "";
                 var scopeStr = item.TryGetProperty("scope", out var scP) && scP.ValueKind == JsonValueKind.String ? scP.GetString() ?? "" : "";
@@ -1135,7 +1226,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 }
 
                 target[key] = new DiscoveredLibraryDto(key, name, libName, ip, port, docs, ver, lastSeen, age, online, url, sourceTag, false,
-                    Department: dept, Scope: scopeStr, Verified: verified, LibNames: libNames);
+                    Department: dept, Scope: scopeStr, Verified: verified, LibNames: libNames, SharedLibraries: sharedLibsOrNull);
                 merged++;
             }
             return new RegistryMergeResult(merged, skipped, total, false);

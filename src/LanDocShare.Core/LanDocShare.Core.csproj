@@ -5,6 +5,10 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <!-- 单元测试要直接驱动内部的 JSON 载荷解析（v1.3.7 的分库明细），与 Server/Converters 一致 -->
+    <InternalsVisibleTo Include="LanDocShare.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.11" />
     <!-- 显式抬到修复版：8.0.x 默认传递 2.1.6，命中 GHSA-2m69-gcr7-jv3q (High) -->
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.14" />

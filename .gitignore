@@ -47,3 +47,6 @@ __pycache__/
 
 # 随包可选组件（体积大；其中的解密工具属于单位内部工具）：不入库，由打包机本地提供，见 packaging/vendor-README.md
 packaging/vendor/
+
+# 发版验真证据目录（_release-vX.Y.Z-*-evidence-<日期>/：本地验真记录，含脱敏后的接口快照，不入库）
+_release-v*-evidence-*/

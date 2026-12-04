@@ -293,6 +293,12 @@ export interface AdminDashboard {
   libraries: DashboardLibraryItem[];
 }
 
+export interface SharedLibraryItem {
+  id: string;
+  name: string;
+  docCount: number;
+}
+
 export interface DiscoveredLib {
   key: string;
   ownerName: string;
@@ -310,6 +316,81 @@ export interface DiscoveredLib {
   directOnly?: boolean;
   department?: string;
   scope?: string;
+  /** v1.3.2 起的多库名公告（';' 分隔）；老中心可能没有 */
+  libNames?: string;
+  /** v1.3.7：分库明细（id / name / docCount）；老中心与未升级节点为 undefined */
+  sharedLibraries?: SharedLibraryItem[];
+}
+
+/** 一座具体共享库的界面行（docCount 为 null 表示对方客户端未升级、分库篇数未知）。 */
+export interface NodeSharedLibRow {
+  id: string;
+  name: string;
+  docCount: number | null;
+}
+
+/**
+ * v1.3.7：把一个节点拆成「各座部门共享库」的明细。
+ *
+ * - 本机节点且传入了 dashboard.libraries → 以本机配置为准（暂停即空），
+ *   只取 enabled && scope==='Department' 的库，绝不把「仅本机自用」混进对外口径。
+ * - 远端节点优先用 sharedLibraries（v1.3.7+）；没有则按 libNames 兼容老客户端：
+ *   多个名字但分库篇数未知 → 每项 docCount 置 null（界面显「待升级」），主行仍显示总篇数。
+ */
+export function resolveNodeSharedLibraries(
+  lib: DiscoveredLib,
+  selfLibraries?: DashboardLibraryItem[],
+  paused?: boolean,
+): NodeSharedLibRow[] {
+  if (lib.isSelf && selfLibraries) {
+    if (paused) return [];
+    return selfLibraries
+      .filter((item) => item.profile.enabled && item.profile.scope === 'Department')
+      .map((item) => ({
+        id: item.profile.id,
+        name: (item.profile.name || '').trim() || '我的资料库',
+        docCount: Math.max(0, item.progress.visibleDocs || 0),
+      }));
+  }
+
+  const total = Math.max(0, lib.docCount || 0);
+  if (lib.sharedLibraries && lib.sharedLibraries.length > 0) {
+    return lib.sharedLibraries.map((s) => ({
+      id: s.id || s.name,
+      name: s.name,
+      docCount: Math.max(0, s.docCount || 0),
+    }));
+  }
+
+  const names = Array.from(
+    new Set(
+      (lib.libNames || '')
+        .split(';')
+        .map((n) => n.trim())
+        .filter(Boolean),
+    ),
+  );
+  if (names.length > 1) {
+    // 老版本多库客户端：知道有几个库，但不知道每座库的篇数
+    return names.map((name, i) => ({ id: `${lib.key}:${i}`, name, docCount: null }));
+  }
+  if (names.length === 1) {
+    return [{ id: lib.key, name: names[0], docCount: total }];
+  }
+  if ((lib.libName || '').trim()) {
+    return [{ id: lib.key, name: lib.libName.trim(), docCount: total }];
+  }
+  return [];
+}
+
+/** v1.3.7：单个节点实际对外共享的库数（用于「N 个在线库」这类计数，避免硬写 1）。 */
+export function countNodeSharedLibs(
+  lib: DiscoveredLib,
+  selfLibraries?: DashboardLibraryItem[],
+  paused?: boolean,
+): number {
+  const rows = resolveNodeSharedLibraries(lib, selfLibraries, paused);
+  return rows.length > 0 ? rows.length : 1;
 }
 
 export function getEffectiveShareScope(profile: LibraryProfile, dashboard: AdminDashboard): 'Department' | 'LocalOnly' {

@@ -311,7 +311,8 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             isAdmin: () => IsCurrentUserAdmin,
             isSessionMissing: () => RequiresAccountLogin,
             getDeptPeers: GetDepartmentAuthorizedPeers,
-            getSharedDocs: GetSharedDocCount);
+            getSharedDocs: GetSharedDocCount,
+            getSharedLibraries: GetSharedLibraries);
 
         var hubStateDir = Path.Combine(_appDataDir, "hub");
         HubStore = new RegistryHubStore(hubStateDir, Identity, () => Config) { SelfOwnerName = Config.OwnerName ?? "" };
@@ -336,8 +337,7 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
         if (Config.Paused || RequiresAccountLogin) return 0;
         var isAdmin = IsCurrentUserAdmin;
         var missing = RequiresAccountLogin;
-        int sum = 0;
-        foreach (var (profile, index, _) in Coordinator.GetAllLibraryStates())
+        int sum = 0;        foreach (var (profile, index, _) in Coordinator.GetAllLibraryStates())
         {
             if (!profile.Enabled) continue;
             var eff = PeerAuthService.GetEffectiveScope(Config, profile, forceLocalOnly: missing);
@@ -346,6 +346,27 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                 sum += index.Stats(includeWithdrawn: false);
         }
         return sum;
+    }
+
+    /// <summary>
+    /// v1.3.7：本机「实际对外部门共享」的分库明细（每座库的 id / 名字 / 篇数）。
+    /// fail-closed：暂停共享 / 会话缺失 → 空列表；已停用库、有效范围不是 Department 的库
+    /// （含仅本机自用）一律不进。这是对外公告与分库明细的唯一来源。
+    /// </summary>
+    public List<SharedLibraryInfo> GetSharedLibraries()
+    {
+        if (Config.Paused || RequiresAccountLogin) return [];
+        var missing = RequiresAccountLogin;
+        var list = new List<SharedLibraryInfo>();
+        foreach (var (profile, index, _) in Coordinator.GetAllLibraryStates())
+        {
+            if (!profile.Enabled) continue;
+            if (PeerAuthService.GetEffectiveScope(Config, profile, forceLocalOnly: missing) != ShareScope.Department)
+                continue;
+            var name = string.IsNullOrWhiteSpace(profile.Name) ? "我的资料库" : profile.Name.Trim();
+            list.Add(new SharedLibraryInfo(profile.Id, name, Math.Max(0, index.Stats(includeWithdrawn: false))));
+        }
+        return list;
     }
 
     /// <summary>最近一次花名册同步的异常说明（版本倒退被拒等），供界面提示。</summary>
@@ -1124,6 +1145,33 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
             }
             return null;
         }
+        // v1.3.7：主备中心桥接时一并保留分库明细（缺失则 null，老中心照旧）
+        static List<SharedLibraryInfo>? GetSharedLibraries(System.Text.Json.JsonElement el)
+        {
+            foreach (var n in new[] { "shared_libraries", "sharedLibraries", "SharedLibraries" })
+            {
+                if (!el.TryGetProperty(n, out var p) || p.ValueKind != System.Text.Json.JsonValueKind.Array) continue;
+                var list = new List<SharedLibraryInfo>();
+                foreach (var it in p.EnumerateArray())
+                {
+                    if (list.Count >= 64) break;
+                    if (it.ValueKind != System.Text.Json.JsonValueKind.Object) continue;
+                    var name = it.TryGetProperty("name", out var nmP) && nmP.ValueKind == System.Text.Json.JsonValueKind.String
+                        ? (nmP.GetString() ?? "").Trim() : "";
+                    if (name.Length == 0) continue;
+                    var id = it.TryGetProperty("id", out var idP) && idP.ValueKind == System.Text.Json.JsonValueKind.String
+                        ? (idP.GetString() ?? "").Trim() : "";
+                    int dc = 0;
+                    if (it.TryGetProperty("doc_count", out var dcP) && dcP.TryGetInt32(out var dcV)) dc = dcV;
+                    else if (it.TryGetProperty("docCount", out var dcC) && dcC.TryGetInt32(out var dcW)) dc = dcW;
+                    if (id.Length > 64) id = id[..64];
+                    if (name.Length > 60) name = name[..60];
+                    list.Add(new SharedLibraryInfo(id, name, Math.Max(0, dc)));
+                }
+                return list;
+            }
+            return null;
+        }
 
         var list = new List<RegisteredLibraryEntry>();
         if (arr.ValueKind != System.Text.Json.JsonValueKind.Array) return list;
@@ -1146,6 +1194,8 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
                 Port = port,
                 Https = https,
                 LibName = GetStr(el, "lib_name", "libName", "LibName"),
+                LibNames = GetStr(el, "lib_names", "libNames", "LibNames"),
+                SharedLibraries = GetSharedLibraries(el),
                 DocCount = Math.Max(0, GetInt(el, "doc_count", "docCount", "DocCount")),
                 Version = GetStr(el, "version", "Version"),
                 Department = GetStr(el, "department", "Department"),

@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using LanDocShare.Core.Discovery;
 using LanDocShare.Core.Models;
 using LanDocShare.Core.Network;
 using LanDocShare.Core.Security;
@@ -27,6 +28,11 @@ public sealed class RegisteredLibraryEntry
     /// 于是对端看到的花名册永远比本机少几个库。这里独立保存并随条目下发。
     /// </summary>
     public string LibNames { get; set; } = "";
+    /// <summary>
+    /// v1.3.7：本节点「实际对外部门共享」的分库明细（id / name / doc_count）。
+    /// 客户端未升级或老中心不下发时为 null —— 此时一律按老的单库口径（LibName + DocCount）理解，保持兼容。
+    /// </summary>
+    public List<SharedLibraryInfo>? SharedLibraries { get; set; }
     public int DocCount { get; set; }
     public string Version { get; set; } = "";
     public string Department { get; set; } = "";
@@ -342,6 +348,15 @@ public sealed class RegistryHubStore
         string libNames = (payload.TryGetProperty("lib_names", out var lnsP) ? lnsP.GetString() ?? "" : "").Trim();
         if (libNames.Length > 600) libNames = libNames[..600];
 
+        // v1.3.7：分库明细（老客户端不带该字段 → null，一切照旧）
+        var sharedLibraries = SanitizeSharedLibraries(payload);
+        // 客户端只传了 shared_libraries 而 lib_names 为空时，顺手拼出 lib_names（保持老消费方可用）
+        if (libNames.Length == 0 && sharedLibraries is { Count: > 0 })
+        {
+            var joined = string.Join(';', sharedLibraries.Select(x => x.Name).Where(x => x.Length > 0));
+            libNames = joined.Length > 600 ? joined[..600] : joined;
+        }
+
         int docCount = payload.TryGetProperty("doc_count", out var dc) && dc.TryGetInt32(out var dv) ? Math.Max(0, dv) : 0;
         string version = payload.TryGetProperty("version", out var ver) ? ver.GetString() ?? "" : "";
         string department = (payload.TryGetProperty("department", out var deptP) ? deptP.GetString() ?? "" : "").Trim();
@@ -445,6 +460,7 @@ public sealed class RegistryHubStore
             Https = payload.TryGetProperty("https", out var scheme) && scheme.ValueKind == JsonValueKind.True,
             LibName = libName,
             LibNames = libNames,
+            SharedLibraries = sharedLibraries,
             DocCount = docCount,
             Version = version,
             Department = department,
@@ -461,6 +477,125 @@ public sealed class RegistryHubStore
         PruneExpired();
         SaveToDisk();
         return entry;
+    }
+
+    /// <summary>
+    /// v1.3.7：解析并清理注册体里的分库明细数组（<c>shared_libraries</c> / <c>sharedLibraries</c>）。
+    /// 最多 64 条；Id 截断 64、Name 截断 60（空白条目直接跳过）、DocCount 取非负。
+    /// 返回 null 表示「对方根本没带这个字段」（老客户端）——调用方据此保持老语义。
+    /// </summary>
+    internal static List<SharedLibraryInfo>? SanitizeSharedLibraries(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object) return null;
+        JsonElement arr;
+        if (root.TryGetProperty("shared_libraries", out var snake) && snake.ValueKind == JsonValueKind.Array) arr = snake;
+        else if (root.TryGetProperty("sharedLibraries", out var camel) && camel.ValueKind == JsonValueKind.Array) arr = camel;
+        else return null;
+        return SanitizeSharedLibraries(arr.EnumerateArray().ToList());
+    }
+
+    /// <summary>v1.3.7：同上，但输入已是解析好的条目列表（供主备中心桥接复用）。</summary>
+    internal static List<SharedLibraryInfo>? SanitizeSharedLibraries(IEnumerable<SharedLibraryInfo>? items)
+    {
+        if (items is null) return null;
+        var list = new List<SharedLibraryInfo>();
+        foreach (var it in items)
+        {
+            if (list.Count >= 64) break;
+            if (it is null) continue;
+            var name = (it.Name ?? "").Trim();
+            if (name.Length == 0) continue;
+            if (name.Length > 60) name = name[..60];
+            var id = (it.Id ?? "").Trim();
+            if (id.Length > 64) id = id[..64];
+            list.Add(new SharedLibraryInfo(id, name, Math.Max(0, it.DocCount)));
+        }
+        return list;
+    }
+
+    private static List<SharedLibraryInfo>? SanitizeSharedLibraries(List<JsonElement> items)
+    {
+        var list = new List<SharedLibraryInfo>();
+        foreach (var item in items)
+        {
+            if (list.Count >= 64) break;
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            // 注意：JsonElement 是 struct，非对象元素的 TryGetProperty 会抛 InvalidOperationException，
+            // 所以上面那行 ValueKind 检查必须留在最前面，且后面所有读取都只在对象上做。
+            var name = item.TryGetProperty("name", out var nmP) && nmP.ValueKind == JsonValueKind.String
+                ? (nmP.GetString() ?? "").Trim() : "";
+            if (name.Length == 0) continue;
+            var id = item.TryGetProperty("id", out var idP) && idP.ValueKind == JsonValueKind.String ? (idP.GetString() ?? "").Trim() : "";
+            int docCount = 0;
+            if (item.TryGetProperty("doc_count", out var dcP) && dcP.ValueKind == JsonValueKind.Number && dcP.TryGetInt32(out var dcV)) docCount = dcV;
+            else if (item.TryGetProperty("docCount", out var dcC) && dcC.ValueKind == JsonValueKind.Number && dcC.TryGetInt32(out var dcW)) docCount = dcW;
+            if (id.Length > 64) id = id[..64];
+            if (name.Length > 60) name = name[..60];
+            list.Add(new SharedLibraryInfo(id, name, Math.Max(0, docCount)));
+        }
+        return list;
+    }
+
+    /// <summary>v1.3.7：把分库明细转成下发用的字典列表（无则为空列表，老客户端忽略即可）。</summary>
+    internal static List<Dictionary<string, object>> ToWireSharedLibraries(List<SharedLibraryInfo>? items)
+        => (items ?? [])
+            .Select(s => new Dictionary<string, object>
+            {
+                ["id"] = s.Id,
+                ["name"] = s.Name,
+                ["doc_count"] = s.DocCount
+            })
+            .ToList();
+
+    /// <summary>
+    /// v1.3.7：库选择器是否点名了这条登记条目。
+    /// 除了老有的「库主姓名 / 单库名 / lib_key」之外，还能匹配分库明细里的任一库名或库 id，
+    /// 以及 lib_names 里分号切分出的任一库名 —— 否则「--lib 郑泽锋的资料库3」在中心这一跳就被滤掉了。
+    /// </summary>
+    internal static bool MatchesLibSelector(RegisteredLibraryEntry e, string selector)
+    {
+        var sel = (selector ?? "").Trim();
+        if (sel.Length == 0) return false;
+        var publicKey = PeerAuthService.MakePublicLibKey(e.Key);
+        if (e.Name.Equals(sel, StringComparison.OrdinalIgnoreCase)) return true;
+        if ((e.LibName ?? "").Equals(sel, StringComparison.OrdinalIgnoreCase)) return true;
+        if (publicKey.Equals(sel, StringComparison.OrdinalIgnoreCase)) return true;
+        if (publicKey.Equals("lib-" + sel, StringComparison.OrdinalIgnoreCase)) return true;
+        foreach (var s in e.SharedLibraries ?? [])
+        {
+            if (s.Name.Equals(sel, StringComparison.OrdinalIgnoreCase)) return true;
+            if (!string.IsNullOrWhiteSpace(s.Id) && s.Id.Equals(sel, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        foreach (var part in (e.LibNames ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (part.Equals(sel, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// v1.3.7：点名到「具体子库」时，把子库名透传给目标节点，让节点只查这一座库。
+    /// 命中库主姓名 / 单库名 / lib_key 时维持原来的 libSelector 语义。
+    /// </summary>
+    internal static string? ResolvePeerLibParam(RegisteredLibraryEntry e, string? libSelector)
+    {
+        var sel = (libSelector ?? "").Trim();
+        if (sel.Length == 0) return null;
+        if (sel.Equals(e.Name, StringComparison.OrdinalIgnoreCase)) return sel;
+        if (sel.Equals(e.LibName ?? "", StringComparison.OrdinalIgnoreCase)) return sel;
+        var publicKey = PeerAuthService.MakePublicLibKey(e.Key);
+        if (publicKey.Equals(sel, StringComparison.OrdinalIgnoreCase) || ("lib-" + sel).Equals(publicKey, StringComparison.OrdinalIgnoreCase))
+            return e.Name;
+        foreach (var s in e.SharedLibraries ?? [])
+        {
+            if (s.Name.Equals(sel, StringComparison.OrdinalIgnoreCase)) return s.Name;
+            if (!string.IsNullOrWhiteSpace(s.Id) && s.Id.Equals(sel, StringComparison.OrdinalIgnoreCase)) return s.Name;
+        }
+        foreach (var part in (e.LibNames ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (part.Equals(sel, StringComparison.OrdinalIgnoreCase)) return part;
+        }
+        return e.Name;
     }
 
     public List<Dictionary<string, object>> GetVisibleLibraries(
@@ -526,6 +661,7 @@ public sealed class RegistryHubStore
                 ["port"] = e.Port,
                 ["lib_name"] = e.LibName,
                 ["lib_names"] = e.LibNames ?? "",
+                ["shared_libraries"] = ToWireSharedLibraries(e.SharedLibraries),
                 ["doc_count"] = e.DocCount,
                 ["version"] = e.Version,
                 ["department"] = e.Department ?? "",
@@ -651,6 +787,7 @@ public sealed class RegistryHubStore
                 Https = item.Https,
                 LibName = Truncate(string.IsNullOrWhiteSpace(item.LibName) ? fallbackLibName : item.LibName, 60),
                 LibNames = Truncate(item.LibNames, 600),
+                SharedLibraries = SanitizeSharedLibraries(item.SharedLibraries),
                 DocCount = Math.Max(0, item.DocCount),
                 Version = Truncate(item.Version, 40),
                 Department = Truncate(item.Department, 40),
@@ -1459,6 +1596,8 @@ public sealed class RegistryHubStore
                 ["lib_key"] = PeerAuthService.MakePublicLibKey(e.Key),
                 ["name"] = e.Name,
                 ["lib_name"] = e.LibName,
+                ["lib_names"] = e.LibNames ?? "",
+                ["shared_libraries"] = ToWireSharedLibraries(e.SharedLibraries),
                 ["doc_count"] = e.DocCount,
                 ["online"] = online,
                 ["age_seconds"] = Math.Round(age, 1),
@@ -3273,12 +3412,8 @@ public static class RegistryHubServerHost
             var entries = store.GetOnlineLibraryEntries();
             if (libSelector.Length > 0)
             {
-                entries = entries.Where(e =>
-                    e.Name.Equals(libSelector, StringComparison.OrdinalIgnoreCase) ||
-                    e.LibName.Equals(libSelector, StringComparison.OrdinalIgnoreCase) ||
-                    PeerAuthService.MakePublicLibKey(e.Key).Equals(libSelector, StringComparison.OrdinalIgnoreCase) ||
-                    PeerAuthService.MakePublicLibKey(e.Key).Equals("lib-" + libSelector, StringComparison.OrdinalIgnoreCase))
-                    .ToList();
+                // v1.3.7：除了库主姓名 / 单库名 / lib_key，还能点名分库（shared_libraries 里的库名或 id）
+                entries = entries.Where(e => RegistryHubStore.MatchesLibSelector(e, libSelector)).ToList();
             }
 
             var results = new List<object>();
@@ -3360,11 +3495,7 @@ public static class RegistryHubServerHost
             if (docRef.Length == 0 && path.Length == 0)
                 return Results.Json(new { ok = false, error = "doc_ref 或 path 至少给一个" }, statusCode: 400);
 
-            var entry = store.GetOnlineLibraryEntries().FirstOrDefault(e =>
-                e.Name.Equals(libSelector, StringComparison.OrdinalIgnoreCase) ||
-                e.LibName.Equals(libSelector, StringComparison.OrdinalIgnoreCase) ||
-                PeerAuthService.MakePublicLibKey(e.Key).Equals(libSelector, StringComparison.OrdinalIgnoreCase) ||
-                PeerAuthService.MakePublicLibKey(e.Key).Equals("lib-" + libSelector, StringComparison.OrdinalIgnoreCase));
+            var entry = store.GetOnlineLibraryEntries().FirstOrDefault(e => RegistryHubStore.MatchesLibSelector(e, libSelector));
             if (entry is null)
                 return Results.Json(new { ok = false, error = "未找到该知识库（可能已下线）" }, statusCode: 404);
 
@@ -3375,8 +3506,8 @@ public static class RegistryHubServerHost
 
             // P1-9b：透传目标库能解析的库选择器（lib_key 是 ip:port 哈希目标库无法反解 → 回退库主姓名），
             // 目标库据此把审计按「点名我的库」记录。P1-1：附带中心委托头，同事库审计记录真实查询人。
-            var libParam = (libSelector.Equals(entry.Name, StringComparison.OrdinalIgnoreCase) ||
-                            libSelector.Equals(entry.LibName, StringComparison.OrdinalIgnoreCase)) ? libSelector : entry.Name;
+            // v1.3.7：点名具体子库（第二个共享库）时直接把子库名透传下去，让节点只查那一座库。
+            var libParam = RegistryHubStore.ResolvePeerLibParam(entry, libSelector) ?? entry.Name;
             var payload = await ProxyPeerTablesAsync(store, ip, entry, docRef, path, libParam, ctx.RequestAborted, id.Name).ConfigureAwait(false);
             if (payload is null)
                 return Results.Json(new { ok = false, error = "未能从目标知识库获取表格（路径不存在或无权限）" }, statusCode: 404);
@@ -3591,10 +3722,7 @@ public static class RegistryHubServerHost
         // 目标库据此按「点名我的库」落审计，审计里能看到真实查询人（P1-1 委托）。
         string libParam = "";
         if (!string.IsNullOrWhiteSpace(libSelector))
-            libParam = (libSelector.Trim().Equals(entry.Name, StringComparison.OrdinalIgnoreCase) ||
-                        libSelector.Trim().Equals(entry.LibName, StringComparison.OrdinalIgnoreCase))
-                ? libSelector.Trim()
-                : entry.Name;
+            libParam = RegistryHubStore.ResolvePeerLibParam(entry, libSelector) ?? entry.Name;
         // v1.3.4 #6：field=title 透传给对端 /api/search；老对端不认识就由中心按标题二次过滤
         bool wantTitle = string.Equals(field, "title", StringComparison.OrdinalIgnoreCase);
         var pathAndQuery = $"/api/search?q={Uri.EscapeDataString(query)}&limit={limit}" +

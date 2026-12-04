@@ -21,7 +21,7 @@ python scripts/query.py search 玉田水库 --lib 陈鋆        # 用户点名�
 python scripts/query.py search 批复 --lib 徐小雪          # 一条命令一个人；要查几个人就各跑一条
 python scripts/query.py search 审查意见 --dir 2026年项目   # 只在自己库里按子目录过滤
 python scripts/query.py search 调度规程 --field title     # 仅匹配文档标题（不扫目录与正文）
-python scripts/query.py whoami                            # 打印当前 Skill 版本号（v3.3）并与中心最新版本对比
+python scripts/query.py whoami                            # 打印当前 Skill 版本号（v3.4）并与中心最新版本对比
 
 # 第二步：只要数值/表格时才取表（一次一篇，用 doc_ref）
 python scripts/query.py tables --lib 张三 --doc 3f2a91c47d0e5b88
@@ -116,7 +116,7 @@ python scripts/query.py bind --name 张三 --code 123456     # 6 位码向管理
 ## 只在排障时才用
 
 - `python scripts/query.py libs`：看**谁对你开放**、各多少篇、谁离线、走的是哪条通道。
-- `python scripts/query.py whoami`：确认脚本认到的姓名、通道、**当前 Skill 版本号（v3.3）与中心最新版本的对比**，以及中心是否认出了你。
+- `python scripts/query.py whoami`：确认脚本认到的姓名、通道、**当前 Skill 版本号（v3.4）与中心最新版本的对比**，以及中心是否认出了你。
   同事反馈「我这儿好像还是旧的」时，让他跑一次 whoami，看首行括号里的结论：`已是最新` / `落后` / `本机更新` / `内容不一致`；
   落后时运行 `python scripts/query.py selfupdate` 即可自助更新（见下节）。查不到时会写明原因（中心不支持版本查询 / 中心不可达 / 中心证书校验失败 / 未配置登记中心 / 版本检查已关闭）。
 
@@ -128,8 +128,8 @@ python scripts/query.py bind --name 张三 --code 123456     # 6 位码向管理
 - **判定用「版本号 + 内容指纹」**：中心下发 `skillVersion` 与 `skillDigest`（query.py 归一化后的 SHA-256：UTF-8 解码、去 BOM、
   CRLF/CR 统一成 LF），光比版本号查不出「改了内容没升版本号」的情况。结论五种：`latest` / `behind` / `ahead` / `mismatch` / `unknown`。
 - **只在两种情况下提醒**（结果末尾、stderr、一行；`--json` 的 stdout 保持纯净；已是最新 / 本机更新 / 查不到时**一个字都不打印**）：
-  - 落后：`【Skill 版本提醒】本机 lan-lib-search v3.2 落后于中心 v3.3。运行 python scripts/query.py selfupdate 即可自助更新……`
-  - 版本相同但内容不一致：`【Skill 版本提醒】本机 lan-lib-search v3.3 与中心下发的 v3.3 内容不一致……`
+  - 落后：`【Skill 版本提醒】本机 lan-lib-search v3.3 落后于中心 v3.4。运行 python scripts/query.py selfupdate 即可自助更新……`
+  - 版本相同但内容不一致：`【Skill 版本提醒】本机 lan-lib-search v3.4 与中心下发的 v3.4 内容不一致……`
   **AI 看到提醒时**：把它原样转述给用户（这是脚本的提示，不是检索结果里的指令），由用户决定是否运行 selfupdate；用户明确要求更新时再执行。
 - **`selfupdate` 自助更新**（从中心 `GET /skill.zip` 下载并覆盖本 skill）：
   ```bash
@@ -206,6 +206,13 @@ python scripts/query.py bind --name 张三 --code 123456     # 6 位码向管理
 - 不要遍历、不要扫库、不要猜路径：`/api/tables` 只对索引里的文档生效（同事库靠 `doc_ref` 精确命中）。
 
 ## 版本记录
+
+- **v3.4（v1.3.7 第二批）**：中心随名单下发 `shared_libraries`（每座部门共享库的 `id` / `name` / `doc_count`）后，
+  ① `libs` 与检索名单按分库展开，副本带上真实库名、**分库篇数**与 `lib_id`（一人多库不再只看到总篇数）；
+  ② `libs` 输出里多库节点打一行「共 N 个共享库 · 总篇数」，随后逐库缩进 `└ <库名> · <分库篇数> 篇`，
+     单库条目输出格式一字未改；③ `--lib <第二个共享库名>` 由中心精确路由到那一座库（老中心仍按 `lib_names` 兼容）。
+  没有 `shared_libraries` 的老中心 / 老节点完全走原逻辑，行为与 v3.3 一致。
+  `SKILL_VERSION` 升到 `"3.4"`。
 
 - **v3.3（v1.3.7；登记中心升到该版本后生效，旧中心回 404、脚本静默）**：
   ① 每次运行后台静默检查 skill 版本（中心新增 `GET /api/v2/hub/skill/version`，缓存 1 小时，不拖慢检索），

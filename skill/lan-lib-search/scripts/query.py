@@ -72,7 +72,7 @@ DEFAULT_REGISTRY = ""
 # v1.3.2 #5：Skill 自身版本号。whoami 会打印它，同事一眼就能确认自己手上的脚本是不是最新的。
 # v3.3 规矩：改 scripts/query.py 或 SKILL.md 必须同步升它——中心按「版本号 + 内容指纹」判定是否落后，
 # 只改内容不升版本号会被判成「内容不一致」并提醒 selfupdate。
-SKILL_VERSION = "3.3"
+SKILL_VERSION = "3.4"
 # ---- 版本检查 / selfupdate（v3.3）----
 SKILL_RELEASE_ENDPOINT = "/api/v2/hub/skill/version"   # 中心新增：无需身份，返回 skillVersion / skillDigest
 SKILL_ZIP_PATH = "/skill.zip"
@@ -1523,7 +1523,15 @@ def print_libraries(libraries: list[dict], source: str) -> None:
             print("中心没有返回任何对你开放的库。")
             print("可能原因：库主人还没升级到会报告授权范围的版本、你不在对方的授权名单里、或对方暂停了共享。")
         return
-    print(f"在线 {len(online)} / {len(libraries)} 个库（名单来源：{source}）")
+    # v1.3.7：有多座共享库时，头部总数按**真实库数**统计（一库主两条日志会让「在线 N 个库」偏少）
+    multi = sum(len(_shared_lib_infos(lib)) for lib in libraries if _shared_lib_infos(lib))
+    single_nodes = sum(1 for lib in libraries if not _shared_lib_infos(lib))
+    display_total = (multi + single_nodes) if multi else len(libraries)
+    display_online = (
+        sum(len(_shared_lib_infos(lib)) for lib in online if _shared_lib_infos(lib))
+        + sum(1 for lib in online if not _shared_lib_infos(lib))
+    ) if multi else len(online)
+    print(f"在线 {display_online} / {display_total} 个库（名单来源：{source}）")
     for lib in libraries:
         mark = "●" if lib.get("online", True) else "○"
         age = lib.get("age_seconds")
@@ -1531,7 +1539,17 @@ def print_libraries(libraries: list[dict], source: str) -> None:
             age_text = f"，{int(age)} 秒前心跳" if isinstance(age, (int, float)) else ""
         else:
             age_text = "，已离线"
-        print(f"  {mark} {_clean(lib.get('name') or '未命名', 40)} · {_clean(lib.get('lib_name', ''), 60)} · {lib.get('doc_count', 0)} 篇{age_text}")
+        infos = _shared_lib_infos(lib)
+        if len(infos) > 1:
+            # 多库节点：主行给「共 N 个共享库 + 总篇数」，随后逐库缩进列出分库名与篇数
+            total = lib.get("doc_count", 0)
+            print(f"  {mark} {_clean(lib.get('name') or '未命名', 40)} · 共 {len(infos)} 个共享库 · {total} 篇{age_text}")
+            for info in infos:
+                part = info["doc_count"]
+                part_text = f"{part} 篇" if part is not None else "篇数待升级"
+                print(f"    └ {_clean(info['name'], 60)} · {part_text}")
+        else:
+            print(f"  {mark} {_clean(lib.get('name') or '未命名', 40)} · {_clean(lib.get('lib_name', ''), 60)} · {lib.get('doc_count', 0)} 篇{age_text}")
         # 本机自己的库可以显示回环地址；同事库的地址中心不下发（纯 Skill 通道连 url 都没有）
         if lib.get("local") and lib.get("url"):
             print(f"     {lib.get('url', '')}")
@@ -1628,9 +1646,57 @@ def _shared_lib_names(lib: dict) -> list[str]:
     return names
 
 
+def _shared_lib_infos(lib: dict) -> list[dict]:
+    """v1.3.7：条目里的分库明细（shared_libraries = [{id, name, doc_count}, …]）。
+
+    老中心 / 未升级节点不下发该字段 → 返回空列表，调用方继续走 lib_names 老逻辑。
+    每条只认名字非空；篇数优先 doc_count、其次 docCount，负数归 0，非数字视为未知（None）。
+    """
+    raw = lib.get("shared_libraries")
+    if not isinstance(raw, list):
+        raw = lib.get("sharedLibraries")
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    for item in raw[:64]:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        doc_count = item.get("doc_count", item.get("docCount"))
+        if isinstance(doc_count, bool) or not isinstance(doc_count, (int, float)):
+            doc_count = None
+        else:
+            doc_count = max(0, int(doc_count))
+        out.append({
+            "id": str(item.get("id") or "").strip(),
+            "name": name,
+            "doc_count": doc_count,
+        })
+    return out
+
+
 def _expand_named_libraries(libraries: list[dict]) -> list[dict]:
+    """把「一库主一条」的公告展开成「一库一条」。
+
+    v1.3.7 首选 shared_libraries：中心下发了真实分库名与分库篇数时，副本直接填上
+    name / doc_count / lib_id（用于 --lib 点名到具体一座库）。
+    没有 shared_libraries（老中心 / 老节点）就完全走原来的 lib_names 逻辑，保持 100% 兼容。
+    """
     out: list[dict] = []
     for lib in libraries:
+        infos = _shared_lib_infos(lib)
+        if len(infos) >= 1:
+            for info in infos:
+                copy = dict(lib)
+                copy["lib_name"] = info["name"]
+                if info["doc_count"] is not None:
+                    copy["doc_count"] = info["doc_count"]
+                if info["id"]:
+                    copy["lib_id"] = info["id"]
+                out.append(copy)
+            continue
         names = _shared_lib_names(lib)
         if len(names) <= 1:
             out.append(lib)

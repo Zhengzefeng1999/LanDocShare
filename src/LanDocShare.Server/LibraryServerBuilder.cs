@@ -729,6 +729,8 @@ public static class LibraryServerBuilder
                 : [GetCurrentNode(ctx, isOwner: false), .. host.Federation.GetDirectVisitorLibraries()];
             if (dec.IsOwner && !host.IsCurrentUserAdmin)
             {
+                // 非管理员只能看到“哪几个库”与各库篇数（v1.3.7 分库明细 id/name/docCount 自然保留），
+                // 但拿不到任何远端 IP/端口/URL；Key 也脱敏成不可反解的 lib-key。
                 libs = libs.Select(l => l.IsSelf
                     ? l
                     : l with

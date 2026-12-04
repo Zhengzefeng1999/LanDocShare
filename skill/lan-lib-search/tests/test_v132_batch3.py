@@ -135,9 +135,10 @@ class _TempHome(unittest.TestCase):
 
 
 class SkillVersionTests(unittest.TestCase):
-    def test_version_is_3_3(self):
-        self.assertEqual("3.3", q.SKILL_VERSION)
-        self.assertEqual("3.3", q.skill_release_status(None)["local_version"])
+    def test_version_is_3_4(self):
+        # v3.4（v1.3.7 第二批）：分库明细 shared_libraries 展开 + 分库篇数/缩进行输出
+        self.assertEqual("3.4", q.SKILL_VERSION)
+        self.assertEqual("3.4", q.skill_release_status(None)["local_version"])
 
     def test_whoami_prints_skill_version(self):
         # v3.3：首行改为「lan-lib-search Skill v<本机>（<与中心对比的状态说明>）」。
@@ -155,8 +156,8 @@ class SkillVersionTests(unittest.TestCase):
             q.cmd_whoami(mock.Mock(set=None))
         text = out.getvalue()
         first = text.splitlines()[0]
-        self.assertTrue(first.startswith("lan-lib-search Skill v3.3（"), first)
-        self.assertEqual("lan-lib-search Skill v3.3（版本检查已关闭）", first)
+        self.assertTrue(first.startswith("lan-lib-search Skill v3.4（"), first)
+        self.assertEqual("lan-lib-search Skill v3.4（版本检查已关闭）", first)
         self.assertEqual(0, fetch.call_count)   # 关闭时不去问中心
         self.assertIn("中心认定身份：张三（StaticIp）", text)
 

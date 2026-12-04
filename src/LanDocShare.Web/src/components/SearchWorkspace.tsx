@@ -18,7 +18,7 @@ import {
   Check,
   X
 } from 'lucide-react';
-import { apiFetch, DiscoveredLib, downloadSkillZip, renderSnippetParts } from '../api';
+import { apiFetch, DiscoveredLib, countNodeSharedLibs, downloadSkillZip, renderSnippetParts } from '../api';
 import { TableDrawer } from './TableDrawer';
 
 interface Props {
@@ -372,6 +372,8 @@ export const SearchWorkspace: React.FC<Props> = ({
       if (!lib.online) continue;
       const owner = (lib.ownerName || '未知同事').trim();
       const key = owner.toLowerCase();
+      // v1.3.7：一位同事名下可能有多座部门共享库（分库明细由中心下发），不能再硬写 1
+      const realLibCount = countNodeSharedLibs(lib);
       const existing = map.get(key);
       if (!existing) {
         map.set(key, {
@@ -379,11 +381,11 @@ export const SearchWorkspace: React.FC<Props> = ({
           department: (lib.department || '').trim(),
           isSelf: !!lib.isSelf,
           online: true,
-          libCount: 1,
+          libCount: realLibCount,
           totalDocs: lib.docCount || 0,
         });
       } else {
-        existing.libCount += 1;
+        existing.libCount += realLibCount;
         existing.totalDocs += lib.docCount || 0;
         if (!existing.department && lib.department) existing.department = lib.department.trim();
         if (lib.isSelf) existing.isSelf = true;
@@ -394,6 +396,12 @@ export const SearchWorkspace: React.FC<Props> = ({
       return a.ownerName.localeCompare(b.ownerName, 'zh-CN');
     });
   }, [accessibleLibs]);
+
+  // v1.3.7：在线库总数 = 各在线节点的**真实共享库数**之和（本机 2 库时准确显示 2 而不是 1）
+  const onlineLibCount = React.useMemo(
+    () => accessibleLibs.reduce((sum, lib) => (lib.online ? sum + countNodeSharedLibs(lib) : sum), 0),
+    [accessibleLibs],
+  );
 
   const ownerDepartments = React.useMemo(() => {
     const set = new Set<string>();
@@ -731,7 +739,7 @@ export const SearchWorkspace: React.FC<Props> = ({
               }`}
             >
               <Globe className="h-3.5 w-3.5" />
-              部门联合检索（{accessibleLibs.filter((l) => l.online).length} 个在线库）
+              部门联合检索（{onlineLibCount} 个在线库）
             </button>
             <button
               type="button"

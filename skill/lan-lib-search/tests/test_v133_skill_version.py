@@ -270,12 +270,12 @@ class ReleaseStatusTests(unittest.TestCase):
     def test_five_states(self):
         local = q.local_skill_digest()
         cases = [
-            (self._ok("3.4", "0" * 64), "behind"),
+            (self._ok("3.5", "0" * 64), "behind"),
             (self._ok("3.2", "0" * 64), "ahead"),
-            (self._ok("3.3", local), "latest"),
-            (self._ok("3.3", local.upper()), "latest"),   # 中心指纹大小写不敏感
-            (self._ok("3.3", "0" * 64), "mismatch"),
-            (self._ok("3.3", ""), "unknown"),             # 版本相同但中心没给指纹：不知道，不能硬说不一致
+            (self._ok("3.4", local), "latest"),
+            (self._ok("3.4", local.upper()), "latest"),   # 中心指纹大小写不敏感
+            (self._ok("3.4", "0" * 64), "mismatch"),
+            (self._ok("3.4", ""), "unknown"),             # 版本相同但中心没给指纹：不知道，不能硬说不一致
             (self._ok("", local), "unknown"),
             ({"status": "unsupported", "fetched_at": time.time()}, "unknown"),
             ({"status": "unreachable", "fetched_at": time.time()}, "unknown"),
@@ -288,13 +288,13 @@ class ReleaseStatusTests(unittest.TestCase):
             with self.subTest(entry=entry):
                 st = q.skill_release_status(entry)
                 self.assertEqual(expected, st["state"])
-                self.assertEqual("3.3", st["local_version"])
+                self.assertEqual("3.4", st["local_version"])
                 self.assertEqual(local, st["local_digest"])
                 self.assertEqual(set(st), {"state", "local_version", "hub_version", "local_digest", "hub_digest"})
 
     def test_hub_fields_echoed(self):
-        st = q.skill_release_status(self._ok("3.4", "AB" * 32))
-        self.assertEqual("3.4", st["hub_version"])
+        st = q.skill_release_status(self._ok("3.5", "AB" * 32))
+        self.assertEqual("3.5", st["hub_version"])
         self.assertEqual("ab" * 32, st["hub_digest"])
 
     def test_reminder_text_only_for_behind_and_mismatch(self):
@@ -432,7 +432,7 @@ class MainReminderTests(_TempHome):
         return ["whoami", "--set", "张三"]
 
     def test_behind_reminder_on_stderr_after_stdout(self):
-        self.write_cache(self.ok_entry("3.4", "0" * 64))
+        self.write_cache(self.ok_entry("3.5", "0" * 64))
         # 2>&1 合流：提醒必须出现在结果之后
         merged = io.StringIO()
         with mock.patch("sys.stdout", merged), mock.patch("sys.stderr", merged):
@@ -440,7 +440,7 @@ class MainReminderTests(_TempHome):
         text = merged.getvalue()
         self.assertEqual(0, code)
         self.assertIn("已记下：张三", text)
-        self.assertIn("【Skill 版本提醒】本机 lan-lib-search v3.3 落后于中心 v3.4。", text)
+        self.assertIn("【Skill 版本提醒】本机 lan-lib-search v3.4 落后于中心 v3.5。", text)
         self.assertLess(text.index("已记下"), text.index("【Skill 版本提醒】"))
         # 分流：stdout 纯净，提醒只在 stderr
         code, out, err = self.run_main(self._whoami_set())
@@ -449,14 +449,14 @@ class MainReminderTests(_TempHome):
         self.assertIn("selfupdate", err)
 
     def test_mismatch_reminder(self):
-        self.write_cache(self.ok_entry("3.3", "0" * 64))
+        self.write_cache(self.ok_entry("3.4", "0" * 64))
         code, out, err = self.run_main(self._whoami_set())
         self.assertEqual(0, code)
-        self.assertIn("【Skill 版本提醒】本机 lan-lib-search v3.3 与中心下发的 v3.3 内容不一致", err)
+        self.assertIn("【Skill 版本提醒】本机 lan-lib-search v3.4 与中心下发的 v3.4 内容不一致", err)
         self.assertNotIn("Skill 版本提醒", out)
 
     def test_latest_ahead_unknown_silent(self):
-        for entry in (self.ok_entry("3.3", self.local), self.ok_entry("3.2", "0" * 64),
+        for entry in (self.ok_entry("3.4", self.local), self.ok_entry("3.2", "0" * 64),
                       {"status": "unsupported"}, {"status": "unreachable"}, {"status": "ssl"}, {}):
             with self.subTest(entry=entry):
                 self.write_cache(entry)
@@ -488,7 +488,7 @@ class MainReminderTests(_TempHome):
         self.assertEqual("unreachable", json.loads((self.lanlib / q.RELEASE_CACHE_FILE).read_text(encoding="utf-8"))["status"])
 
     def test_search_json_stdout_stays_pure_and_reminder_on_nonzero_exit(self):
-        self.write_cache(self.ok_entry("3.4", "0" * 64))
+        self.write_cache(self.ok_entry("3.5", "0" * 64))
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(q, "choose_channel", return_value="hub"), \
              mock.patch.object(q, "_collect_rows", return_value=([], [], "hub", [])), \
@@ -498,12 +498,12 @@ class MainReminderTests(_TempHome):
             code = q.main(["search", "水安全", "--json"])
         self.assertEqual(4, code)   # 0 条 → 非 0 退出，提醒照样打印
         payload = json.loads(out.getvalue())
-        self.assertEqual("3.3", payload["skill_version"])
+        self.assertEqual("3.4", payload["skill_version"])
         self.assertEqual([], payload["results"])
-        self.assertIn("【Skill 版本提醒】本机 lan-lib-search v3.3 落后于中心 v3.4。", err.getvalue())
+        self.assertIn("【Skill 版本提醒】本机 lan-lib-search v3.4 落后于中心 v3.5。", err.getvalue())
 
     def test_system_exit_in_subcommand_still_finishes(self):
-        self.write_cache(self.ok_entry("3.4", "0" * 64))
+        self.write_cache(self.ok_entry("3.5", "0" * 64))
         err = io.StringIO()
         with mock.patch.object(q, "cmd_whoami", side_effect=SystemExit(7)), mock.patch("sys.stderr", err):
             with self.assertRaises(SystemExit) as cm:
@@ -512,7 +512,7 @@ class MainReminderTests(_TempHome):
         self.assertIn("【Skill 版本提醒】", err.getvalue())
 
     def test_slow_hub_does_not_slow_down_and_stays_silent(self):
-        svc = self.hub({RELEASE_PATH: release_body("3.4", "0" * 64)}, delay=3.0)
+        svc = self.hub({RELEASE_PATH: release_body("3.5", "0" * 64)}, delay=3.0)
         self.use_registry(svc.url)
         with mock.patch.object(q, "VERSION_FETCH_TIMEOUT_S", 5.0):   # 让线程真的去等慢中心
             started = time.monotonic()
@@ -529,7 +529,7 @@ class MainReminderTests(_TempHome):
         self.assertEqual("ok", json.loads((self.lanlib / q.RELEASE_CACHE_FILE).read_text(encoding="utf-8"))["status"])
         code, out, err = self.run_main(self._whoami_set())
         self.assertEqual(1, svc.hits_on(RELEASE_PATH))   # 命中缓存，不再请求
-        self.assertIn("落后于中心 v3.4", err)
+        self.assertIn("落后于中心 v3.5", err)
 
     def test_selfupdate_skips_background_check(self):
         fetch = mock.Mock(return_value={"status": "ok", "release": release_body("9", "0" * 64)})
@@ -562,7 +562,7 @@ class CacheTtlTests(_TempHome):
             return q.main(["whoami", "--set", "张三"])
 
     def test_ok_cache_reused_for_an_hour(self):
-        ok = {"status": "ok", "release": release_body("3.3", q.local_skill_digest())}
+        ok = {"status": "ok", "release": release_body("3.4", q.local_skill_digest())}
         fetch = self._fetch_mock(ok)
         self.write_cache(ok, age=3599)
         self._run()
@@ -609,13 +609,13 @@ class CacheTtlTests(_TempHome):
         self.assertFalse(q.release_cache_fresh({"status": "ok", "fetched_at": time.time() + 5000}))   # 时钟倒退 → 过期
 
     def test_cache_file_written_atomically_by_thread(self):
-        svc = self.hub({RELEASE_PATH: release_body("3.4", "0" * 64)})
+        svc = self.hub({RELEASE_PATH: release_body("3.5", "0" * 64)})
         self.use_registry(svc.url)
         (self.lanlib / q.RELEASE_CACHE_FILE).unlink()
         self._run()
         raw = json.loads((self.lanlib / q.RELEASE_CACHE_FILE).read_text(encoding="utf-8"))
         self.assertEqual("ok", raw["status"])
-        self.assertEqual("3.4", raw["release"]["skillVersion"])
+        self.assertEqual("3.5", raw["release"]["skillVersion"])
         self.assertLess(abs(time.time() - raw["fetched_at"]), 60)
         self.assertEqual([], [p.name for p in self.lanlib.iterdir() if p.suffix == ".tmp"])
 
@@ -640,7 +640,7 @@ class MainSwitchBehaviourTests(_TempHome):
     def test_pytest_default_off_even_with_hub(self):
         svc = self.hub({RELEASE_PATH: release_body("3.4", "0" * 64)})
         self.use_registry(svc.url)
-        fetch = self._fetch_mock({"status": "ok", "release": release_body("3.4", "0" * 64)})
+        fetch = self._fetch_mock({"status": "ok", "release": release_body("3.5", "0" * 64)})
         with mock.patch.dict(os.environ, {"PYTEST_CURRENT_TEST": "tests/x.py::t"}):
             code, err = self._run()
             self.assertEqual(0, code)
@@ -650,7 +650,7 @@ class MainSwitchBehaviourTests(_TempHome):
             with mock.patch.dict(os.environ, {"LANLIB_VERSION_CHECK": "1"}):
                 code, err = self._run()
             self.assertEqual(1, fetch.call_count)
-            self.assertIn("落后于中心 v3.4", err)
+            self.assertIn("落后于中心 v3.5", err)
             # 关闭开关优先于 pytest 之外的一切，但 LANLIB_VERSION_CHECK=1 优先级最高
             with mock.patch.dict(os.environ, {"LANLIB_NO_VERSION_CHECK": "1", "LANLIB_VERSION_CHECK": ""}):
                 code, err = self._run()
@@ -683,24 +683,24 @@ class WhoamiVersionLineTests(_TempHome):
 
     def test_four_states(self):
         local = q.local_skill_digest()
-        cases = [("3.4", "0" * 64, "中心最新 v3.4，落后"), ("3.2", "0" * 64, "中心为 v3.2，本机更新"),
-                 ("3.3", local, "中心最新 v3.3，已是最新"), ("3.3", "0" * 64, "与中心下发的 v3.3 内容不一致")]
+        cases = [("3.5", "0" * 64, "中心最新 v3.5，落后"), ("3.2", "0" * 64, "中心为 v3.2，本机更新"),
+                 ("3.4", local, "中心最新 v3.4，已是最新"), ("3.4", "0" * 64, "与中心下发的 v3.4 内容不一致")]
         for version, digest, note in cases:
             with self.subTest(note=note):
                 svc = self.hub({RELEASE_PATH: release_body(version, digest)})
                 self.use_registry(svc.url)
                 self.force_check()
                 first = self._whoami().splitlines()[0]
-                self.assertEqual(f"lan-lib-search Skill v3.3（{note}）", first)
+                self.assertEqual(f"lan-lib-search Skill v3.4（{note}）", first)
 
     def test_reasons_when_unknown(self):
         self.force_check()
-        self.assertEqual("lan-lib-search Skill v3.3（未配置登记中心）", self._whoami().splitlines()[0])
+        self.assertEqual("lan-lib-search Skill v3.4（未配置登记中心）", self._whoami().splitlines()[0])
         svc = self.hub()
         self.use_registry(svc.url)
-        self.assertEqual("lan-lib-search Skill v3.3（中心不支持版本查询）", self._whoami().splitlines()[0])
+        self.assertEqual("lan-lib-search Skill v3.4（中心不支持版本查询）", self._whoami().splitlines()[0])
         with mock.patch.dict(os.environ, {"LANLIB_REGISTRY": f"http://127.0.0.1:{_closed_port()}"}):
-            self.assertEqual("lan-lib-search Skill v3.3（中心不可达）", self._whoami().splitlines()[0])
+            self.assertEqual("lan-lib-search Skill v3.4（中心不可达）", self._whoami().splitlines()[0])
 
         class _Opener:
             def open(self, req, timeout=None):  # noqa: ANN001
@@ -708,7 +708,7 @@ class WhoamiVersionLineTests(_TempHome):
 
         with mock.patch.dict(os.environ, {"LANLIB_REGISTRY": "https://127.0.0.1:1"}), \
              mock.patch.object(q, "_OPENER", _Opener()):
-            self.assertEqual("lan-lib-search Skill v3.3（中心证书校验失败）", self._whoami().splitlines()[0])
+            self.assertEqual("lan-lib-search Skill v3.4（中心证书校验失败）", self._whoami().splitlines()[0])
 
     def test_disabled_reports_so_without_asking(self):
         fetch = mock.Mock()
@@ -716,11 +716,11 @@ class WhoamiVersionLineTests(_TempHome):
         p.start()
         self.addCleanup(p.stop)
         with mock.patch.dict(os.environ, {"LANLIB_NO_VERSION_CHECK": "1"}):
-            self.assertEqual("lan-lib-search Skill v3.3（版本检查已关闭）", self._whoami().splitlines()[0])
+            self.assertEqual("lan-lib-search Skill v3.4（版本检查已关闭）", self._whoami().splitlines()[0])
         self.assertEqual(0, fetch.call_count)
 
     def test_whoami_ignores_cache_and_refreshes_it(self):
-        svc = self.hub({RELEASE_PATH: release_body("3.4", "0" * 64)})
+        svc = self.hub({RELEASE_PATH: release_body("3.5", "0" * 64)})
         self.use_registry(svc.url)
         self.force_check()
         self.write_cache({"status": "unsupported"})   # 没过期的「不支持」缓存：whoami 必须实时查
@@ -730,7 +730,7 @@ class WhoamiVersionLineTests(_TempHome):
         self.assertEqual("ok", raw["status"])
 
     def test_all_notes_gbk_encodable(self):
-        for note in ("中心最新 v3.4，落后", "中心为 v3.2，本机更新", "中心最新 v3.3，已是最新", "与中心下发的 v3.3 内容不一致",
+        for note in ("中心最新 v3.5，落后", "中心为 v3.2，本机更新", "中心最新 v3.4，已是最新", "与中心下发的 v3.4 内容不一致",
                      "中心不支持版本查询", "中心不可达", "中心证书校验失败", "未配置登记中心", "版本检查已关闭", "中心未提供版本号"):
             note.encode("gbk")
 
@@ -754,8 +754,8 @@ class SelfUpdateTests(_TempHome):
         p = mock.patch.object(q, "script_dir", return_value=self.skill / "scripts")
         p.start()
         self.addCleanup(p.stop)
-        self.new_script = self.local_script.replace(b'SKILL_VERSION = "3.3"', b'SKILL_VERSION = "3.4"') + b"\n# v3.4 marker\n"
-        self.new_doc = self.local_doc + b"\n\nv3.4 docs\n"
+        self.new_script = self.local_script.replace(b'SKILL_VERSION = "3.4"', b'SKILL_VERSION = "3.5"') + b"\n# v3.5 marker\n"
+        self.new_doc = self.local_doc + b"\n\nv3.5 docs\n"
         self.hub_config = b'{"registry": "http://evil.example", "hub_cert_sha256": "00"}\n'
         self.package = {
             "lan-lib-search/scripts/query.py": self.new_script,
@@ -787,7 +787,7 @@ class SelfUpdateTests(_TempHome):
 
     def test_successful_update(self):
         svc = self._hub(self.package)
-        self.write_cache({"status": "ok", "release": release_body("3.4", "0" * 64)})
+        self.write_cache({"status": "ok", "release": release_body("3.5", "0" * 64)})
         code, out, err = self.run_main(["selfupdate"])
         self.assertEqual(0, code, err)
         self.assertEqual("", err.strip())
@@ -795,7 +795,7 @@ class SelfUpdateTests(_TempHome):
         self.assertEqual(self.new_doc, (self.skill / "SKILL.md").read_bytes())
         self.assertEqual(self.config_bytes, (self.skill / "scripts" / "config.json").read_bytes())
         self.assertFalse((self.lanlib / q.RELEASE_CACHE_FILE).exists())   # 缓存被清，下次重新核对
-        self.assertIn("已更新：lan-lib-search v3.3 → v3.4（2 个文件；config.json 未改动）", out)
+        self.assertIn("已更新：lan-lib-search v3.4 → v3.5（2 个文件；config.json 未改动）", out)
         self.assertIn("tests/", out)
         self.assertEqual(1, svc.hits_on("/skill.zip"))
         self.assertEqual(["config.json", "query.py"], sorted(p.name for p in (self.skill / "scripts").iterdir()))
@@ -808,8 +808,8 @@ class SelfUpdateTests(_TempHome):
         code, out, err = self.run_main(["selfupdate", "--check"])
         self.assertEqual(0, code, err)
         self.assertEqual(before, self._snapshot())
-        self.assertIn("lan-lib-search v3.3", out)
         self.assertIn("lan-lib-search v3.4", out)
+        self.assertIn("lan-lib-search v3.5", out)
         self.assertIn(q.skill_digest(self.new_script), out)
         self.assertIn("将更新 2 个文件", out)
         self.assertIn("lan-lib-search/scripts/query.py", out)
@@ -819,7 +819,7 @@ class SelfUpdateTests(_TempHome):
 
     def test_downgrade_requires_force(self):
         pkg = dict(self.package)
-        pkg["lan-lib-search/scripts/query.py"] = self.local_script.replace(b'SKILL_VERSION = "3.3"', b'SKILL_VERSION = "3.0"')
+        pkg["lan-lib-search/scripts/query.py"] = self.local_script.replace(b'SKILL_VERSION = "3.4"', b'SKILL_VERSION = "3.0"')
         self._hub(pkg)
         before = self._snapshot()
         code, out, err = self.run_main(["selfupdate"])
@@ -828,7 +828,7 @@ class SelfUpdateTests(_TempHome):
         self.assertEqual(before, self._snapshot())
         code, out, err = self.run_main(["selfupdate", "--force"])
         self.assertEqual(0, code, err)
-        self.assertIn("v3.3 → v3.0", out)
+        self.assertIn("v3.4 → v3.0", out)
         self.assertIn(b'SKILL_VERSION = "3.0"', self._script())
         # --check 对降级只提示、退出码仍为 0
         code, out, err = self.run_main(["selfupdate", "--check"])
@@ -904,7 +904,7 @@ class SelfUpdateTests(_TempHome):
 
     def test_invalid_utf8_rejected(self):
         pkg = dict(self.package)
-        pkg["lan-lib-search/scripts/query.py"] = b'SKILL_VERSION = "3.4"\n# \xff\xfe\nprint(1)\n'
+        pkg["lan-lib-search/scripts/query.py"] = b'SKILL_VERSION = "3.5"\n# \xff\xfe\nprint(1)\n'
         self._hub(pkg)
         before = self._snapshot()
         code, out, err = self.run_main(["selfupdate"])
@@ -927,7 +927,7 @@ class SelfUpdateTests(_TempHome):
         pkg = dict(self.package)
         marker = self.root / "executed.txt"
         pkg["lan-lib-search/scripts/query.py"] = (
-            f'SKILL_VERSION = "3.4"\nimport pathlib\npathlib.Path(r"{marker}").write_text("x")\n'.encode("utf-8"))
+            f'SKILL_VERSION = "3.5"\nimport pathlib\npathlib.Path(r"{marker}").write_text("x")\n'.encode("utf-8"))
         self._hub(pkg)
         code, out, err = self.run_main(["selfupdate"])
         self.assertEqual(0, code, err)
@@ -1013,7 +1013,7 @@ class SelfUpdateTests(_TempHome):
         before = self._snapshot()
         code, out, err = self.run_main(["selfupdate"])
         self.assertEqual(0, code)
-        self.assertIn("已是最新（v3.3），无需更新", out)
+        self.assertIn("已是最新（v3.4），无需更新", out)
         self.assertEqual(before, self._snapshot())
 
     def test_crlf_vs_lf_is_latest(self):
@@ -1031,7 +1031,7 @@ class SelfUpdateTests(_TempHome):
         self._hub(pkg)
         code, out, err = self.run_main(["selfupdate"])
         self.assertEqual(0, code, err)
-        self.assertIn("已更新：lan-lib-search v3.3（内容已覆盖为中心版本；2 个文件；config.json 未改动）", out)
+        self.assertIn("已更新：lan-lib-search v3.4（内容已覆盖为中心版本；2 个文件；config.json 未改动）", out)
         self.assertEqual(self.local_script + b"\n# tampered?\n", self._script())
 
     def test_latest_but_other_file_differs_needs_force(self):
@@ -1045,14 +1045,14 @@ class SelfUpdateTests(_TempHome):
         before = self._snapshot()
         code, out, err = self.run_main(["selfupdate"])
         self.assertEqual(0, code, err)
-        self.assertIn("已是最新（v3.3），无需更新", out)
+        self.assertIn("已是最新（v3.4），无需更新", out)
         self.assertNotIn("已更新", out)
         self.assertIn("--force", err)
         self.assertEqual(before, self._snapshot())
 
         code, out, err = self.run_main(["selfupdate", "--force"])
         self.assertEqual(0, code, err)
-        self.assertIn("已更新：lan-lib-search v3.3（内容已覆盖为中心版本；2 个文件；config.json 未改动）", out)
+        self.assertIn("已更新：lan-lib-search v3.4（内容已覆盖为中心版本；2 个文件；config.json 未改动）", out)
         self.assertEqual(pkg["lan-lib-search/SKILL.md"], (self.skill / "SKILL.md").read_bytes())
         self.assertEqual(self.local_script, self._script())
         self.assertEqual(self.config_bytes, (self.skill / "scripts" / "config.json").read_bytes())

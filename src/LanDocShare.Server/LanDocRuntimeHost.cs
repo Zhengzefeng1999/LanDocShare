@@ -257,6 +257,10 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
 
     public LanDocRuntimeHost(WorkspaceConfig? config = null, string? configFilePath = null, string? appDataDir = null,
         X509Certificate2? shareCertificate = null)
+        : this(config, configFilePath, appDataDir, shareCertificate, null) { }
+
+    internal LanDocRuntimeHost(WorkspaceConfig? config, string? configFilePath, string? appDataDir,
+        X509Certificate2? shareCertificate, Func<IReadOnlyList<AdapterAddressInfo>>? getAdapters)
     {
         _appDataDir = appDataDir ?? WorkspaceConfig.DefaultAppDataDir();
         ConfigFilePath = configFilePath;
@@ -281,7 +285,7 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
         }
         _deptRoster = loadedRoster;
         ApplyVerifiedRolesInPlace(_deptRoster, TrustedHubKeysForRoles());
-        Fence = new IntranetFenceService(() => Config, () => IsCurrentUserSuperAdmin);
+        Fence = new IntranetFenceService(() => Config, () => IsCurrentUserSuperAdmin, getAdapters);
         Auth = new PeerAuthService(
             () => Config,
             Fence,

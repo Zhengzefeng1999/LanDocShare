@@ -379,12 +379,18 @@ public sealed class LanDocRebuildTests : IDisposable
         Assert.Contains("鄱阳湖防洪调度规程", mcpText);
         Assert.DoesNotContain("PrivateSecret", mcpText);
 
-        // 5) 验证原版 Python lan-lib-search Skill 脚本无改直连新 C# Hub 与 Server（100% 协议兼容）
+        // 5) 回环不参与中心固定 IP 认证。为测试成员签发临时只读凭据，验证真实代理链路。
         var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
         var queryPy = Path.Combine(repoRoot, "skill", "lan-lib-search", "scripts", "query.py");
         if (File.Exists(queryPy))
         {
             var skillHome = Path.Combine(_tempRoot, "skill_home");
+            var (_, _, code) = runtime.HubStore.CreateActivationCode("本机Skill", UserRole.SuperAdmin);
+            Assert.NotNull(code);
+            var binding = runtime.HubStore.BindSkillToken("127.0.0.1", "本机Skill", code.Code, "test");
+            Assert.True(binding.Ok, binding.Error);
+            Directory.CreateDirectory(skillHome);
+            File.WriteAllText(Path.Combine(skillHome, "skill_token.json"), JsonSerializer.Serialize(new { token = binding.SkillToken }));
             var psi = new ProcessStartInfo("python", $"\"{queryPy}\" search 水安全 --json")
             {
                 RedirectStandardOutput = true,
@@ -405,6 +411,9 @@ public sealed class LanDocRebuildTests : IDisposable
             var pyErr = await proc.StandardError.ReadToEndAsync();
             await proc.WaitForExitAsync();
             Assert.True(proc.ExitCode == 0, $"Skill 退出码 {proc.ExitCode}：{pyErr} / stdout={pyOut}");
+            using var skillOutput = JsonDocument.Parse(pyOut);
+            Assert.Equal("hub", skillOutput.RootElement.GetProperty("channel").GetString());
+            Assert.True(skillOutput.RootElement.GetProperty("complete").GetBoolean());
             Assert.Contains("鄱阳湖防洪调度", pyOut);
             Assert.DoesNotContain("PrivateSecret", pyOut);
         }

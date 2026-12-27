@@ -570,11 +570,15 @@ public sealed class AccountAndRoleTests : IDisposable
         };
         var hostCfgPath = Path.Combine(clientDir, "workspace.json");
         hostCfg.Save(hostCfgPath);
-        await using var clientHost = new LanDocRuntimeHost(hostCfg, hostCfgPath, clientDir);
+        // 模拟测试网段，保持管理员会话和真实的本地测试中心签名验证。
+        await using var clientHost = new LanDocRuntimeHost(hostCfg, hostCfgPath, clientDir, null,
+            () => [new AdapterAddressInfo("TestEthernet", "10.91.249.206", "255.255.0.0",
+                System.Net.NetworkInformation.NetworkInterfaceType.Ethernet, false, false)]);
         await clientHost.StartAsync(overridePort: 0);
         Assert.True(await clientHost.SyncDepartmentRosterAsync(force: true));
 
-        Assert.True(clientHost.Auth.Authorize("10.91.254.99", "GET", "/api/info", "同事甲", null, null, null).Allowed);
+        var initial = clientHost.Auth.Authorize("10.91.254.99", "GET", "/api/info", "同事甲", null, null, null);
+        Assert.True(initial.Allowed, initial.Reason);
         // 模拟会话过期：部门同事立即失去访问权限
         clientHost.Config.AccountSession!.ExpiresAt = now.AddMinutes(-1).ToString("O");
         Assert.False(clientHost.HasValidAccountSession);

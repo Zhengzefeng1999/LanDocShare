@@ -211,7 +211,7 @@ class PrintLibrariesTests(unittest.TestCase):
         node["age_seconds"] = 900
         text = self._capture([node])
         self.assertIn("在线 0 / 2 个库（名单来源：hub）", text)
-        self.assertIn("○ 郑泽锋 · 共 2 个共享库 · 5000 篇，已离线", text)
+        self.assertIn("○ 郑泽锋 · 共 2 个共享库 · 5000 篇，心跳已过期", text)
 
 
 class LibSelectorTests(unittest.TestCase):

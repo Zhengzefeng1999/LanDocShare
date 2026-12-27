@@ -22,6 +22,7 @@ import {
   DiscoveredLib,
   resolveNodeSharedLibraries,
 } from '../api';
+import { SearchHealth } from './SearchHealth';
 import { OrgUsersPanel } from './OrgUsersPanel';
 
 interface Props {
@@ -449,6 +450,8 @@ export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, 
               刷新列表
             </button>
           </div>
+
+          {isAdmin && <SearchHealth />}
 
           {/* 管理员专属：共享贡献图表（可折叠，默认展开；普通用户完全不渲染） */}
           {isAdmin && (

@@ -92,7 +92,7 @@ public sealed class ReviewFixTests : IDisposable
         const string url = "http://10.0.0.8:8766/";
         book.Record(url, 0, ok: false, connectFailed: true);            // 库重启了一次
         var afterConnectFail = book.GetTimeoutFor(url);
-        Assert.True(afterConnectFail < TimeSpan.FromMilliseconds(LatencyBook.InitialMs));
+        Assert.Equal(TimeSpan.FromMilliseconds(LatencyBook.InitialMs), afterConnectFail);
 
         book.Record(url, 2000, ok: false, connectFailed: false);        // 库起来了，但这次没在预算内回
         var afterFirstTimeout = book.GetTimeoutFor(url);

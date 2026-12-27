@@ -359,11 +359,11 @@ public sealed class V137MultiLibraryBreakdownTests : IDisposable
     public void MergeRegistryPayload_Deserializes_Shared_Libraries_Onto_Dto()
     {
         var id = NodeIdentityStore.LoadOrCreate(Path.Combine(_root, "fed_id"));
-        var svc = new DiscoveryAndFederationService(
-            () => new WorkspaceConfig { OwnerName = "本机", Department = "示例所" },
-            new IntranetFenceService(() => new WorkspaceConfig { OwnerName = "本机" }),
-            id,
-            () => (8766, 0, "本机的资料库"));
+        var config = new WorkspaceConfig { OwnerName = "本机", Department = "示例所" };
+        config.Fence.EnforceIntranetOnly = false;
+        using var fence = new IntranetFenceService(() => config);
+        using var svc = new DiscoveryAndFederationService(() => config, fence, id, () => (8766, 0, "本机的资料库"));
+        svc.SetLocalAddressesForTest(["10.91.250.10"]);
 
         var json = """
             {"libraries":[

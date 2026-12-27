@@ -72,7 +72,7 @@ DEFAULT_REGISTRY = ""
 # v1.3.2 #5：Skill 自身版本号。whoami 会打印它，同事一眼就能确认自己手上的脚本是不是最新的。
 # v3.3 规矩：改 scripts/query.py 或 SKILL.md 必须同步升它——中心按「版本号 + 内容指纹」判定是否落后，
 # 只改内容不升版本号会被判成「内容不一致」并提醒 selfupdate。
-SKILL_VERSION = "3.4"
+SKILL_VERSION = "3.5"
 # ---- 版本检查 / selfupdate（v3.3）----
 SKILL_RELEASE_ENDPOINT = "/api/v2/hub/skill/version"   # 中心新增：无需身份，返回 skillVersion / skillDigest
 SKILL_ZIP_PATH = "/skill.zip"
@@ -95,10 +95,10 @@ SKILL_DOC_ENTRY = "lan-lib-search/SKILL.md"
 _SKILL_VERSION_RE = re.compile(r'^SKILL_VERSION\s*=\s*"([^"]+)"', re.M)
 PER_LIB_LIMIT = 8
 TAKE = 20
-TIMEOUT = 1.2  # 单库默认超时：睡着的库最多拖 1.2 s（原来是 2 s）
-TIMEOUT_MIN = 0.6  # 连续超时过的库（多半在睡/离线）压到最短预算，不陪它等
-TIMEOUT_MAX = 2.0  # 历史延迟确实高的库才放宽到这里
-PROBE_SECONDS = 600.0  # 连超的库每隔这么久给一次完整预算，探它是否醒了
+TIMEOUT = 3.0
+TIMEOUT_MIN = 2.0
+TIMEOUT_MAX = 6.0
+PROBE_SECONDS = 120.0
 # 并发扇出的库数。库多了要抬高（12 并发时 60 个库要跑 5 批，实测 747 ms；
 # 32 并发同样 60 个库 268 ms）。可用环境变量 LANLIB_WORKERS 覆盖，上限 64。
 WORKERS = max(1, min(64, int(os.environ.get("LANLIB_WORKERS") or 32)))
@@ -457,7 +457,9 @@ def fetch_libraries(name: str = "") -> tuple[list[dict], str]:
         _abort_on_ssl_error(exc)
         if not isinstance(exc, (OSError, ValueError, urllib.error.URLError)):
             raise
-        pass  # 中心不可达 → 用缓存（原行为不变）
+        if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500:
+            # 服务器明确拒绝时不探活缓存名单，也不向旧地址发送检索。
+            return [], f"registry-{exc.code}"
     try:
         cached = json.loads(cache_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -480,13 +482,14 @@ def _probe_online(libraries: list[dict]) -> list[dict]:
     兜底路径，没人愿意为它等半分钟。并发探的墙钟上限是 ⌈N/WORKERS⌉ × 1.5 秒。
     原地改 `online` 字段、保持原有顺序（顺序要跟缓存里的登记顺序一致）。
     """
-    targets = [lib for lib in libraries if lib.get("online", True)]
-    if not targets:
+    if not libraries:
         return libraries
-    with ThreadPoolExecutor(max_workers=min(WORKERS, len(targets))) as pool:
-        alive = list(pool.map(lambda lib: _health_ok(lib.get("url", "")), targets))
-    for lib, ok in zip(targets, alive):
-        lib["online"] = ok
+    with ThreadPoolExecutor(max_workers=min(WORKERS, len(libraries))) as pool:
+        states = list(pool.map(lambda lib: _health_state(lib.get("url", "")), libraries))
+    for lib, state in zip(libraries, states):
+        lib["health"] = state
+        # HTTP 拒绝证明服务有响应。探活超时或协议错误只代表状态未知。
+        lib["online"] = True if state in ("ok", "auth", "forbidden", "rate_limited") else None
     return libraries
 
 
@@ -502,17 +505,30 @@ def upgrade_note(libraries: list[dict]) -> str:
     return f"（{len(stale)} 个库版本落后，最新 {latest}：{names}；提醒库主人升级）"
 
 
-def _health_ok(url: str, timeout: float = 1.5) -> bool:
-    if not url:
-        return False
-    # 地址来自中心/缓存，不由本机控制：先过安全白名单（file:// / 任意主机名一律拒）
-    if _library_url_problem(url):
-        return False
+def _error_type(exc) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        return {401: "auth", 403: "forbidden", 409: "ambiguous", 429: "rate_limited"}.get(exc.code, "http")
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, TimeoutError):
+        return "timeout"
+    if isinstance(reason, (ConnectionError, OSError)):
+        return "connection"
+    return "invalid_response"
+
+
+def _health_state(url: str, timeout: float = 1.5) -> str:
+    if not url or _library_url_problem(url):
+        return "unknown"
     try:
         _get_json(urllib.parse.urljoin(url, "api/health"), timeout=timeout)
-        return True
-    except (OSError, ValueError, urllib.error.URLError):
-        return False
+        return "ok"
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        _abort_on_ssl_error(exc)
+        return _error_type(exc)
+
+
+def _health_ok(url: str, timeout: float = 1.5) -> bool:
+    return _health_state(url, timeout) == "ok"
 
 
 # ---------------------------------------------------------------- 本机节点
@@ -892,8 +908,8 @@ def skill_whoami() -> dict | None:
         except Exception:  # noqa: BLE001
             body = {}
         if isinstance(body, dict):
-            body.setdefault("ok", False)
-            body.setdefault("_status", exc.code)
+            body["ok"] = False
+            body["_status"] = exc.code
             return body
         return {"ok": False, "_status": exc.code}
     except Exception as exc:  # noqa: BLE001
@@ -903,7 +919,34 @@ def skill_whoami() -> dict | None:
         return None
 
 
-def hub_skill_libraries() -> list[dict]:
+def _failure(stage, exc):
+    return {"stage": stage, "error_type": _error_type(exc), "http_status": getattr(exc, "code", None)}
+
+
+def _capture_coverage(meta, payload):
+    """检索批次独立于命中行。旧服务缺少统计时保留未知。"""
+    if meta is None:
+        return
+    total, answered = payload.get("librariesQueried"), payload.get("librariesAnswered")
+    if type(total) is int and type(answered) is int and 0 <= answered <= total:
+        meta.update(libraries=total, answered=answered)
+    if payload.get("requestId"):
+        meta["request_id"] = payload["requestId"]
+    for item in payload.get("failures") or []:
+        if isinstance(item, dict):
+            meta["failures"].append({"stage": "peer", "lib": item.get("libKey"),
+                                     "error_type": item.get("errorType") or "unknown"})
+    if not meta["failures"]:
+        # 老版本返回的不可达名单可能混有姓名和错误文本，不从中猜测原因。
+        missing = payload.get("unreachable") or payload.get("unreachableLibraries") or []
+        timed = payload.get("timedOutTargets") or []
+        for _ in timed:
+            meta["failures"].append({"stage": "peer", "error_type": "timeout"})
+        for _ in range(len(missing) - len(timed)):
+            meta["failures"].append({"stage": "peer", "error_type": "unknown"})
+
+
+def hub_skill_libraries(meta=None) -> list[dict]:
     url = hub_skill_url("/api/v2/hub/skill/libs")
     if not url:
         return []
@@ -913,6 +956,8 @@ def hub_skill_libraries() -> list[dict]:
         _abort_on_ssl_error(exc)  # P2-6：证书失败立即报错退出，绝不静默变空名单
         if not isinstance(exc, (OSError, ValueError, urllib.error.URLError)):
             raise
+        if meta is not None:
+            meta["failures"].append(_failure("libraries", exc))
         return []
     out = []
     for item in payload.get("libraries") or []:
@@ -924,6 +969,7 @@ def hub_skill_libraries() -> list[dict]:
                 "name": item.get("name") or "",
                 "lib_name": item.get("lib_name") or "",
                 "lib_key": item.get("lib_key") or "",
+                "shared_libraries": item.get("shared_libraries") or [],
                 "doc_count": int(item.get("doc_count") or 0),
                 "online": bool(item.get("online", True)),
                 "age_seconds": item.get("age_seconds"),
@@ -937,7 +983,7 @@ def hub_skill_libraries() -> list[dict]:
 
 
 def hub_skill_search(query: str, lib: str = "", ext: str = "", limit: int = PER_LIB_LIMIT,
-                     field: str = "all") -> list[dict]:
+                     field: str = "all", meta=None, exclude_self=False) -> list[dict]:
     """中心单跳代理检索。
 
     v1.3.4 #6：把 ``field`` 一并透传给中心（旧中心不认识这个参数，会按全文返回）。
@@ -948,6 +994,8 @@ def hub_skill_search(query: str, lib: str = "", ext: str = "", limit: int = PER_
     params = {"q": query, "lib": lib, "ext": ext, "limit": limit}
     if field and field != "all":
         params["field"] = field
+    if exclude_self:
+        params["excludeSelf"] = "1"
     url = hub_skill_url("/api/v2/hub/skill/search", params)
     if not url:
         return []
@@ -957,7 +1005,14 @@ def hub_skill_search(query: str, lib: str = "", ext: str = "", limit: int = PER_
         _abort_on_ssl_error(exc)  # P2-6：证书失败立即报错退出，绝不静默变 0 条
         if not isinstance(exc, (OSError, ValueError, urllib.error.URLError)):
             raise
+        if meta is not None:
+            meta["failures"].append(_failure("hub_search", exc))
         return []
+    if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+        if meta is not None:
+            meta["failures"].append({"stage": "hub_search", "error_type": "invalid_response"})
+        return []
+    _capture_coverage(meta, payload)
     rows = []
     for item in payload.get("results") or []:
         if not isinstance(item, dict):
@@ -1063,12 +1118,7 @@ def _library_url_problem(url: str) -> str:
 
 
 class LatencyBook:
-    """记住每个库历来多快，据此给每个库单独定超时。
-
-    库多了以后最拖时间的不是"查得慢"，而是"某个同事电脑睡着了"：
-    连上不回，只能等超时。第一次白等一次默认超时，之后把它记成连连超时，预算压到
-    TIMEOUT_MIN，后面的查询就不再陪它等 2 秒。
-    """
+    """按节点记录成功耗时、响应超时和连续连接失败。身份与权限拒绝不参与估计。"""
 
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or (data_dir() / "latency.json")
@@ -1104,29 +1154,31 @@ class LatencyBook:
 
     def timeout_for(self, url: str) -> float:
         entry = self.entries.get(url) or {}
-        strikes = int(entry.get("strikes", 0) or 0)
-        if strikes > 0:
-            last_fail = float(entry.get("last_fail", 0) or 0)
-            if time.time() - last_fail >= PROBE_SECONDS:
-                return TIMEOUT
-            return max(TIMEOUT_MIN, TIMEOUT / (2**strikes))
-        ewma = float(entry.get("ewma_ms", 0) or 0)
-        if ewma > 0:
-            return max(TIMEOUT_MIN, min(TIMEOUT_MAX, ewma * 3 / 1000))
-        return TIMEOUT
+        ewma = float(entry.get("ewma_ms") or 0)
+        normal = max(TIMEOUT_MIN, min(TIMEOUT_MAX, ewma * 3 / 1000)) if ewma > 0 else TIMEOUT
+        if time.time() - float(entry.get("last_fail") or 0) < PROBE_SECONDS:
+            if entry.get("connect_fails", 0) >= 2:
+                return TIMEOUT_MIN
+            if entry.get("timeouts", 0):
+                return min(TIMEOUT_MAX, max(normal, TIMEOUT) * 1.25 ** min(4, entry["timeouts"]))
+        return normal
 
-    def record(self, url: str, elapsed_ms: float, ok: bool) -> None:
+    def record(self, url: str, elapsed_ms: float, ok: bool, error_type: str = "timeout") -> None:
+        if not ok and error_type not in ("timeout", "connection"):
+            return
         entry = self.entries.setdefault(url, {})
-        entry["seen"] = time.time()
+        now = time.time()
+        entry["seen"] = now
         if ok:
-            previous = float(entry.get("ewma_ms", 0) or 0)
+            previous = float(entry.get("ewma_ms") or 0)
             entry["ewma_ms"] = elapsed_ms if previous <= 0 else previous * 0.7 + elapsed_ms * 0.3
-            entry["strikes"] = 0
-            entry["last_ok"] = time.time()
+            entry.update(timeouts=0, connect_fails=0, last_ok=now, last_fail=0)
         else:
-            entry["strikes"] = int(entry.get("strikes", 0) or 0) + 1
-            entry["last_fail"] = time.time()
-            entry.setdefault("last_ok", 0)
+            recent = now - float(entry.get("last_fail") or 0) < PROBE_SECONDS
+            key = "timeouts" if error_type == "timeout" else "connect_fails"
+            count = entry.get(key, 0) if recent else 0
+            entry.update(timeouts=0, connect_fails=0, last_fail=now)
+            entry[key] = count + 1
         self.dirty = True
 
 
@@ -1154,13 +1206,13 @@ def _local_federated_search(query: str, ext: str = "", strict: bool = False, lim
         params["field"] = field
     try:
         payload = _local_get_json("/api/v2/federated/search?" + urllib.parse.urlencode(params), timeout=12.0)
-    except (OSError, ValueError, urllib.error.URLError):
-        return {}
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        return {"failure": _failure("local_search", exc)}
     return payload if isinstance(payload, dict) else {}
 
 
 def _local_dir_search(query: str, sub_dir: str = "", ext: str = "", strict: bool = False,
-                      limit: int = TAKE, lib: str = "", field: str = "all") -> list[dict]:
+                      limit: int = TAKE, lib: str = "", field: str = "all", meta=None) -> list[dict]:
     """本机私有库检索（--dir 子目录过滤；P1-4 起 --scope self 也只走这里，绝不 federated）。"""
     params = {"q": query, "ext": ext, "limit": str(limit), "strict": "1" if strict else "0"}
     if sub_dir:
@@ -1172,8 +1224,12 @@ def _local_dir_search(query: str, sub_dir: str = "", ext: str = "", strict: bool
         params["field"] = field
     try:
         payload = _local_get_json("/api/search?" + urllib.parse.urlencode(params), timeout=12.0)
-    except (OSError, ValueError, urllib.error.URLError):
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        if meta is not None:
+            meta["failures"].append(_failure("local_search", exc))
         return []
+    if meta is not None and isinstance(payload.get("results"), list):
+        meta.update(libraries=1, answered=1)
     rows = []
     for item in payload.get("results") or []:
         if not isinstance(item, dict):
@@ -1227,7 +1283,19 @@ def search_one(
     # **绝不**因为条目里写了 local:true 就带本机管理令牌：那是中心/缓存里的外部数据（P1-6）。
     # 本机自己的库走的是 _local_get_json 的独立通道，地址由 .landoc-ready 决定。
     try:
-        payload = _get_json(url, timeout=timeout, headers=None)
+        try:
+            payload = _get_json(url, timeout=timeout, headers=None)
+        except (ConnectionError, urllib.error.URLError) as first:
+            # 只重试已中断的连接，不重复发出可能还在运行的耗时检索。
+            if not isinstance(getattr(first, "reason", first), ConnectionError):
+                raise
+            remaining = timeout - (time.perf_counter() - started)
+            if remaining < 0.75:
+                raise
+            time.sleep(0.1)
+            payload = _get_json(url, timeout=remaining - 0.1, headers=None)
+        if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+            raise ValueError("invalid results")
         elapsed = (time.perf_counter() - started) * 1000
         return {
             "lib": lib,
@@ -1247,7 +1315,9 @@ def search_one(
         return {
             "lib": lib,
             "ok": False,
-            "error": detail or f"HTTP {exc.code}",
+            "error": _clean(str(detail or f"HTTP {exc.code}"), 120),
+            "http_status": exc.code,
+            "error_type": _error_type(exc),
             "results": [],
             "elapsed_ms": round(elapsed, 1),
         }
@@ -1257,6 +1327,7 @@ def search_one(
             "lib": lib,
             "ok": False,
             "error": exc.__class__.__name__,
+            "error_type": _error_type(exc),
             "results": [],
             "elapsed_ms": round(elapsed, 1),
         }
@@ -1271,28 +1342,29 @@ def search_all(
     explicit_lib: bool = False,
 ) -> list[dict]:
     """并发查所有库。explicit_lib=True 表示用户点名只查这些库（会把 lib 参数带给服务端）。"""
-    online = [lib for lib in libraries if lib.get("online", True)]
+    online = [lib for lib in libraries if lib.get("online", True) and lib.get("health", "ok") == "ok"]
     if not online:
         return []
     book = book if book is not None else LatencyBook()
     out: list[dict] = []
+    deadline = time.monotonic() + 8.0
+
+    def query_target(lib, budget):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {"lib": lib, "ok": False, "error_type": "queue_timeout", "error": "总等待时间已用完", "results": []}
+        return search_one(lib, query, name, per_lib, min(remaining, budget), _lib_param(lib) if explicit_lib else "")
+
     with ThreadPoolExecutor(max_workers=min(WORKERS, len(online))) as pool:
         futures = [
-            pool.submit(
-                search_one,
-                lib,
-                query,
-                name,
-                per_lib,
-                book.timeout_for(lib.get("url", "")),
-                _lib_param(lib) if explicit_lib else "",
-            )
+            pool.submit(query_target, lib, book.timeout_for(lib.get("url", "")))
             for lib in online
         ]
         for future in as_completed(futures):
             item = future.result()
             out.append(item)
-            book.record(item["lib"].get("url", ""), float(item.get("elapsed_ms") or 0), item["ok"])
+            book.record(item["lib"].get("url", ""), float(item.get("elapsed_ms") or 0),
+                        item["ok"], item.get("error_type", "unknown"))
     book.save()
     return out
 
@@ -1531,14 +1603,22 @@ def print_libraries(libraries: list[dict], source: str) -> None:
         sum(len(_shared_lib_infos(lib)) for lib in online if _shared_lib_infos(lib))
         + sum(1 for lib in online if not _shared_lib_infos(lib))
     ) if multi else len(online)
-    print(f"在线 {display_online} / {display_total} 个库（名单来源：{source}）")
+    if "cache+health" in source:
+        print(f"缓存中共 {display_total} 个库（名单来源：{source}），逐项列出探活状态。")
+    else:
+        print(f"在线 {display_online} / {display_total} 个库（名单来源：{source}）")
     for lib in libraries:
         mark = "●" if lib.get("online", True) else "○"
         age = lib.get("age_seconds")
         if lib.get("online", True):
             age_text = f"，{int(age)} 秒前心跳" if isinstance(age, (int, float)) else ""
         else:
-            age_text = "，已离线"
+            age_text = "，心跳已过期"
+        if "health" in lib:
+            age_text = "，" + {"ok": "服务有响应", "auth": "查询身份未通过验证",
+                              "forbidden": "当前访问受限", "rate_limited": "请求频繁",
+                              "timeout": "探活超时，状态未知"}.get(lib["health"], "状态未知")
+            mark = "●" if lib["health"] == "ok" else "△"
         infos = _shared_lib_infos(lib)
         if len(infos) > 1:
             # 多库节点：主行给「共 N 个共享库 + 总篇数」，随后逐库缩进列出分库名与篇数
@@ -1559,14 +1639,25 @@ def print_libraries(libraries: list[dict], source: str) -> None:
 
 
 def print_results(query: str, merged: list[dict], found: list[dict], libraries: list[dict],
-                  group_self_first: bool = True) -> None:
-    online = [lib for lib in libraries if lib.get("online", True)]
-    responded = [item for item in found if item.get("ok")]
+                  group_self_first: bool = True, coverage=None) -> None:
+    coverage = coverage or {}
+    if coverage.get("complete"):
+        note = f"已查完本次选定的 {coverage['answered']} 个节点。"
+    else:
+        note = "本次未能确认所有来源的检索结果，资料可能不完整。"
+        errors = {it.get("error_type") for it in coverage.get("failures", [])}
+        if errors.intersection({"auth", "ambiguous"}):
+            note += "部分请求未通过身份验证，请用 whoami 核对查询身份。"
+        elif "forbidden" in errors:
+            note += "部分来源访问受限。"
+        elif "rate_limited" in errors:
+            note += "请求频繁，请稍后再试。"
+        elif errors.intersection({"timeout", "queue_timeout"}):
+            note += "部分来源未及时响应。"
     if not merged:
-        print(f"没有找到包含「{query}」的内容。")
-        if any(item.get("fallback") for item in responded):
-            print("（有库是短查询兜底命中的，可以再试更短的词。）")
-        print(f"在线 {len(responded)}/{len(online)} 个库返回结果。")
+        if coverage.get("complete"):
+            print(f"没有找到包含「{query}」的内容。")
+        print(note)
         return
 
     mine = [row for row in merged if row.get("is_self")]
@@ -1623,10 +1714,7 @@ def print_results(query: str, merged: list[dict], found: list[dict], libraries: 
     if not group_self_first and merged:
         print("（注意：group_self_first=false，结果按相关度混排，上面的分组只是标识）")
 
-    for item in found:
-        if not item.get("ok"):
-            print(f"  （{_clean(item['lib'].get('name', '?'), 40)} 未响应：{_clean(item.get('error') or '', 80)}）")
-    print(f"在线 {len(responded)}/{len(online)} 个库返回结果。")
+    print(note)
     print("只给片段和定位，不含原文。要某篇里的表格：")
     print("  python query.py tables --lib <库主人> --doc <doc_ref>")
     print("（自己本机的库也可以：python query.py tables --path \"<相对路径>\"）")
@@ -1774,15 +1862,13 @@ def _resolve_lib_targets(libs: list[dict], lib_filter: str) -> list[dict]:
 
 
 # ---------------------------------------------------------------- 通道选择
-def choose_channel(prefer: str = "auto") -> str:
+def choose_channel(prefer: str = "auto", identity=None) -> str:
     """返回 "local"（本机回环）或 "hub"（中心单跳代理）或 "legacy"（老直连）。
 
     判定顺序：
       1) 本机有 LanDocShare 在跑 → local（能查本机私有库，最全）。
       2) 中心认得出我（固定 IP / 有效凭据）→ hub（单跳代理，最省心、最不暴露同事地址）。
-      3) 中心认不出我，但旧的 /libraries 还能列出库 → legacy（老中心 / 兼容老客户端；
-         这次检索仍由各库按自己的规则（固定 IP / 设备签名）验身份）。
-      4) 中心认不出我，且旧名单也空 → 仍走 hub，把「去 bind」的引导明确打出来。
+      3) 中心不可达或旧版缺少身份接口 → legacy。明确拒绝不降级。
     """
     if prefer == "local":
         return "local" if local_available() else "legacy"
@@ -1791,23 +1877,16 @@ def choose_channel(prefer: str = "auto") -> str:
     if local_available():
         return "local"
     info = skill_whoami()
-    if info and info.get("ok"):
-        return "hub"
-    if info is None:
-        return "legacy"                     # 中心不可达 / 没有中心地址：老直连（含缓存+探活）
-    # 端点存在但没认出我：先看旧名单能不能列出库，能就退回兼容模式（老客户端体验不变）
-    try:
-        legacy_libs, _ = fetch_libraries(personal_name())
-    except Exception:  # noqa: BLE001
-        legacy_libs = []
-    if legacy_libs:
+    if identity is not None and info:
+        identity.update(info)
+    if info is None or info.get("_status") in (404, 405):
         return "legacy"
     return "hub"
 
 
 def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, per_lib: int,
                    lib_filter: str, channel: str, take: int = TAKE,
-                   group_self_first: bool = True, field: str = "all") -> tuple[list[dict], list[dict], str, list[dict]]:
+                   group_self_first: bool = True, field: str = "all", coverage=None, identity=None) -> tuple[list[dict], list[dict], str, list[dict]]:
     """统一检索入口。返回 (merged, found, source, libraries)。
 
     P3-1：take / group_self_first 由命令行 --take 与 config.json 注入（原来 take 被丢弃、
@@ -1820,6 +1899,9 @@ def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, 
     v1.3.2 #2：field=all|title（仅标题）。
     """
     name = personal_name()
+    if coverage is None:
+        coverage = {}
+    coverage.update(libraries=None, answered=None, failures=[])
     book = LatencyBook()
     found: list[dict] = []
     libraries: list[dict] = []
@@ -1839,7 +1921,7 @@ def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, 
         # 「只看自己有没有」不值得付这个隐私代价。带 --lib 时按 lib= 精准过滤本机库。
         if scope == "self" or (want_self and sub_dir):
             rows = _local_dir_search(query, sub_dir, ext=ext, strict=strict, limit=per_lib * 2,
-                                     lib=lib_filter, field=field)
+                                     lib=lib_filter, field=field, meta=coverage)
             found.append({"lib": {"name": local[0]["name"] if local else "本机", "local": True},
                           "ok": True, "error": "", "results": rows, "elapsed_ms": 0.0})
         elif want_self or want_others:
@@ -1851,6 +1933,10 @@ def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, 
             # 服务端没回 scopeApplied == "department" 时，这里按 local_libraries() 里的库范围信息
             # 直接跳过 LocalOnly 私有库的命中（本机库名就是 libName，命中行映射后 lib_name 会变成库主姓名，
             # 所以必须在映射前按 libName 判定）。
+            if payload.get("failure"):
+                coverage["failures"].append(payload["failure"])
+            elif isinstance(payload.get("results"), list):
+                _capture_coverage(coverage, payload)
             departmentFallbackExcluded = 0
             departmentFallbackWarn = ""
             private_lib_names: set[str] = set()
@@ -1930,8 +2016,16 @@ def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, 
         if scope == "self":
             print("本机未检测到 LanDocShare 桌面端，--scope self 无本机库可查", file=sys.stderr)
             return [], [], source, []
-        meta = skill_whoami() or {}
-        libs = hub_skill_libraries()
+        meta = identity if identity is not None else (skill_whoami() or {})
+        if meta.get("_status"):
+            status = meta["_status"]
+            coverage["failures"].append({"stage": "whoami", "http_status": status,
+                                         "error_type": {401: "auth", 403: "forbidden", 409: "ambiguous",
+                                                        429: "rate_limited"}.get(status, "http")})
+            return [], [], source, []
+        libs = hub_skill_libraries(coverage)
+        if not libs:
+            return [], [], source, []
         libraries = libs
         # v1.3.2 #5：服务中心登记的全部部门共享库；「我的」 vs 「同事」完全按服务端验真返回的
         # is_self 划分（旧中心不下发 is_self → 全部 false，即全部当同事库）。
@@ -1961,7 +2055,7 @@ def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, 
                 selector = str(targets[0].get("name") or "").strip()
         rows: list[dict] = []
         if targets:
-            rows = hub_skill_search(query, lib=selector, ext=ext, limit=per_lib, field=field)
+            rows = hub_skill_search(query, lib=selector, ext=ext, limit=per_lib, field=field, meta=coverage, exclude_self=scope == "others")
             if scope == "others":
                 # 服务端已按 is_self 标过；这里再兜一层，严格排除本人的库
                 rows = [r for r in rows if not r.get("is_self")]
@@ -1987,6 +2081,11 @@ def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, 
         print("本机未检测到 LanDocShare 桌面端，--scope self 无本机库可查", file=sys.stderr)
         return [], [], "none", []
     libs, source = fetch_libraries(name)
+    if not libs:
+        status = _registry_failure(source)
+        if status:
+            coverage["failures"].append(status)
+        return [], [], source, []
     libraries = libs
     if lib_filter:
         # P3-1：精确优先 + 模糊回退；跨人多候选 / 0 命中直接报错（不再默默全院泛搜）。
@@ -1994,22 +2093,49 @@ def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, 
         libraries = _resolve_lib_targets(_expand_named_libraries(libs), lib_filter)
     found = search_all(libraries, query, name=name, per_lib=per_lib, book=book,
                        explicit_lib=bool(lib_filter))
+    coverage.update(libraries=len(libraries), answered=sum(bool(it.get("ok")) for it in found))
+    for it in found:
+        if not it.get("ok"):
+            coverage["failures"].append({"stage": "peer", "lib": it["lib"].get("name"),
+                                         "error": it.get("error"), "http_status": it.get("http_status"),
+                                         "error_type": it.get("error_type", "unknown")})
+    for lib in libraries:
+        if not lib.get("online", True) or lib.get("health", "ok") != "ok":
+            coverage["failures"].append({"stage": "health", "lib": lib.get("name"),
+                                         "error_type": lib.get("health", "heartbeat_expired")})
     return merge(found, weights=load_config().get("weights") or {}, take=take, self_name=name,
                  self_priority=load_config().get("self_priority"), group_self_first=group_self_first), found, source, libraries
 
 
 # ---------------------------------------------------------------- 命令
+def _registry_failure(source):
+    if source == "none":
+        return {"stage": "libraries", "error_type": "unavailable"}
+    if source.startswith("registry-"):
+        code = int(source.split("-")[-1])
+        return {"stage": "libraries", "http_status": code,
+                "error_type": {401: "auth", 403: "forbidden", 429: "rate_limited"}.get(code, "http")}
+    return None
+
+
 def cmd_libs(args) -> int:
     name = personal_name()
-    channel = choose_channel()
+    identity = {}
+    channel = choose_channel(identity=identity)
+    meta = {"failures": []}
     if channel == "hub":
-        libraries = hub_skill_libraries()
+        name = identity.get("username", "")
+        libraries = hub_skill_libraries(meta)
         source = "hub-skill"
         if not libraries:
-            payload = skill_whoami() or {}
-            print(str(payload.get("error") or "中心没有返回任何库。"), file=sys.stderr)
+            print(_clean(identity.get("error") or ("未取得中心名单，请核对查询身份及服务状态。" if meta["failures"]
+                                                     else "中心没有返回任何库。")), file=sys.stderr)
     else:
         libraries, source = fetch_libraries(name)
+        status = _registry_failure(source)
+        if status:
+            meta["failures"].append(status)
+            print("未取得中心名单，暂时无法确认共享库状态。", file=sys.stderr)
         local = local_libraries()
         if local:
             libraries = merge_local_first(local, libraries)
@@ -2020,6 +2146,7 @@ def cmd_libs(args) -> int:
                 {
                     "source": source,
                     "viewer": name,
+                    "failures": meta["failures"],
                     "channel": channel,
                     "latest_version": _LATEST.get("version", ""),
                     "libraries": libraries,
@@ -2028,7 +2155,7 @@ def cmd_libs(args) -> int:
                 indent=2,
             )
         )
-    else:
+    elif libraries or not meta["failures"]:
         print_libraries(libraries, source)
     return 0 if libraries else 3
 
@@ -2042,7 +2169,8 @@ def cmd_search(args) -> int:
     scope = getattr(args, "scope", "all") or "all"
     field = getattr(args, "field", "all") or "all"
     sub_dir = (getattr(args, "dir", "") or "").strip()
-    channel = choose_channel()
+    identity = {}
+    channel = choose_channel(identity=identity)
     if sub_dir and scope in ("others", "department"):
         print("--dir 只能用于自己的库（--scope self）：同事库不开放目录结构。", file=sys.stderr)
         return 2
@@ -2064,17 +2192,23 @@ def cmd_search(args) -> int:
 
     # P3-1：--take / config.group_self_first 要真的影响检索与排序（原来 take 被丢弃、分组恒 True）
     group_self_first = bool(cfg.get("group_self_first", True))
+    coverage = {"libraries": None, "answered": None, "failures": []}
     try:
         merged, found, source, libraries = _collect_rows(
             query, scope, sub_dir, args.ext or "", bool(getattr(args, "strict", False)),
             args.per_lib, args.lib or "", channel,
-            take=args.take, group_self_first=group_self_first, field=field)
+            take=args.take, group_self_first=group_self_first, field=field, coverage=coverage, identity=identity)
     except ValueError as exc:
         # P3-1：--lib 解析失败（0 命中 / 跨人多候选）→ 明确报错退出，不默默泛搜
         print(str(exc), file=sys.stderr)
         return 2
     # P3-1：把命中行的 doc_ref→库 映射记进本机缓存，tables --doc 才能反查所属库
     remember_search_refs(merged)
+    total = coverage["libraries"]
+    complete = bool(total and coverage["answered"] == total and not coverage["failures"])
+    coverage["complete"] = complete
+    coverage["status"] = ("complete" if complete else "partial" if merged or coverage["answered"]
+                          else "failed" if coverage["failures"] else "unknown")
 
     if args.json:
         payload = {
@@ -2085,14 +2219,12 @@ def cmd_search(args) -> int:
             "scope": scope,
             "field": field,
             "dir": sub_dir,
-            "libraries": len(libraries),
-            "answered": sum(1 for item in found if item.get("ok")),
+            **coverage,
             "results": merged,
-            "failures": [{"lib": item["lib"].get("name"), "error": item.get("error")} for item in found if not item.get("ok")],
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if merged else 4
-    print_results(query, merged, found, libraries, group_self_first=group_self_first)
+    print_results(query, merged, found, libraries, group_self_first=group_self_first, coverage=coverage)
     return 0 if merged else 4
 
 
@@ -2835,32 +2967,39 @@ def cmd_whoami(args) -> int:
     path = data_dir() / "identity.txt"
     if args.set is not None:
         path.write_text(args.set.strip(), encoding="utf-8")
-        print(f"已记下：{args.set.strip() or '（空，将匿名查询）'} → {path}")
+        print(f"已记下：{args.set.strip() or '（已清空本地姓名）'} → {path}")
         return 0
     current = personal_name()
     # v3.3：首行对比中心最新版本（实时查一次），落后 / 不一致 / 查不到的原因都说清楚
     print(f"lan-lib-search Skill v{SKILL_VERSION}（{_skill_version_note()}）")
-    print(f"当前身份：{current or '（未登记，查询时匿名）'}")
+    print(f"本地填写姓名：{current or '未填写（身份以认证结果为准）'}")
     print(f"文件：{path}")
     node = local_node(with_secret=False)
-    if local_available():
+    local_ready = local_available()
+    if local_ready:
         # P1-5b：whoami 也按「探活 + pid 核对」口径汇报，就绪文件残留不再谎报「运行中」
         print(f"本机 LanDocShare：运行中（回环端口 {node['port'] if node else '?'}）→ 检索走本机通道，可查本机私有库")
     elif _local_installed():
-        print("本机 LanDocShare：已安装但未在运行 → 检索走中心单跳代理（--scope self 会硬报错）")
+        print("本机 LanDocShare：已安装但未在运行（--scope self 需要启动桌面端）")
     else:
-        print("本机 LanDocShare：未检测到 → 检索走中心单跳代理（或老直连）")
+        print("本机 LanDocShare：未检测到")
     token = load_skill_token()
     if token.get("token"):
         print(f"Skill 只读凭据：已保存（{token.get('username') or '未知姓名'}，保存于 {token.get('saved_at') or '未知时间'}）")
     else:
-        print("Skill 只读凭据：无（若是办公 Wi-Fi，请运行 bind --name <姓名> --code <6位激活码>）")
+        print("Skill 只读凭据：未保存（固定 IP 认证无需绑定）")
     info = skill_whoami()
+    channel = "本机联合检索" if local_ready else (
+        "兼容直连" if info is None or info.get("_status") in (404, 405)
+        else "中心代理" if info.get("ok") else "中心身份未通过，未切换直连")
+    print(f"检索通道：{channel}")
     if info:
         if info.get("ok"):
             print(f"中心认定身份：{info.get('username')}（{info.get('authMode')}）")
         else:
             print(f"中心认定身份：未识别 —— {_clean(info.get('error') or '', 160)}")
+    else:
+        print("中心认定身份：暂时无法确认")
     return 0
 
 

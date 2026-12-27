@@ -1109,7 +1109,7 @@ export const SearchWorkspace: React.FC<Props> = ({
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 text-xs text-slate-500 dark:border-zinc-800">
               <span className="flex flex-wrap items-center gap-2">
                 <span>
-                  已并发检索 <strong>{fedMeta.answered}</strong> / {fedMeta.queried} 个在线库 · 命中{' '}
+                  已应答 <strong>{fedMeta.answered}</strong> / {fedMeta.queried} 个节点 · 命中{' '}
                   <strong className="text-slate-900 dark:text-zinc-100">{fedHits.length}</strong> 篇文档 · 耗时{' '}
                   {fedMeta.elapsedMs} ms
                 </span>
@@ -1143,41 +1143,25 @@ export const SearchWorkspace: React.FC<Props> = ({
                 )}
               </span>
               {fedMeta.unreachable.length > 0 && (
-                <span className="text-amber-600">未响应：{fedMeta.unreachable.join('、')}</span>
+                <details className="text-amber-700 dark:text-amber-400">
+                  <summary className="cursor-pointer">部分来源未查全，结果可能不完整 · 查看详情</summary>
+                  <ul className="mt-1 break-words">{fedMeta.unreachable.map((item, i) => <li key={i}>{item}</li>)}</ul>
+                </details>
               )}
             </div>
           )}
 
           {fedMeta && fedHits.length === 0 && !fedLoading && (
             <div className="space-y-3 py-12 text-center text-sm text-slate-500">
-              {/* 区分「确实没命中」与「库没响应」：后者不能说成「没有匹配文档」 */}
-              {fedMeta.answered === 0 ? (
-                <>
-                  <p className="font-medium text-amber-600">
-                    已尝试检索 {fedMeta.queried} 个在线库，但全部未响应。
-                  </p>
-                  <p className="text-xs text-slate-400">
-                    这不代表没有匹配文档——可能是对方已关机、休眠或网络不通。请稍后重试。
-                  </p>
-                  {fedMeta.unreachable.length > 0 && (
-                    <p className="text-xs text-slate-400">未响应：{fedMeta.unreachable.join('、')}</p>
-                  )}
-                </>
-              ) : (
-                <>
-                  <p>
-                    {fedMeta.strictUsed
-                      ? '没有文档同时包含你输入的全部关键词。'
-                      : `已检索 ${fedMeta.answered} / ${fedMeta.queried} 个在线库，均未命中该词。建议调整关键词后再试。`}
-                  </p>
-                  {fedMeta.unreachable.length > 0 && (
-                    <p className="text-xs text-slate-400">
-                      另有 {fedMeta.unreachable.length} 个库未响应：{fedMeta.unreachable.join('、')}
-                    </p>
-                  )}
-                </>
-              )}
-              {fedMeta.strictUsed && (
+              <p>
+                {fedMeta.queried === 0 ? '当前范围没有可查询的节点。'
+                  : fedMeta.answered < fedMeta.queried
+                    ? fedMeta.answered === 0 ? '本次未取得有效检索结果，暂时无法确认是否有匹配资料。'
+                      : '已应答的来源没有匹配资料，其他来源尚未查全。'
+                    : fedMeta.strictUsed ? '没有文档同时包含你输入的全部关键词。'
+                      : '本次检索未找到匹配资料，请调整关键词后再试。'}
+              </p>
+              {fedMeta.strictUsed && fedMeta.answered > 0 && fedMeta.answered === fedMeta.queried && (
                 <button
                   type="button"
                   onClick={() => {

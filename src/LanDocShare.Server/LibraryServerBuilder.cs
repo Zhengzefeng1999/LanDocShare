@@ -117,7 +117,7 @@ public static class LibraryServerBuilder
 
             if (!rateLimiter.Allow(clientIp))
             {
-                RecordDenied(clientIp, "-", ctx.Request.Path, 429, host);
+                RecordDenied(clientIp, "-", ctx.Request.Path, 429, host, SearchRequestId(ctx), "rate_limited");
                 return (false, new AuthDecision(false, 429, "rate limit exceeded", "-", false, "Denied"), clientIp, query);
             }
 
@@ -191,7 +191,7 @@ public static class LibraryServerBuilder
             ctx.Items[readableLibrariesKey] = libraries;
 
             if (!decision.Allowed)
-                RecordDenied(clientIp, SanitizeDeniedName(decision.AuditName, claimedName), ctx.Request.Path, decision.HttpStatus, host);
+                RecordDenied(clientIp, SanitizeDeniedName(decision.AuditName, claimedName), ctx.Request.Path, decision.HttpStatus, host, SearchRequestId(ctx), decision.Reason);
 
             // v1.3.5：只有「放行 + 中心签名委托带了合法查询人 IP」才把审计/查看者 IP 换成真实查询人。
             // 上面所有安全判断（限流 / 鉴权 / 回环绕令牌 / 网段）用的全是真实 TCP clientIp，不受这个值影响；
@@ -417,7 +417,7 @@ public static class LibraryServerBuilder
 
             searchSw.Stop();
             double elapsedMs = Math.Round(searchSw.Elapsed.TotalMilliseconds, 1);
-            libs.FirstOrDefault().Index?.RecordAudit(ip, dec.AuditName, "/api/search", 200, queryText, dirFilter, combined.Count, anyFallback, libFilter, elapsedMs);
+            libs.FirstOrDefault().Index?.RecordAudit(ip, dec.AuditName, "/api/search", 200, queryText, dirFilter, combined.Count, anyFallback, libFilter, elapsedMs, requestId: SearchRequestId(ctx));
             return Results.Json(new
             {
                 query = queryText,
@@ -805,7 +805,8 @@ public static class LibraryServerBuilder
                 GetCurrentNode(ctx, dec.IsOwner), localForScope, dec.IsOwner, query, filter, extFilter, 10, 30, strictAnd, ctx.RequestAborted,
                 pathIsolation: !fullPaths, field: fieldMode, retryTargets: retryTargets, originalBroadcast: originalBroadcast,
                 // v1.3.4 #6：回传 scopeApplied——旧版 Skill 客户端据此判断本机端到底有没有真的按 department 过滤
-                departmentScope: departmentOnly);
+                departmentScope: departmentOnly, excludeSelf: scopeParam.Equals("others", StringComparison.OrdinalIgnoreCase));
+            if (dec.IsOwner) host.HubStore.Searches.Append(resp.Traces);
             // P1-7：非管理员（库主视角但不是管理员）→ 顶层 LibUrl 清空、LibKey 脱敏，
             // 并把 DuplicateSources 里非本机来源的 LibKey 一并脱敏（以前漏了这里，同事的内网 IP 会经联合检索响应泄露）
             if (dec.IsOwner && !host.IsCurrentUserAdmin || !fullPaths)
@@ -821,7 +822,7 @@ public static class LibraryServerBuilder
             string auditScope = suppressScope ? "" : (!string.IsNullOrWhiteSpace(libsParam) ? libsParam : ownersParam);
             allLocal.FirstOrDefault().Index?.RecordAudit(
                 ip, dec.AuditName, "/api/v2/federated/search", 200, query, "", resp.Results.Count, fallback: false,
-                scope: auditScope, elapsedMs: Math.Round(sw.Elapsed.TotalMilliseconds, 1));
+                scope: auditScope, elapsedMs: Math.Round(sw.Elapsed.TotalMilliseconds, 1), requestId: resp.RequestId);
             return Results.Json(resp);
         });
 
@@ -1003,11 +1004,16 @@ public static class LibraryServerBuilder
         return DeniedAuditBuckets.Count < MaxDeniedAuditBuckets;
     }
 
-    private static void RecordDenied(string ip, string name, string path, int status, LanDocRuntimeHost host)
+    private static string? SearchRequestId(HttpContext ctx) =>
+        ctx.Request.Path == "/api/search" && Guid.TryParseExact(ctx.Request.Headers[PeerSearchAttempt.Header].ToString(), "N", out var id)
+            ? id.ToString("N") : null;
+
+    private static void RecordDenied(string ip, string name, string path, int status, LanDocRuntimeHost host,
+        string? requestId, string reason)
     {
         var (write, count) = AcquireDeniedAuditSlot(ip);
         if (!write) return;
-        host.Coordinator.GetPrimaryOrById()?.RecordAudit(ip, name, path, status, count: count);
+        host.Coordinator.GetPrimaryOrById()?.RecordAudit(ip, name, path, status, count: count, requestId: requestId, errorReason: PeerSearchAttempt.ReasonCode(reason));
     }
 
     /// <summary>
@@ -3174,6 +3180,26 @@ public static class LibraryServerBuilder
                 (namesToRemove.Count > 1 || string.IsNullOrEmpty(singleIp) || x.Ip.Equals(singleIp, StringComparison.OrdinalIgnoreCase)));
             host.SaveConfig();
             return Results.Json(new { ok = true, removed, total = host.Config.AddressBook.Count });
+        });
+
+        app.MapGet("/api/v2/admin/search-health", async (HttpContext ctx) =>
+        {
+            if (!isAdmin(ctx) || !host.IsCurrentUserAdmin)
+                return Results.Json(new { error = "forbidden" }, statusCode: 403);
+            var online = new Dictionary<string, string>();
+            if (host.Config.EnableHubServer)
+            {
+                foreach (var entry in host.HubStore.GetOnlineLibraryEntries(1000))
+                    online[PeerAuthService.MakePublicLibKey(entry.Key)] = entry.Name;
+            }
+            else
+            {
+                var peers = await host.Federation.GetAccessibleLibrariesAsync(false, ctx.RequestAborted);
+                foreach (var peer in peers.Where(p => !p.IsSelf && p.Online))
+                    online[PeerAuthService.MakePublicLibKey(peer.Key)] = peer.OwnerName;
+            }
+            ctx.Response.Headers.CacheControl = "no-store";
+            return Results.Json(host.HubStore.Searches.Summarize(online));
         });
 
         app.MapGet("/api/v2/admin/audit", (HttpContext ctx) =>

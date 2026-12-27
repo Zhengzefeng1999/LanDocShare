@@ -277,10 +277,10 @@ class ChannelSelectionTests(_TempHome):
         with mock.patch.object(q, "skill_whoami", lambda: {"ok": True, "authMode": "StaticIp"}):
             self.assertEqual("hub", q.choose_channel())
 
-    def test_legacy_when_old_hub_lists_libraries_but_rejects_whoami(self):
+    def test_explicit_auth_rejection_never_falls_back_to_legacy(self):
         with mock.patch.object(q, "skill_whoami", lambda: {"ok": False, "_status": 401}), \
                 mock.patch.object(q, "fetch_libraries", lambda name="": ([{"name": "李四", "url": "http://10.0.0.11:8766/"}], "registry")):
-            self.assertEqual("legacy", q.choose_channel())
+            self.assertEqual("hub", q.choose_channel())
 
     def test_hub_channel_when_nobody_recognises_me_and_no_legacy_libraries(self):
         with mock.patch.object(q, "skill_whoami", lambda: {"ok": False, "_status": 401}), \
@@ -350,7 +350,7 @@ class ParserTests(unittest.TestCase):
         self.assertEqual("123456", args.code)
 
     def test_dir_with_others_scope_is_rejected(self):
-        with mock.patch.object(q, "choose_channel", lambda prefer="auto": "local"), \
+        with mock.patch.object(q, "choose_channel", lambda prefer="auto", **kwargs: "local"), \
                 mock.patch("sys.stderr", io.StringIO()):
             code = q.cmd_search(q.build_parser().parse_args(["search", "x", "--scope", "others", "--dir", "a"]))
         self.assertEqual(2, code)

@@ -101,7 +101,13 @@ public sealed record FederatedSearchResponse(
     /// v1.3.4 #6：本次检索的「部门范围」是否真的生效（"department" / "all"）。
     /// 旧版本机桌面端会忽略 scope 参数，客户端据此判断要不要自己兜底过滤本机私库命中。
     /// </summary>
-    string ScopeApplied = "all");
+    string ScopeApplied = "all",
+    string? RequestId = null,
+    IReadOnlyList<SearchFailure>? Failures = null)
+{
+    [JsonIgnore]
+    public IReadOnlyList<SearchTrace> Traces { get; init; } = [];
+}
 
 /// <summary>v1.3.2 #11：一轮联合检索里超时的目标库，供「仅补查超时库」使用。</summary>
 public sealed record FederatedTimedOutTarget(string OwnerName, string LibName, string LibKey);
@@ -124,7 +130,7 @@ public sealed class LatencyBook
     public const double MinMs = 600;
     /// <summary>健康库（有历史成功记录）的下限：实测值的 3 倍，但不低于 2000 ms。</summary>
     public const double HealthyFloorMs = 2000;
-    private const double ResetAfterSeconds = 600;
+    private const double ResetAfterSeconds = 120;
 
     /// <summary>
     /// 1.2.27 起「超时」和「连不上」分开对待（现网踩到的坑：一个稳定要 0.9 s 的库一次超时后预算被减半到 0.6 s，
@@ -145,10 +151,12 @@ public sealed class LatencyBook
                 return entry.EwmaMs > 0
                     ? TimeSpan.FromMilliseconds(Math.Clamp(entry.EwmaMs * 3.0, HealthyFloorMs, MaxMs))
                     : TimeSpan.FromMilliseconds(InitialMs);
-            if (entry.ConnectFails > 0)
+            if (entry.ConnectFails >= 2)
                 return TimeSpan.FromMilliseconds(Math.Max(MinMs, InitialMs / Math.Pow(2, entry.ConnectFails)));
+            if (entry.ConnectFails == 1)
+                return TimeSpan.FromMilliseconds(Math.Clamp(entry.EwmaMs * 3, InitialMs, MaxMs));
             if (entry.Timeouts > 0)
-                return TimeSpan.FromMilliseconds(Math.Min(MaxMs, InitialMs * Math.Pow(1.25, entry.Timeouts)));
+                return TimeSpan.FromMilliseconds(Math.Min(MaxMs, Math.Max(InitialMs, entry.EwmaMs * 3) * Math.Pow(1.25, entry.Timeouts)));
         }
 
         return TimeSpan.FromMilliseconds(InitialMs);
@@ -1267,7 +1275,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
         string field = LibraryIndex.SearchFieldAll,          // v1.3.2 #2：all | title
         IReadOnlyCollection<string>? retryTargets = null,    // v1.3.2 #11：「仅补查超时库」的目标
         bool originalBroadcast = false,                      // v1.3.2 #11：原查询是泛搜 → 补查也不得按点名记审计
-        bool departmentScope = false)                        // v1.3.4 #6：scope=department 是否生效（回传 scopeApplied）
+        bool departmentScope = false, bool excludeSelf = false)
     {
         var sw = Stopwatch.StartNew();
         var fieldMode = LibraryIndex.NormalizeSearchField(field);
@@ -1308,7 +1316,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
             ? readableLibraries
             : readableLibraries.Where(l => filters.Contains(l.Profile.Id) || filters.Contains(l.Profile.Name)).ToList();
         // 补查轮只重查超时到的远端库，不重跑本机库（本机结果首轮已经拿到了）。
-        if (isRetry) localLibraries = [];
+        if (isRetry || excludeSelf) localLibraries = [];
         if (localLibraries.Count > 0)
         {
             var showPrefix = readableLibraries.Count > 1;
@@ -1333,6 +1341,11 @@ public sealed class DiscoveryAndFederationService : IDisposable
         var parsedTerms = LibraryIndex.ParseSearchQuery(query);
         // 复审 E-6(d)：整体预算封顶。一个「活着但慢」的库能把单库超时拉到 2.2s，Parallel.ForEachAsync 又要等全部目标，
         // 每次联合检索都被拖慢；超过总预算的目标直接按「未响应」处理，先返回已到结果。
+        var requestId = Guid.NewGuid().ToString("N");
+        var traces = new ConcurrentBag<SearchTrace>();
+        var queueClock = Stopwatch.StartNew();
+        PeerSearchAttempt NewAttempt(DiscoveredLibraryDto lib) => new(requestId, "desktop",
+            PeerAuthService.MakePublicLibKey(lib.Key), (int)queueClock.ElapsedMilliseconds);
         using var overallCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         overallCts.CancelAfter(overallBudget ?? OverallSearchBudget);
         // 总预算到点时 Parallel.ForEachAsync 自己会抛 OperationCanceledException——此前没人接，
@@ -1340,11 +1353,21 @@ public sealed class DiscoveryAndFederationService : IDisposable
         // FanOutWithinBudgetAsync：预算到点不再抛，没轮到的目标交给 skipped 记一条原因。
         await FanOutWithinBudgetAsync(targets, overallCts.Token, ct,
             message => NoteRemoteError(message),
-            lib => bag.Add((lib, false, false, "总时间预算用完，本次未查询", [])),
+            lib =>
+            {
+                traces.Add(NewAttempt(lib).Finish("queue_timeout"));
+                bag.Add((lib, false, false, "总时间预算用完，本次未查询", []));
+            },
             async (lib, token) =>
             {
                 var itemSw = Stopwatch.StartNew();
-                if (!TryGetRemoteOrigin(lib.Url, out var origin)) return;
+                var attempt = NewAttempt(lib);
+                if (!TryGetRemoteOrigin(lib.Url, out var origin))
+                {
+                    traces.Add(attempt.Finish("invalid_target"));
+                    bag.Add((lib, false, false, "地址不可用", []));
+                    return;
+                }
                 var strictParam = strictAnd ? "&strict=1" : "";
                 // v1.3.1 P1-9b：工作台显式点名（filters 非空，如只选了某同事或某库）时，
                 // 向目标库 /api/search 传 &lib=<目标库能解析的选择器>（库主姓名；lib_key 目标库无法反解），
@@ -1358,21 +1381,22 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 var pathAndQuery = $"/api/search?q={Uri.EscapeDataString(query)}&limit={perLibLimit}&name={Uri.EscapeDataString(cfg.OwnerName ?? "")}&ext={Uri.EscapeDataString(extFilter ?? "")}{strictParam}{fieldParam}" +
                                    (libSelectorParam.Length == 0 ? "" : $"&lib={Uri.EscapeDataString(libSelectorParam)}");
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                timeoutCts.CancelAfter(_latency.GetTimeoutFor(lib.Url));
+                var timeLimit = _latency.GetTimeoutFor(lib.Url);
+                timeoutCts.CancelAfter(timeLimit);
 
                 try
                 {
                     // 对端版本 ≥ 1.2.26 用 v2 签名（绑定目标主机，搬到别的库验不过）；老对端只认旧格式
-                    using var req = CreateRemoteReadRequest(origin, pathAndQuery, cfg.OwnerName, PeerSupportsV2Signature(lib.Version));
-
-                    // 打的是同事个人的库，不是中心 → 用不带中心指纹的客户端
-                    using var resp = await GetPeerHttp().SendAsync(req, timeoutCts.Token);
+                    var remaining = (overallBudget ?? OverallSearchBudget) - queueClock.Elapsed;
+                    using var resp = await attempt.SendAsync(GetPeerHttp(),
+                        () => CreateRemoteReadRequest(origin, pathAndQuery, cfg.OwnerName, PeerSupportsV2Signature(lib.Version)),
+                        remaining < timeLimit ? remaining : timeLimit, timeoutCts.Token, !isRetry);
                     var body = await resp.Content.ReadAsStringAsync(timeoutCts.Token);
                     itemSw.Stop();
 
                     if (!resp.IsSuccessStatusCode)
                     {
-                        _latency.Record(lib.Url, itemSw.Elapsed.TotalMilliseconds, ok: true);
+                        traces.Add(attempt.Finish(PeerSearchAttempt.Classify((int)resp.StatusCode)));
                         // 复审 E-6(a) 保留：不回显具体状态码（端口探测 oracle）；但 1.2.27 起给出粗粒度原因——
                         // 1.2.26 把所有失败都写成「未响应」，现网排查时谁也说不清是超时还是被拒。
                         bag.Add((lib, false, false, DescribeRemoteFailure(resp.StatusCode, null), []));
@@ -1380,12 +1404,15 @@ public sealed class DiscoveryAndFederationService : IDisposable
                         return;
                     }
 
-                    _latency.Record(lib.Url, itemSw.Elapsed.TotalMilliseconds, ok: true);
                     using var doc = JsonDocument.Parse(body);
+                    if (!doc.RootElement.TryGetProperty("results", out var resultsArray) || resultsArray.ValueKind != JsonValueKind.Array)
+                        throw new JsonException("Invalid results");
                     bool remoteFallback = doc.RootElement.TryGetProperty("fallback", out var fbP) && fbP.ValueKind == JsonValueKind.True;
                     if (strictAnd && remoteFallback)
                     {
                         // 兼容旧版节点（未支持 strict=1）：若旧版自行降级 OR 且精确多词未同时出现则过滤掉，保持严格精确体验
+                        traces.Add(attempt.Finish("", 0));
+                        _latency.Record(lib.Url, itemSw.Elapsed.TotalMilliseconds, ok: true);
                         bag.Add((lib, true, false, "", []));
                         return;
                     }
@@ -1461,6 +1488,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
                                 DocRef: docRef));
                         }
                     }
+                    traces.Add(attempt.Finish("", list.Count));
+                    _latency.Record(lib.Url, itemSw.Elapsed.TotalMilliseconds, ok: true);
                     bag.Add((lib, true, remoteFallback, "", list));
                 }
                 catch (Exception ex)
@@ -1471,6 +1500,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
                     // 是总预算先到点，不是这个库自己慢：不算它超时（否则下次给它的预算会被压小），原因也照实写
                     if (ex is OperationCanceledException && overallCts.IsCancellationRequested && !ct.IsCancellationRequested)
                     {
+                        traces.Add(attempt.Finish("timeout"));
                         bag.Add((lib, false, false, "总时间预算用完，未等到结果", []));
                         return;
                     }
@@ -1482,7 +1512,10 @@ public sealed class DiscoveryAndFederationService : IDisposable
                                       !overallCts.IsCancellationRequested &&
                                       !ct.IsCancellationRequested;
                     bool connectFailed = ex is HttpRequestException;
-                    _latency.Record(lib.Url, itemSw.Elapsed.TotalMilliseconds, ok: false, connectFailed);
+                    traces.Add(attempt.Finish(ex is OperationCanceledException ? "timeout" :
+                        connectFailed ? "connection" : "invalid_response"));
+                    if (connectFailed || ownTimeout)
+                        _latency.Record(lib.Url, itemSw.Elapsed.TotalMilliseconds, ok: false, connectFailed);
                     bag.Add((lib, false, false,
                         ownTimeout ? "响应超时" : DescribeRemoteFailure(null, ex), []));
                     NoteRemoteError($"search {lib.OwnerName} {lib.Url} → {(ownTimeout ? "own-timeout" : ex is OperationCanceledException ? "cancel(other)" : ex.GetType().Name + ": " + ex.Message)}");
@@ -1576,7 +1609,9 @@ public sealed class DiscoveryAndFederationService : IDisposable
             titleUnsupported,
             timedOut,
             answeredKeys,
-            departmentScope ? "department" : "all");
+            departmentScope ? "department" : "all",
+            requestId, traces.Select(t => t.Failure).OfType<SearchFailure>().ToList())
+        { Traces = traces.ToArray() };
     }
 
     /// <summary>
@@ -1645,8 +1680,9 @@ public sealed class DiscoveryAndFederationService : IDisposable
     {
         if (status is not null)
         {
-            if (status is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
-                return "拒绝访问（对方库不认这台机器）";
+            if (status == HttpStatusCode.Unauthorized) return "拒绝访问（查询身份验证未通过）";
+            if (status == HttpStatusCode.Forbidden) return "拒绝访问（权限不足）";
+            if (status == HttpStatusCode.TooManyRequests) return "请求频繁";
             return "对方报错";
         }
         if (ex is OperationCanceledException) return "响应超时";

@@ -31,8 +31,8 @@ if ($WithFlavor) {
 # ---- 版本号：三处必须一致（脚本字面量 / Directory.Build.props / AppConstants.Version）----
 # 踩过的坑（2026-11-29）：改完代码忘了升版本号，中心发布的版本号与已装机器相同，
 # 结果「已装机器永远看不到更新」，只能手工换包。这里硬拦：同一版本号不允许重新打包。
-$newVersion = "1.3.7"
-$manifestVersion = "1.3.7"
+$newVersion = "1.3.8"
+$manifestVersion = "1.3.8"
 if ($manifestVersion -ne $newVersion) { throw "脚本内部版本号不一致：`$newVersion=$newVersion，清单 version=$manifestVersion" }
 $propsText = Get-Content -LiteralPath (Join-Path $root "Directory.Build.props") -Raw
 $mProps = [regex]::Match($propsText, '<VersionPrefix>\s*([0-9]+\.[0-9]+\.[0-9]+)\s*</VersionPrefix>')
@@ -232,12 +232,10 @@ if ($NotesFile -and (Test-Path $NotesFile)) {
     # 面向普通用户的更新说明：只写「这次改了什么、要不要动」，历史流水在 CHANGELOG.md
     # （发版时必须随版本一起改：这段会签进 latest.json，客户端更新提示里显示的就是它）
     $notes = @(
-        "新增：同一个人开了多座「部门共享」知识库时，「部门已开放共享的知识库」明细里按库展开——主行是同事汇总（共 N 库、总篇数），下面是每座库的名字和各自的篇数，可点箭头收起",
-        "新增：登记中心与各客户端现在会互相交换「每座共享库各有多少篇」，所以别人看到的也是真实分库篇数；还没升级的同事那边这一步先显示「待升级显示」，主行总数照旧正确",
-        "改进：「共享贡献图表」多了两个维度（按个人 / 按专业所 / 按知识库）与三种呈现（条形排行 / 环形占比 / 柱状对比），原先的线性/对数切换已去掉，条形统一按真实比例",
-        "改进：顶部「当前在线库数」按真实共享库计数了（本机两座部门共享库就显示 2，不再按人算成 1）",
-        "改进：AI 检索技能包（v3.4）可以按分库看篇数、点名查某一座具体的库；`python scripts/query.py libs` 多库节点会逐库缩进列出",
-        "这一版只改了展示与共享公告，索引结构、检索行为、库设置都没有变化；正常升级即可，不需要重新扫描，也不需要重新设置任何库"
+        "检索会区分未查全和没有匹配资料。身份验证失败、访问受限和超时会分别提示。",
+        "改善慢节点的等待策略，对部分临时连接故障最多自动补查一次。",
+        "管理员可在共享管理中查看近七天检索健康统计。无需重新建库。",
+        "如使用 AI 检索，请同步更新 lan-lib-search 至 v3.5，在技能目录运行 python scripts/query.py selfupdate。"
     )
 }
 $manifestTable = @{

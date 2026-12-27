@@ -3203,7 +3203,8 @@ public sealed class LibraryIndex : IDisposable
     // ---------------- 审计日志与资料缺口统计 ----------------
 
     /// <param name="elapsedMs">v1.3.2 #11：单次请求耗时（毫秒，&lt;0 表示未测）。仅落审计供排查“哪个库慢”，不影响业务语义。</param>
-    public void RecordAudit(string ip, string name, string api, int status, string query = "", string dir = "", int count = 0, bool fallback = false, string scope = "", double elapsedMs = -1)
+    public void RecordAudit(string ip, string name, string api, int status, string query = "", string dir = "", int count = 0, bool fallback = false, string scope = "", double elapsedMs = -1,
+        string? requestId = null, string? errorReason = null)
     {
         var now = DateTime.Now;
         var ts = now.ToString("yyyy-MM-dd HH:mm:ss");
@@ -3227,6 +3228,8 @@ public sealed class LibraryIndex : IDisposable
             }
             if (!string.IsNullOrEmpty(scope))
                 payload["scope"] = scope;
+            if (!string.IsNullOrEmpty(requestId)) payload["request_id"] = requestId;
+            if (!string.IsNullOrEmpty(errorReason)) payload["error_reason"] = errorReason;
             if (elapsedMs >= 0)
                 payload["elapsed_ms"] = Math.Round(elapsedMs, 1);
             var line = JsonSerializer.Serialize(payload) + "\n";

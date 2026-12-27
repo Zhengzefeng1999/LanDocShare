@@ -66,6 +66,7 @@ public sealed class RegistryHubStore
     private readonly string _usersFile;
     private readonly string _rosterMetaFile;
     private readonly string _auditFile;
+    internal SearchJournal Searches { get; }
     private readonly NodeIdentityStore _identity;
     /// <summary>本机配置（可选）：v2 签名目标核对需要知道本机对外域名（RegistryUrl）。</summary>
     private readonly Func<WorkspaceConfig>? _getConfig;
@@ -146,6 +147,7 @@ public sealed class RegistryHubStore
     {
         _getConfig = getConfig;
         _stateDir = stateDir;
+        Searches = new SearchJournal(Path.Combine(stateDir, "search-diagnostics"));
         Directory.CreateDirectory(_stateDir);
         _registryFile = Path.Combine(_stateDir, "registry.json");
         _rosterFile = Path.Combine(_stateDir, "roster.csv");
@@ -3264,6 +3266,12 @@ public static class RegistryHubServerHost
 
         (bool Ok, string Name, string Dept, string Mode, string IdentityKey, IResult? Fail) ResolveSkillIdentity(HttpContext ctx, string ip)
         {
+            void LogDenied(int status, string cause)
+            {
+                var stage = ctx.Request.Path.Value?.Split('/').Last();
+                store.Audit("skill.identity", "", "", "", "rejected",
+                    $"stage={stage} status={status} reason={cause}");
+            }
             var headerToken = ctx.Request.Headers["X-LanDoc-Skill-Token"].ToString().Trim();
             if (headerToken.Length > 0)
             {
@@ -3273,6 +3281,7 @@ public static class RegistryHubServerHost
                     // P2-2：身份限流的桶键用令牌哈希（绝不拿原始令牌当 key 落在内存字典里）
                     return (true, tokUser, SkillDeptOf(tokDept), "SkillToken", "skill:" + NodeIdentityStore.Sha256Hex(headerToken), null);
                 }
+                LogDenied(401, "credential_invalid");
                 return (false, "", "", "", "", Results.Json(new
                 {
                     ok = false,
@@ -3284,6 +3293,8 @@ public static class RegistryHubServerHost
             var byIp = store.ResolveMemberByStaticIp(ip);
             if (byIp.Ok) return (true, byIp.Username, SkillDeptOf(byIp.Department), "StaticIp", "user:" + byIp.Username.Trim().ToLowerInvariant(), null);
             if (byIp.Ambiguous)
+            {
+                LogDenied(409, "ambiguous");
                 return (false, "", "", "", "", Results.Json(new
                 {
                     ok = false,
@@ -3291,7 +3302,8 @@ public static class RegistryHubServerHost
                     candidates = byIp.Candidates,
                     error = "当前办公 IP 同时命中多个院内账号，请用 6 位激活码绑定：python query.py bind --name <你的姓名> --code <6位激活码>"
                 }, statusCode: 409));
-
+            }
+            LogDenied(401, "source_unrecognized");
             return (false, "", "", "", "", Results.Json(new
             {
                 ok = false,
@@ -3410,6 +3422,8 @@ public static class RegistryHubServerHost
             bool titleOnly = fieldParam == "title";
 
             var entries = store.GetOnlineLibraryEntries();
+            if (q["excludeSelf"] == "1")
+                entries.RemoveAll(e => e.Name.Equals(id.Name, StringComparison.OrdinalIgnoreCase));
             if (libSelector.Length > 0)
             {
                 // v1.3.7：除了库主姓名 / 单库名 / lib_key，还能点名分库（shared_libraries 里的库名或 id）
@@ -3419,36 +3433,50 @@ public static class RegistryHubServerHost
             var results = new List<object>();
             var unreachable = new List<string>();
             int answered = 0;
+            var requestId = Guid.NewGuid().ToString("N");
+            var budget = TimeSpan.FromSeconds(8);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
-            cts.CancelAfter(TimeSpan.FromSeconds(5));
-            var gate = new SemaphoreSlim(8, 8);
-            var tasks = entries.Select(async (RegisteredLibraryEntry e) =>
+            cts.CancelAfter(budget);
+            using var gate = new SemaphoreSlim(8, 8);
+            async Task<(RegisteredLibraryEntry Entry, List<Dictionary<string, object>>? Hits, SearchTrace Trace)> QueryPeer(RegisteredLibraryEntry e)
             {
-                try
+                var key = PeerAuthService.MakePublicLibKey(e.Key);
+                try { await gate.WaitAsync(cts.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (!ctx.RequestAborted.IsCancellationRequested)
                 {
-                    await gate.WaitAsync(cts.Token).ConfigureAwait(false);
+                    return (e, null, new PeerSearchAttempt(requestId, "hub", key, (int)clock.ElapsedMilliseconds).Finish("queue_timeout"));
                 }
-                catch (OperationCanceledException)
-                {
-                    return ((RegisteredLibraryEntry?)null, (List<Dictionary<string, object>>?)null);
-                }
+                var attempt = new PeerSearchAttempt(requestId, "hub", key, (int)clock.ElapsedMilliseconds);
                 try
                 {
                     var hits = await ProxyPeerSearchAsync(store, e, query, extFilter, limit, cts.Token,
-                        libSelector.Length > 0 ? libSelector : null, id.Name, id.Name,
-                        titleOnly ? "title" : "", onBehalfIp: ip).ConfigureAwait(false);
-                    return ((RegisteredLibraryEntry?)e, hits);
+                        attempt, budget - clock.Elapsed, libSelector.Length > 0 ? libSelector : null,
+                        id.Name, id.Name, titleOnly ? "title" : "", onBehalfIp: ip).ConfigureAwait(false);
+                    return (e, hits, attempt.Finish(hits == null ? "invalid_response" : "", hits?.Count ?? 0));
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (!ctx.RequestAborted.IsCancellationRequested)
                 {
-                    return ((RegisteredLibraryEntry?)e, (List<Dictionary<string, object>>?)null);
+                    return (e, null, attempt.Finish("timeout"));
+                }
+                catch (HttpRequestException ex)
+                {
+                    return (e, null, attempt.Finish(ex.StatusCode is { } status
+                        ? PeerSearchAttempt.Classify((int)status) : "connection"));
+                }
+                catch (Exception ex) when (ex is JsonException or UriFormatException or InvalidOperationException or IOException)
+                {
+                    return (e, null, attempt.Finish("invalid_response"));
                 }
                 finally { gate.Release(); }
-            }).ToList();
-            var gathered = await Task.WhenAll(tasks).ConfigureAwait(false);
-            foreach (var (hitEntry, hits) in gathered)
+            }
+
+            var gathered = await Task.WhenAll(entries.Select(QueryPeer)).ConfigureAwait(false);
+            ctx.RequestAborted.ThrowIfCancellationRequested();
+            store.Searches.Append(gathered.Select(x => x.Trace));
+            var failures = gathered.Select(x => x.Trace.Failure).OfType<SearchFailure>().ToArray();
+            foreach (var (hitEntry, hits, _) in gathered)
             {
-                if (hitEntry is null) continue;
                 if (hits is null) { unreachable.Add(hitEntry.Name); continue; }
                 answered++;
                 results.AddRange(hits);
@@ -3460,13 +3488,14 @@ public static class RegistryHubServerHost
                 ? $"q_len={query.Length} lib={libSelector} libs={entries.Count} answered={answered} hits={results.Count}"
                 : $"q_len={query.Length} q_terms={query.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length} " +
                   $"libs={entries.Count} answered={answered} hits={results.Count}";
-            store.Audit("skill.search", ip, id.Name, "", "ok", auditDetail);
+            store.Audit("skill.search", ip, id.Name, "", "ok", $"request_id={requestId} {auditDetail}");
             return Results.Json(new
             {
                 ok = true,
                 username = id.Name,
                 authMode = id.Mode,
                 query,
+                requestId, failures,
                 librariesQueried = entries.Count,
                 librariesAnswered = answered,
                 unreachable,
@@ -3649,8 +3678,9 @@ public static class RegistryHubServerHost
         MaxConnectionsPerServer = 16
     })
     {
-        // 总超时只是兑底；单次请求的真实超时由各自的 linked CTS 控制（搜索 5s / 取表 4s）。
-        Timeout = TimeSpan.FromSeconds(10)
+        // 总超时只是兑底；单次请求的真实超时由各自的 linked CTS 控制（搜索 8s / 取表 4s）。
+        Timeout = TimeSpan.FromSeconds(10),
+        MaxResponseContentBufferSize = MaxPeerResponseBytes
     };
 
     /// <summary>
@@ -3712,7 +3742,7 @@ public static class RegistryHubServerHost
     private static async Task<List<Dictionary<string, object>>?> ProxyPeerSearchAsync(
         RegistryHubStore store, RegisteredLibraryEntry entry,
         string query, string extFilter, int limit, CancellationToken ct,
-        string? libSelector = null, string? onBehalfUser = null, string? verifiedSelfName = null,
+        PeerSearchAttempt attempt, TimeSpan remaining, string? libSelector = null, string? onBehalfUser = null, string? verifiedSelfName = null,
         string field = "", string? onBehalfIp = null)
     {
         if (!RegistryHubStore.SkillVisibleLibrary(entry)) return null;
@@ -3729,9 +3759,9 @@ public static class RegistryHubServerHost
                            (string.IsNullOrWhiteSpace(extFilter) ? "" : $"&ext={Uri.EscapeDataString(extFilter)}") +
                            (libParam.Length == 0 ? "" : $"&lib={Uri.EscapeDataString(libParam)}") +
                            (wantTitle ? "&field=title" : "");
-        try
+        HttpRequestMessage CreateRequest()
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, pathAndQuery));
+            var req = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, pathAndQuery));
             var target = $"{baseUri.Host}:{baseUri.Port}".ToLowerInvariant();
             var signed = store.Identity.SignOutboundHeaders("GET", pathAndQuery, store.SelfOwnerName, target, null);
             foreach (var (hk, hv) in signed)
@@ -3740,61 +3770,57 @@ public static class RegistryHubServerHost
             // v1.3.5：同时带上真实查询人 IP（只用于目标库的访问流水，不参与任何安全判定）
             if (!string.IsNullOrWhiteSpace(onBehalfUser))
                 AddHubDelegationHeaders(store, req, signed, onBehalfUser, onBehalfIp);
-            using var resp = await PeerProxyHttp.SendAsync(req, ct).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode) return null;
-            // P2-2：响应体 2 MB 上限（流式截断检测）；超限返回 null → 该库记入 unreachable
-            var body = await ReadPeerBodyAsync(resp.Content, ct).ConfigureAwait(false);
-            if (body is null) return null;
-            using var doc = JsonDocument.Parse(body);
-            var outRows = new List<Dictionary<string, object>>();
-            // v1.3.4 #6：老对端（未声明 title_mode_supported）会按全文返回 → 中心按标题二次过滤，
-            // 只看 title（与库端口径一致：include 词全中、exclude 词全不出现）。
-            bool peerTitleSupported = !wantTitle
-                || (doc.RootElement.TryGetProperty("title_mode_supported", out var tms) && tms.ValueKind == JsonValueKind.True);
-            var titleTerms = wantTitle && !peerTitleSupported ? LanDocShare.Core.Storage.LibraryIndex.ParseSearchQuery(query) : null;
-            if (!doc.RootElement.TryGetProperty("results", out var arr) || arr.ValueKind != JsonValueKind.Array) return outRows;
-            foreach (var row in arr.EnumerateArray())
-            {
-                if (row.ValueKind != JsonValueKind.Object) continue;
-                if (titleTerms is not null && !LanDocShare.Core.Discovery.DiscoveryAndFederationService.TitleSatisfiesQuery(ReadStringProp(row, "title"), titleTerms))
-                    continue;
-                var relPath = row.TryGetProperty("raw_path", out var rp) && rp.ValueKind == JsonValueKind.String
-                    ? rp.GetString() ?? ""
-                    : (row.TryGetProperty("path", out var pp) && pp.ValueKind == JsonValueKind.String ? pp.GetString() ?? "" : "");
-                var docRef = row.TryGetProperty("doc_ref", out var dr) && dr.ValueKind == JsonValueKind.String ? (dr.GetString() ?? "") : "";
-                if (docRef.Length == 0)
-                {
-                    docRef = PeerAuthService.MakePublicDocRef(entry.Key, relPath);
-                    // P2-4：老库（v1.2.36）不回 doc_ref，中心自造句柄时记下 (entryKey, docRef)→relPath 映射，
-                    // 取表阶段老库对 ？doc_ref= 返回 400/404 时自动转 ？path= 代取（仅中心内部使用）。
-                    store.RememberSyntheticDocRef(entry.Key, docRef, relPath);
-                }
-                outRows.Add(new Dictionary<string, object>
-                {
-                    ["lib_key"] = PeerAuthService.MakePublicLibKey(entry.Key),
-                    // P2-1：透传目标库自己标的 lib_id，取表时据此带 &lib= 消除多库歧义
-                    ["lib_id"] = row.TryGetProperty("lib_id", out var libIdP) && libIdP.ValueKind == JsonValueKind.String ? libIdP.GetString() ?? "" : "",
-                    // v1.3.2 #5：按中心已验真身份（id.Name）判定这条命中是不是用户自己的库，
-                    // Skill 据此分入「我的知识库」/「同事共享知识库」；绝不拿客户端自报名字判。
-                    ["is_self"] = RegistryHubStore.IsSelfLibraryName(entry.Name, verifiedSelfName),
-                    ["lib_owner"] = entry.Name,
-                    ["lib_name"] = entry.LibName,
-                    ["doc_ref"] = docRef,
-                    ["file"] = PeerAuthService.PureFileName(relPath),
-                    ["title"] = ReadStringProp(row, "title"),
-                    ["ext"] = ReadStringProp(row, "ext"),
-                    // 片段是同事文档里的文本：只在终端渲染由 query.py 统一剥 ESC/OSC，这里原样透传
-                    ["snippet"] = ReadStringProp(row, "snippet"),
-                    ["table_count"] = row.TryGetProperty("table_count", out var tc) && tc.TryGetInt32(out var tcv) ? tcv : 0
-                });
-            }
-            return outRows;
+            return req;
         }
-        catch (Exception ex) when (ex is HttpRequestException or JsonException or UriFormatException ||
-                                   ex is OperationCanceledException && !ct.IsCancellationRequested)
+        using var resp = await attempt.SendAsync(PeerProxyHttp, CreateRequest, remaining, ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+        // P2-2：响应体 2 MB 上限（流式截断检测）；超限返回 null → 该库记入 unreachable
+        var body = await ReadPeerBodyAsync(resp.Content, ct).ConfigureAwait(false);
+        if (body is null) return null;
+        using var doc = JsonDocument.Parse(body);
+        var outRows = new List<Dictionary<string, object>>();
+        // v1.3.4 #6：老对端（未声明 title_mode_supported）会按全文返回 → 中心按标题二次过滤，
+        // 只看 title（与库端口径一致：include 词全中、exclude 词全不出现）。
+        bool peerTitleSupported = !wantTitle
+            || (doc.RootElement.TryGetProperty("title_mode_supported", out var tms) && tms.ValueKind == JsonValueKind.True);
+        var titleTerms = wantTitle && !peerTitleSupported ? LanDocShare.Core.Storage.LibraryIndex.ParseSearchQuery(query) : null;
+        if (!doc.RootElement.TryGetProperty("results", out var arr) || arr.ValueKind != JsonValueKind.Array) return null;
+        foreach (var row in arr.EnumerateArray())
         {
-            return null;
+            if (row.ValueKind != JsonValueKind.Object) continue;
+            if (titleTerms is not null && !LanDocShare.Core.Discovery.DiscoveryAndFederationService.TitleSatisfiesQuery(ReadStringProp(row, "title"), titleTerms))
+                continue;
+            var relPath = row.TryGetProperty("raw_path", out var rp) && rp.ValueKind == JsonValueKind.String
+                ? rp.GetString() ?? ""
+                : (row.TryGetProperty("path", out var pp) && pp.ValueKind == JsonValueKind.String ? pp.GetString() ?? "" : "");
+            var docRef = row.TryGetProperty("doc_ref", out var dr) && dr.ValueKind == JsonValueKind.String ? (dr.GetString() ?? "") : "";
+            if (docRef.Length == 0)
+            {
+                docRef = PeerAuthService.MakePublicDocRef(entry.Key, relPath);
+                // P2-4：老库（v1.2.36）不回 doc_ref，中心自造句柄时记下 (entryKey, docRef)→relPath 映射，
+                // 取表阶段老库对 ？doc_ref= 返回 400/404 时自动转 ？path= 代取（仅中心内部使用）。
+                store.RememberSyntheticDocRef(entry.Key, docRef, relPath);
+            }
+            outRows.Add(new Dictionary<string, object>
+            {
+                ["lib_key"] = PeerAuthService.MakePublicLibKey(entry.Key),
+                // P2-1：透传目标库自己标的 lib_id，取表时据此带 &lib= 消除多库歧义
+                ["lib_id"] = row.TryGetProperty("lib_id", out var libIdP) && libIdP.ValueKind == JsonValueKind.String ? libIdP.GetString() ?? "" : "",
+                // v1.3.2 #5：按中心已验真身份（id.Name）判定这条命中是不是用户自己的库，
+                // Skill 据此分入「我的知识库」/「同事共享知识库」；绝不拿客户端自报名字判。
+                ["is_self"] = RegistryHubStore.IsSelfLibraryName(entry.Name, verifiedSelfName),
+                ["lib_owner"] = entry.Name,
+                ["lib_name"] = entry.LibName,
+                ["doc_ref"] = docRef,
+                ["file"] = PeerAuthService.PureFileName(relPath),
+                ["title"] = ReadStringProp(row, "title"),
+                ["ext"] = ReadStringProp(row, "ext"),
+                // 片段是同事文档里的文本：只在终端渲染由 query.py 统一剥 ESC/OSC，这里原样透传
+                ["snippet"] = ReadStringProp(row, "snippet"),
+                ["table_count"] = row.TryGetProperty("table_count", out var tc) && tc.TryGetInt32(out var tcv) ? tcv : 0
+            });
         }
+        return outRows;
     }
 
     /// <summary>

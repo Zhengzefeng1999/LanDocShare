@@ -76,6 +76,7 @@ function Publish-Package([string]$zipSrc, [string]$manifestSrc) {
     Copy-Item -LiteralPath $manifestSrc -Destination "$manifestDst.new" -Force
     Move-Item -LiteralPath "$zipDst.new" -Destination $zipDst -Force
     Move-Item -LiteralPath "$manifestDst.new" -Destination $manifestDst -Force
+    Write-Host "待验收：主中心升级后，请按 README 正式发版验收步骤运行 packaging/publish_skill.py，同步并核验规划院 Skill 管理平台。" -ForegroundColor Yellow
     Write-Host "已发布到 $distDir（上一版保留为 *.prev.*）" -ForegroundColor Green
 }
 

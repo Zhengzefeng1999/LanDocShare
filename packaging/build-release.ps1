@@ -31,8 +31,8 @@ if ($WithFlavor) {
 # ---- 版本号：三处必须一致（脚本字面量 / Directory.Build.props / AppConstants.Version）----
 # 踩过的坑（2026-11-29）：改完代码忘了升版本号，中心发布的版本号与已装机器相同，
 # 结果「已装机器永远看不到更新」，只能手工换包。这里硬拦：同一版本号不允许重新打包。
-$newVersion = "1.3.8"
-$manifestVersion = "1.3.8"
+$newVersion = "1.3.9"
+$manifestVersion = "1.3.9"
 if ($manifestVersion -ne $newVersion) { throw "脚本内部版本号不一致：`$newVersion=$newVersion，清单 version=$manifestVersion" }
 $propsText = Get-Content -LiteralPath (Join-Path $root "Directory.Build.props") -Raw
 $mProps = [regex]::Match($propsText, '<VersionPrefix>\s*([0-9]+\.[0-9]+\.[0-9]+)\s*</VersionPrefix>')
@@ -232,10 +232,10 @@ if ($NotesFile -and (Test-Path $NotesFile)) {
     # 面向普通用户的更新说明：只写「这次改了什么、要不要动」，历史流水在 CHANGELOG.md
     # （发版时必须随版本一起改：这段会签进 latest.json，客户端更新提示里显示的就是它）
     $notes = @(
-        "检索会区分未查全和没有匹配资料。身份验证失败、访问受限和超时会分别提示。",
-        "改善慢节点的等待策略，对部分临时连接故障最多自动补查一次。",
-        "管理员可在共享管理中查看近七天检索健康统计。无需重新建库。",
-        "如使用 AI 检索，请同步更新 lan-lib-search 至 v3.5，在技能目录运行 python scripts/query.py selfupdate。"
+        "新增双向共享可达性检测：仅当已开启共享却持续无法被同事访问时提醒修复并暂停跨库检索，无库或仅本机自用不受影响。",
+        "提供一键「修复共享连接」（自动清理防火墙阻止规则并放行内网）与「暂时关闭共享（立即恢复查他人库）」选项。",
+        "开启或恢复部门共享时自动执行防火墙轻量预检，并在「共享与同事」页展示本机入站就绪状态。无需重新建库。",
+        "如使用 AI 检索，请同步更新 lan-lib-search 至 v3.6，在技能目录运行 python scripts/query.py selfupdate。"
     )
 }
 $manifestTable = @{

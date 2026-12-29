@@ -18,7 +18,7 @@ import {
   RefreshCw,
   X
 } from 'lucide-react';
-import { AdminDashboard, apiFetch, buildSharingSummary, SessionInfo, sessionVersion, UpdateStatusInfo } from './api';
+import { AdminDashboard, apiFetch, buildSharingSummary, FirewallDiagnosisInfo, SessionInfo, sessionVersion, SharingPreflightResult, UpdateStatusInfo } from './api';
 import { BrandLogo } from './components/BrandLogo';
 import { SearchWorkspace, SearchWorkspaceSession } from './components/SearchWorkspace';
 import { LibrariesPanel } from './components/LibrariesPanel';
@@ -67,6 +67,16 @@ export const App: React.FC = () => {
   const [applyingUpdate, setApplyingUpdate] = useState(false);
   // v1.2.28：更新失败的原因留在弹窗里（以前只闪 3.4 秒的提示条，用户以为「点了没反应」）
   const [updateError, setUpdateError] = useState('');
+
+  // v1.3.9：共享单向通信异常修复、复检、一键暂停与诊断详情弹窗状态
+  const [probingHealth, setProbingHealth] = useState(false);
+  const [repairingFirewall, setRepairingFirewall] = useState(false);
+  const [pausingForEscape, setPausingForEscape] = useState(false);
+  const [diagModalOpen, setDiagModalOpen] = useState(false);
+  const [diagLoading, setDiagLoading] = useState(false);
+  const [diagInfo, setDiagInfo] = useState<FirewallDiagnosisInfo | null>(null);
+  const [diagNote, setDiagNote] = useState('');
+  const [copiedRepairCmd, setCopiedRepairCmd] = useState(false);
 
   // 访客办公 Wi-Fi 配对码状态
 
@@ -177,16 +187,102 @@ export const App: React.FC = () => {
     const nextPaused = !dashboard.config.paused;
     setChangingShare(true);
     try {
-      await apiFetch('/api/v2/admin/settings', {
+      const res = await apiFetch<{ ok: boolean; sharingPreflight?: SharingPreflightResult }>('/api/v2/admin/settings', {
         method: 'POST',
         body: JSON.stringify({ paused: nextPaused }),
       });
       notify(nextPaused ? '已暂停对外共享' : '已解除共享暂停');
       await loadSessionAndDashboard();
+      if (!nextPaused && res.sharingPreflight?.checked && !res.sharingPreflight.ok) {
+        openSharingDiagModal(res.sharingPreflight.reason, res.sharingPreflight.diagnosis ?? undefined);
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : '更改共享状态失败');
     } finally {
       setChangingShare(false);
+    }
+  };
+
+  const handleProbeSharingHealth = async () => {
+    setProbingHealth(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; probed?: number; sharingHealth?: { status: string; crossLibraryPaused: boolean; message?: string }; error?: string }>(
+        '/api/v2/admin/sharing-health/probe-now',
+        { method: 'POST', body: '{}' }
+      );
+      await loadSessionAndDashboard();
+      if (res.sharingHealth?.status === 'ok') {
+        notify('重新检测通过！双向共享已恢复正常，跨库检索已解除限制。');
+      } else {
+        notify(res.sharingHealth?.message || res.error || '重新检测仍未连通，请点击「修复共享连接」或查看详情。');
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '重新检测失败');
+    } finally {
+      setProbingHealth(false);
+    }
+  };
+
+  const openSharingDiagModal = async (extraNote = '', presetDiag?: FirewallDiagnosisInfo) => {
+    setDiagModalOpen(true);
+    setDiagNote(extraNote);
+    if (presetDiag) {
+      setDiagInfo(presetDiag);
+      setDiagLoading(false);
+      return;
+    }
+    setDiagLoading(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; diagnosis: FirewallDiagnosisInfo }>('/api/v2/admin/sharing-health/diagnose');
+      setDiagInfo(res.diagnosis);
+    } catch (err) {
+      setDiagNote(err instanceof Error ? err.message : '获取本机诊断详情失败');
+    } finally {
+      setDiagLoading(false);
+    }
+  };
+
+  const handleRepairFirewall = async () => {
+    setRepairingFirewall(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        userCancelled?: boolean;
+        message: string;
+        repairCommand?: string;
+        sharingHealth?: { status: string; crossLibraryPaused: boolean };
+      }>('/api/v2/admin/sharing-health/repair-firewall', { method: 'POST', body: '{}' });
+      await loadSessionAndDashboard();
+      if (res.ok && res.sharingHealth?.status === 'ok') {
+        notify('防火墙规则已修复且复检通过，双向共享与跨库检索已自动恢复！');
+      } else if (res.ok) {
+        notify(`${res.message} 若仍显示异常，请点击「重新检测」或查看详情。`);
+      } else {
+        notify(res.message);
+        await openSharingDiagModal(res.message);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '修复共享连接失败';
+      notify(msg);
+      await openSharingDiagModal(msg);
+    } finally {
+      setRepairingFirewall(false);
+    }
+  };
+
+  const handlePauseSharingToRestore = async () => {
+    setPausingForEscape(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; message: string }>(
+        '/api/v2/admin/sharing-health/pause-sharing',
+        { method: 'POST', body: '{}' }
+      );
+      await loadSessionAndDashboard();
+      notify(res.message || '已暂时关闭对外共享，跨库检索已恢复。');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '暂时关闭共享失败');
+    } finally {
+      setPausingForEscape(false);
     }
   };
 
@@ -636,6 +732,79 @@ export const App: React.FC = () => {
             </div>
           )}
 
+          {dashboard?.sharingHealth && dashboard.sharingHealth.status !== 'ok' && (
+            <div
+              role="alert"
+              className={`mb-5 rounded-2xl border px-4 py-3.5 text-xs shadow-2xs ${
+                dashboard.sharingHealth.crossLibraryPaused
+                  ? 'border-red-300 bg-red-50 text-red-950 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-100'
+                  : 'border-amber-300 bg-amber-50 text-amber-950 dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-100'
+              }`}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-center gap-1.5 text-sm font-bold">
+                    <ShieldAlert className={`h-4 w-4 shrink-0 ${dashboard.sharingHealth.crossLibraryPaused ? 'text-red-600' : 'text-amber-600'}`} />
+                    <span>
+                      {dashboard.sharingHealth.crossLibraryPaused
+                        ? '您的资料库存在单向通信异常（跨库检索已暂时暂停）'
+                        : dashboard.sharingHealth.reasonCode === 'other_device_unreachable'
+                          ? '您名下的另一台设备存在共享单向通信异常'
+                          : '共享连接状态提醒'}
+                    </span>
+                  </div>
+                  <p className="leading-relaxed opacity-90">{dashboard.sharingHealth.message}</p>
+                  {dashboard.sharingHealth.affectedNodes?.length > 0 && (
+                    <div className="flex flex-wrap gap-2 pt-0.5 text-[11px] opacity-80">
+                      {dashboard.sharingHealth.affectedNodes.map((n) => (
+                        <span key={n.key} className="rounded bg-black/5 px-2 py-0.5 font-mono dark:bg-white/10">
+                          {n.key} · {n.reachability}{n.lastProbeError ? ` (${n.lastProbeError})` : ''}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                {(dashboard.sharingHealth.crossLibraryPaused || dashboard.sharingHealth.reasonCode === 'inbound_degraded') && (
+                  <button
+                    type="button"
+                    disabled={repairingFirewall}
+                    onClick={handleRepairFirewall}
+                    className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+                  >
+                    {repairingFirewall ? '正在修复防火墙…' : '修复共享连接'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={probingHealth}
+                  onClick={handleProbeSharingHealth}
+                  className="rounded-lg border border-current/25 bg-white/80 px-3 py-1.5 text-xs font-semibold hover:bg-white disabled:opacity-50 dark:bg-zinc-900/60"
+                >
+                  {probingHealth ? '正在检测…' : '重新检测'}
+                </button>
+                {dashboard.sharingHealth.crossLibraryPaused && (
+                  <button
+                    type="button"
+                    disabled={pausingForEscape}
+                    onClick={handlePauseSharingToRestore}
+                    className="rounded-lg border border-current/25 bg-white/80 px-3 py-1.5 text-xs font-semibold hover:bg-white disabled:opacity-50 dark:bg-zinc-900/60"
+                  >
+                    {pausingForEscape ? '正在暂停共享…' : '暂时关闭共享（立即恢复查他人库）'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => openSharingDiagModal()}
+                  className="rounded-lg px-2.5 py-1.5 text-xs font-medium underline hover:opacity-80"
+                >
+                  查看详情
+                </button>
+              </div>
+            </div>
+          )}
+
           {!fenceOk && dashboard && (
             <div className="mb-5 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-200">
               <span>
@@ -668,7 +837,12 @@ export const App: React.FC = () => {
           )}
 
           {nav === 'libraries' && dashboard && (
-            <LibrariesPanel dashboard={dashboard} onRefresh={loadSessionAndDashboard} onNotify={notify} />
+            <LibrariesPanel
+              dashboard={dashboard}
+              onRefresh={loadSessionAndDashboard}
+              onNotify={notify}
+              onOpenFirewallPreflight={(note, diag) => openSharingDiagModal(note, diag)}
+            />
           )}
 
           {nav === 'sharing' && dashboard && (
@@ -676,6 +850,7 @@ export const App: React.FC = () => {
               dashboard={dashboard}
               onRefresh={loadSessionAndDashboard}
               onNotify={notify}
+              onOpenFirewallPreflight={(note, diag) => openSharingDiagModal(note, diag)}
               onJumpToSearchLib={(ownerName) => {
                 setJumpOwnerFilter(ownerName);
                 setNav('search');
@@ -792,6 +967,109 @@ export const App: React.FC = () => {
                   {applyingUpdate ? '下载校验中…' : '立即更新并重启'}
                 </button>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {diagModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setDiagModalOpen(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="flex max-h-[85vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-900"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 px-6 py-4 dark:border-zinc-800">
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="h-5 w-5 text-red-600" />
+                <h3 className="text-base font-bold text-slate-900 dark:text-zinc-100">共享入站连接诊断详情</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDiagModalOpen(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-6 py-4 text-xs text-slate-700 dark:text-zinc-300">
+              {diagNote && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+                  {diagNote}
+                </div>
+              )}
+              {diagLoading ? (
+                <p className="py-6 text-center text-slate-400">正在检查本机网络与 Windows 防火墙规则…</p>
+              ) : diagInfo ? (
+                <>
+                  <div className="grid grid-cols-2 gap-2 rounded-xl bg-slate-50 p-3 dark:bg-zinc-800/60">
+                    <div><span className="text-slate-400">本机活动 IP：</span><code className="font-mono">{diagInfo.activeIp || '未知'}</code></div>
+                    <div><span className="text-slate-400">共享端口：</span><code className="font-mono">{diagInfo.listeningPort}</code></div>
+                    <div><span className="text-slate-400">网络类型：</span><code className="font-mono">{diagInfo.networkCategory}</code></div>
+                    <div><span className="text-slate-400">防火墙开关：</span><code className="font-mono">{diagInfo.firewallProfilesEnabled || '未知'}</code></div>
+                    <div><span className="text-slate-400">阻止规则：</span><strong>{diagInfo.hasBlockingRule ? `${diagInfo.blockingRuleNames.length} 条（需删除）` : '未检测到'}</strong></div>
+                    <div><span className="text-slate-400">入站就绪：</span><strong className={diagInfo.inboundReady ? 'text-emerald-600' : 'text-red-600'}>{diagInfo.inboundReady ? '已放行' : '未就绪（建议修复）'}</strong></div>
+                  </div>
+                  <p className="leading-relaxed">{diagInfo.diagnosticNote}</p>
+                  {diagInfo.repairCommand && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-slate-600 dark:text-zinc-300">管理员 PowerShell 一键修复命令（先删阻止规则、再放行内网）</span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(diagInfo.repairCommand);
+                              setCopiedRepairCmd(true);
+                              setTimeout(() => setCopiedRepairCmd(false), 1800);
+                              notify('修复命令已复制，可在管理员 PowerShell 中粘贴运行');
+                            } catch {
+                              notify('复制失败，请手动选中命令复制');
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-blue-600 hover:bg-blue-50 dark:border-zinc-700"
+                        >
+                          {copiedRepairCmd ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                          {copiedRepairCmd ? '已复制' : '复制命令'}
+                        </button>
+                      </div>
+                      <pre className="max-h-44 overflow-auto rounded-xl bg-slate-900 p-3 font-mono text-[11px] leading-relaxed text-slate-100">{diagInfo.repairCommand}</pre>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <p className="text-slate-500">暂无诊断数据。</p>
+              )}
+            </div>
+            <div className="flex justify-end gap-2 border-t border-slate-100 px-6 py-3.5 dark:border-zinc-800">
+              <button
+                type="button"
+                onClick={() => setDiagModalOpen(false)}
+                className="rounded-xl border border-slate-200 px-4 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-300"
+              >
+                关闭
+              </button>
+              <button
+                type="button"
+                disabled={repairingFirewall}
+                onClick={handleRepairFirewall}
+                className="rounded-xl bg-red-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                {repairingFirewall ? '正在修复…' : '修复共享连接'}
+              </button>
+              <button
+                type="button"
+                disabled={probingHealth}
+                onClick={handleProbeSharingHealth}
+                className="rounded-xl bg-blue-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                {probingHealth ? '检测中…' : '重新检测'}
+              </button>
             </div>
           </div>
         </div>

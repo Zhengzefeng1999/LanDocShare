@@ -225,6 +225,55 @@ export interface LibrarySharingSummary {
   totalConfigured: number;
 }
 
+export interface SharingHealthNodeInfo {
+  key: string;
+  deviceId: string;
+  ownerName: string;
+  libName: string;
+  reachability: string;
+  consecutiveFailures: number;
+  lastProbeError: string;
+  lastProbeAt: string;
+  lastProbeLatencyMs?: number;
+  isCurrentDevice?: boolean;
+}
+
+export interface SharingHealthInfo {
+  status: 'ok' | 'degraded' | 'blocked' | string;
+  crossLibraryPaused: boolean;
+  reasonCode: string;
+  message: string;
+  affectedNodes: SharingHealthNodeInfo[];
+  checkedAt?: string;
+}
+
+export interface FirewallDiagnosisInfo {
+  platformSupported: boolean;
+  listeningPort: number;
+  activeIp: string;
+  executablePath: string;
+  allowedCidrs: string[];
+  networkCategory: string;
+  blockingRuleNames: string[];
+  allowRuleNames: string[];
+  hasBlockingRule: boolean;
+  hasAllowRule: boolean;
+  repairCommand: string;
+  diagnosticNote: string;
+  firewallProfilesEnabled?: string;
+  inboundReady?: boolean;
+}
+
+export interface SharingPreflightResult {
+  checked: boolean;
+  ok: boolean;
+  reason: string;
+  probeAttempted?: boolean;
+  probeReachable?: boolean;
+  diagnosis?: FirewallDiagnosisInfo | null;
+  sharingHealth?: SharingHealthInfo | null;
+}
+
 export interface AdminDashboard {
   version: string;
   listeningPort: number;
@@ -234,6 +283,8 @@ export interface AdminDashboard {
   localMcpUrl: string;
   /** v1.3.2 #10：部门共享 / 仅本机自用 / 停用 / 不可用的统一口径（旧服务端无此字段） */
   sharingSummary?: LibrarySharingSummary;
+  /** v1.3.9：中心对本设备双向共享可达性的实时判定 */
+  sharingHealth?: SharingHealthInfo;
   config: {
     ownerName: string;
     department: string;
@@ -452,6 +503,10 @@ export function buildSharingSummary(dashboard: AdminDashboard, dashboardStale: b
   } else if (paused) {
     status = '仅本机自用';
     detail = '对外共享已暂停（对外 0 库）';
+  } else if (active > 0 && dashboard.sharingHealth?.crossLibraryPaused) {
+    status = '共享连接异常';
+    detail = '其他同事持续无法访问本机资料库（已暂停跨库）';
+    sharingActive = false;
   } else if (active > 0) {
     status = '部门共享中';
     const members = dashboard.departmentSync?.memberCount ?? 0;

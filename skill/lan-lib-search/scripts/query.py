@@ -72,7 +72,7 @@ DEFAULT_REGISTRY = ""
 # v1.3.2 #5：Skill 自身版本号。whoami 会打印它，同事一眼就能确认自己手上的脚本是不是最新的。
 # v3.3 规矩：改 scripts/query.py 或 SKILL.md 必须同步升它——中心按「版本号 + 内容指纹」判定是否落后，
 # 只改内容不升版本号会被判成「内容不一致」并提醒 selfupdate。
-SKILL_VERSION = "3.5"
+SKILL_VERSION = "3.6"
 # ---- 版本检查 / selfupdate（v3.3）----
 SKILL_RELEASE_ENDPOINT = "/api/v2/hub/skill/version"   # 中心新增：无需身份，返回 skillVersion / skillDigest
 SKILL_ZIP_PATH = "/skill.zip"
@@ -923,6 +923,24 @@ def _failure(stage, exc):
     return {"stage": stage, "error_type": _error_type(exc), "http_status": getattr(exc, "code", None)}
 
 
+def _extract_sharing_health_block(exc) -> dict | None:
+    """v1.3.9：识别本机回环或中心代理返回的 403 单向共享异常拦截响应。"""
+    if not isinstance(exc, urllib.error.HTTPError) or exc.code != 403:
+        return None
+    try:
+        raw = exc.read(65536).decode("utf-8", errors="replace")
+        data = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(data, dict) and data.get("sharing_health_blocked"):
+        return {
+            "blocked": True,
+            "error": str(data.get("error") or "您的资料库存在单向通信异常，已暂时暂停跨库检索。"),
+            "sharing_health": data.get("sharing_health") or data.get("sharingHealth") or {},
+        }
+    return None
+
+
 def _capture_coverage(meta, payload):
     """检索批次独立于命中行。旧服务缺少统计时保留未知。"""
     if meta is None:
@@ -959,6 +977,15 @@ def hub_skill_libraries(meta=None) -> list[dict]:
         if meta is not None:
             meta["failures"].append(_failure("libraries", exc))
         return []
+    sh = payload.get("sharing_health") or payload.get("sharingHealth")
+    if isinstance(sh, dict) and str(sh.get("status") or "ok") != "ok":
+        msg = _clean(str(sh.get("message") or ""), 300)
+        if msg:
+            print(f"【共享连接提醒】{msg}", file=sys.stderr)
+        if meta is not None:
+            meta["sharing_health"] = sh
+            if sh.get("crossLibraryPaused") or sh.get("cross_library_paused"):
+                meta["sharing_health_blocked"] = True
     out = []
     for item in payload.get("libraries") or []:
         if not isinstance(item, dict):
@@ -1005,6 +1032,15 @@ def hub_skill_search(query: str, lib: str = "", ext: str = "", limit: int = PER_
         _abort_on_ssl_error(exc)  # P2-6：证书失败立即报错退出，绝不静默变 0 条
         if not isinstance(exc, (OSError, ValueError, urllib.error.URLError)):
             raise
+        blocked = _extract_sharing_health_block(exc)
+        if blocked is not None:
+            print(f"【单向共享异常·已暂停跨库检索】{_clean(blocked['error'], 320)}", file=sys.stderr)
+            print("提示：可先用 --scope self 查本机库；或在 LanDocShare 桌面端点击「修复共享连接」/「暂时关闭共享」立即恢复。", file=sys.stderr)
+            if meta is not None:
+                meta["sharing_health_blocked"] = True
+                meta["sharing_health"] = blocked["sharing_health"]
+                meta["failures"].append({"stage": "hub_search", "error_type": "sharing_health_blocked", "http_status": 403})
+            return []
         if meta is not None:
             meta["failures"].append(_failure("hub_search", exc))
         return []
@@ -1090,6 +1126,9 @@ def hub_skill_tables(lib: str, doc_ref: str = "", path: str = "") -> dict:
         _abort_on_ssl_error(exc)  # P2-6：证书失败立即报错退出
         if not isinstance(exc, (OSError, ValueError, urllib.error.URLError)):
             raise
+        blocked = _extract_sharing_health_block(exc)
+        if blocked is not None:
+            print(f"【单向共享异常·已暂停跨库取表】{_clean(blocked['error'], 320)}", file=sys.stderr)
         return {}
 
 
@@ -1207,6 +1246,14 @@ def _local_federated_search(query: str, ext: str = "", strict: bool = False, lim
     try:
         payload = _local_get_json("/api/v2/federated/search?" + urllib.parse.urlencode(params), timeout=12.0)
     except (OSError, ValueError, urllib.error.URLError) as exc:
+        blocked = _extract_sharing_health_block(exc)
+        if blocked is not None:
+            return {
+                "sharing_health_blocked": True,
+                "error": blocked["error"],
+                "sharingHealth": blocked["sharing_health"],
+                "failure": {"stage": "local_search", "error_type": "sharing_health_blocked", "http_status": 403},
+            }
         return {"failure": _failure("local_search", exc)}
     return payload if isinstance(payload, dict) else {}
 
@@ -1929,6 +1976,15 @@ def _collect_rows(query: str, scope: str, sub_dir: str, ext: str, strict: bool, 
             # 不再「先广播全院、再在客户端把别人的结果丢掉」（客户端过滤保留作兜底）。
             payload = _local_federated_search(query, ext=ext, strict=strict, owners=lib_filter,
                                               scope=scope, field=field)
+            if payload.get("sharing_health_blocked") or payload.get("crossLibraryPaused"):
+                sh = payload.get("sharingHealth") or payload.get("sharing_health") or {}
+                sh_msg = _clean(str(payload.get("error") or (sh.get("message") if isinstance(sh, dict) else "") or
+                                    "您的资料库存在单向通信异常，已暂时暂停跨库检索。"), 320)
+                print(f"【单向共享异常·已暂停跨库检索】{sh_msg}", file=sys.stderr)
+                print("提示：本机检索（--scope self）不受影响；可在 LanDocShare 桌面端点击「修复共享连接」或「暂时关闭共享」恢复。", file=sys.stderr)
+                coverage["sharing_health_blocked"] = True
+                if isinstance(sh, dict) and sh:
+                    coverage["sharing_health"] = sh
             # v1.3.4 #6：旧版本机桌面端（v1.3.1 及更早）会忽略 scope=department，把「仅本机自用」私库也一起返回。
             # 服务端没回 scopeApplied == "department" 时，这里按 local_libraries() 里的库范围信息
             # 直接跳过 LocalOnly 私有库的命中（本机库名就是 libName，命中行映射后 lib_name 会变成库主姓名，
@@ -2259,6 +2315,10 @@ def _tables_via_local(lib_name: str, doc_ref: str, doc_path: str, lib_key: str =
     try:
         return _local_get_json(endpoint + "?" + urllib.parse.urlencode(params), timeout=12.0)
     except urllib.error.HTTPError as exc:
+        blocked = _extract_sharing_health_block(exc)
+        if blocked is not None:
+            print(f"【单向共享异常·已暂停跨库取表】{_clean(blocked['error'], 320)}", file=sys.stderr)
+            return {}
         if exc.code == 404 and doc_path and not doc_path.endswith(".md"):
             params["path"] = doc_path + ".md"
             try:

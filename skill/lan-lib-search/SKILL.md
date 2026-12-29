@@ -21,7 +21,7 @@ python scripts/query.py search 玉田水库 --lib 陈鋆        # 用户点名�
 python scripts/query.py search 批复 --lib 徐小雪          # 一条命令一个人；要查几个人就各跑一条
 python scripts/query.py search 审查意见 --dir 2026年项目   # 只在自己库里按子目录过滤
 python scripts/query.py search 调度规程 --field title     # 仅匹配文档标题（不扫目录与正文）
-python scripts/query.py whoami                            # 打印当前 Skill 版本号（v3.5）并与中心最新版本对比
+python scripts/query.py whoami                            # 打印当前 Skill 版本号（v3.6）并与中心最新版本对比
 
 # 第二步：只要数值/表格时才取表（一次一篇，用 doc_ref）
 python scripts/query.py tables --lib 张三 --doc 3f2a91c47d0e5b88

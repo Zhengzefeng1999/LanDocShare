@@ -15,7 +15,19 @@ interface NodeHealth {
   limited: number;
   retries: number;
 }
-interface HealthResponse { nodes: NodeHealth[]; incomplete: boolean }
+interface ReachabilityNode {
+  key: string;
+  libKey: string;
+  name: string;
+  libName: string;
+  version: string;
+  reachability: string;
+  consecutiveFailures: number;
+  lastProbeError: string;
+  lastProbeAt: string;
+  lastProbeLatencyMs: number;
+}
+interface HealthResponse { nodes: NodeHealth[]; incomplete: boolean; reachabilityNodes?: ReachabilityNode[] }
 
 export function SearchHealth() {
   const [open, setOpen] = useState(false);
@@ -78,6 +90,39 @@ export function SearchHealth() {
               </tr>)}
             </tbody>
           </table>
+        </div>}
+        {!!data?.reachabilityNodes?.length && <div className="mt-4">
+          <h4 className="mb-2 text-xs font-semibold text-slate-700 dark:text-zinc-200">全院活跃共享节点双向可达性（中心反向检测）</h4>
+          <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-zinc-700">
+            <table aria-label="全院共享节点双向可达性" className="w-full whitespace-nowrap text-left tabular-nums">
+              <thead className="bg-slate-50 dark:bg-zinc-800"><tr>
+                {['库主人', '节点地址', '版本', '可达状态', '连续失败', '最近错误', '最近探测'].map((col) =>
+                  <th scope="col" key={col} className="px-3 py-2 font-medium">{col}</th>)}
+              </tr></thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
+                {data.reachabilityNodes.map((r) => <tr key={r.key} className="hover:bg-slate-50 dark:hover:bg-zinc-800/50">
+                  <th scope="row" className="px-3 py-2 font-medium">{r.name}</th>
+                  <td className="px-3 py-2 font-mono text-[11px]">{r.key}</td>
+                  <td className="px-3 py-2">{r.version || '—'}</td>
+                  <td className={`px-3 py-2 font-semibold ${
+                    r.reachability === 'unreachable' ? 'text-red-600 dark:text-red-400'
+                    : r.reachability === 'reachable' ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-amber-600 dark:text-amber-400'
+                  }`}>
+                    {r.reachability === 'reachable' ? '双向正常'
+                      : r.reachability === 'unreachable' ? '单向不可达（已移出）'
+                      : r.reachability === 'degraded' ? '探测异常'
+                      : r.reachability === 'auth_issue' ? '鉴权/名单异常'
+                      : r.reachability === 'tls_issue' ? 'TLS证书异常'
+                      : '待检测'}
+                  </td>
+                  <td className="px-3 py-2">{r.consecutiveFailures}</td>
+                  <td className="px-3 py-2 font-mono text-[11px]">{r.lastProbeError || '—'}</td>
+                  <td className="px-3 py-2">{r.lastProbeAt || '—'}</td>
+                </tr>)}
+              </tbody>
+            </table>
+          </div>
         </div>}
       </div>}
     </section>

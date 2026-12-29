@@ -103,7 +103,9 @@ public sealed record FederatedSearchResponse(
     /// </summary>
     string ScopeApplied = "all",
     string? RequestId = null,
-    IReadOnlyList<SearchFailure>? Failures = null)
+    IReadOnlyList<SearchFailure>? Failures = null,
+    bool CrossLibraryPaused = false,
+    SharingHealthSnapshot? SharingHealth = null)
 {
     [JsonIgnore]
     public IReadOnlyList<SearchTrace> Traces { get; init; } = [];
@@ -283,6 +285,22 @@ public sealed class DiscoveryAndFederationService : IDisposable
 
     public string LastRegistryStatus { get; private set; } = "未配置";
     public string LatestPublishedVersion { get; private set; } = "";
+    /// <summary>v1.3.9：中心返回的本机双向共享健康状态（老中心缺字段时保持 Ok）。</summary>
+    public SharingHealthSnapshot CurrentSharingHealth { get; private set; } = SharingHealthSnapshot.Ok;
+    public event Action<SharingHealthSnapshot>? SharingHealthChanged;
+
+    public void SetSharingHealth(SharingHealthSnapshot snapshot)
+    {
+        CurrentSharingHealth = snapshot ?? SharingHealthSnapshot.Ok;
+        SharingHealthChanged?.Invoke(CurrentSharingHealth);
+    }
+
+    /// <summary>用户主动暂停共享或关闭所有共享库后，乐观清除本机跨库暂停态（同时立即发心跳同步中心）。</summary>
+    public void ClearSharingHealthBlockOptimistically()
+    {
+        if (CurrentSharingHealth.CrossLibraryPaused || CurrentSharingHealth.Status != "ok")
+            SetSharingHealth(SharingHealthSnapshot.Ok);
+    }
     /// <summary>最近一次心跳应答里中心自报的软件版本（老中心不报 → 空串）。</summary>
     public string HubVersion { get; private set; } = "";
     /// <summary>
@@ -412,8 +430,15 @@ public sealed class DiscoveryAndFederationService : IDisposable
             var isAdmin = _isAdmin();
             var effectiveScope = PeerAuthService.GetEffectiveScope(cfg, null, forceLocalOnly: _isSessionMissing());
             var (port, publicDocs, publicName, libNames, sharedLibs) = GetPublicAnnouncement(cfg, isAdmin);
+            // v1.3.9 关键修复：0 库、全「仅本机自用」、暂停共享或未登录时，不得再因 DefaultScope=Department
+            // 而向中心声明 scope=Department，避免无库用户被误判为「开了共享但连不通」。
+            bool actuallySharing = !cfg.Paused &&
+                                   !_isSessionMissing() &&
+                                   effectiveScope == ShareScope.Department &&
+                                   (sharedLibs.Count > 0 || !string.IsNullOrWhiteSpace(libNames));
+            var announcedScope = actuallySharing ? ShareScope.Department : ShareScope.LocalOnly;
             var allowPeopleDict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var sourcePeers = effectiveScope == ShareScope.Department ? _getDeptPeers() : Array.Empty<AuthorizedPeer>();
+            var sourcePeers = announcedScope == ShareScope.Department ? _getDeptPeers() : Array.Empty<AuthorizedPeer>();
             foreach (var p in sourcePeers)
             {
                 if (string.IsNullOrWhiteSpace(p.Name)) continue;
@@ -431,14 +456,14 @@ public sealed class DiscoveryAndFederationService : IDisposable
                     allowPeopleDict[keyName] = ips[i];
                 }
             }
-            if (effectiveScope == ShareScope.Department &&
+            if (announcedScope == ShareScope.Department &&
                 allowPeopleDict.Count == 0 && !string.IsNullOrWhiteSpace(_fence.Current.ActiveIp))
             {
                 // 白名单为空时写入占位键，防止旧版 v0.2.x 登记中心把空 allow_people 误判为全院公开，同时绝不抢占库主同名键
                 allowPeopleDict["__self_only__"] = _fence.Current.ActiveIp;
             }
 
-            var allowCidrs = cfg.Paused || effectiveScope == ShareScope.LocalOnly
+            var allowCidrs = !actuallySharing
                 ? new List<string>()
                 : cfg.Fence.AllowedIntranetCidrs;
 
@@ -446,7 +471,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
             {
                 name = cfg.OwnerName,
                 department = cfg.Department ?? "",
-                scope = effectiveScope.ToString(),
+                scope = announcedScope.ToString(),
+                device_id = _identity.DeviceId,
                 lib_name = publicName,
                 // 第九轮 #8c：老字段 lib_name 只带第一个共享库，Skill 把它当单库参数会漏掉同一库主的其它共享库
                 lib_names = libNames,
@@ -458,7 +484,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 version = AppConstants.Version,
                 allow_cidrs = allowCidrs,
                 deny_cidrs = cfg.Fence.DeniedCidrs,
-                allow_people = effectiveScope == ShareScope.Department
+                allow_people = announcedScope == ShareScope.Department
                     ? allowPeopleDict
                     : new Dictionary<string, string>()
             });
@@ -506,6 +532,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
                     }
                     if (doc.RootElement.TryGetProperty("roster_version", out var rvP) && rvP.TryGetInt64(out var rv) && rv > 0)
                         HubRosterVersionObserved?.Invoke(rv);
+                    if (SharingHealthSnapshot.TryParse(doc.RootElement) is { } parsedHealth)
+                        SetSharingHealth(parsedHealth);
 
                     LastRegistryStatus = i == 0 ? $"已登记 · {serverTime}" : $"已登记至备用中心 · {serverTime}";
                     return true;
@@ -538,6 +566,56 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 list.Add(u);
         }
         return list;
+    }
+
+    /// <summary>
+    /// v1.3.9：用户点击「重新检测」或完成防火墙修复后，立刻向登记中心发一次心跳并同步触发反向探活。
+    /// </summary>
+    public async Task<(bool Ok, int Probed, SharingHealthSnapshot Health, string Error)> ProbeSelfOnHubAsync(CancellationToken ct = default)
+    {
+        var cfg = _getConfig();
+        var candidates = GetRegistryCandidates(cfg);
+        if (candidates.Count == 0)
+            return (false, 0, CurrentSharingHealth, "未配置登记中心地址");
+        if (!_fence.Current.IsAllowedToShare)
+            return (false, 0, CurrentSharingHealth, "当前处于离网保护状态");
+
+        await SendHeartbeatOnceAsync(ct).ConfigureAwait(false);
+        string lastErr = "";
+        foreach (var regUrl in candidates)
+        {
+            try
+            {
+                const string path = "/api/v2/hub/probe-self";
+                var headers = HubSupportsV2Signature
+                    ? _identity.SignOutboundHeaders("POST", path, cfg.OwnerName ?? "", $"{new Uri(regUrl).Authority}".ToLowerInvariant(), NodeIdentityStore.Sha256Hex(""))
+                    : _identity.SignOutboundHeaders("POST", path, cfg.OwnerName ?? "");
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{regUrl}{path}");
+                foreach (var (hk, hv) in headers)
+                    req.Headers.TryAddWithoutValidation(hk, hv);
+                req.Headers.TryAddWithoutValidation("X-LanDoc-Client-Version", AppConstants.Version);
+                using var resp = await GetHttp().SendAsync(req, ct).ConfigureAwait(false);
+                var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    lastErr = $"登记中心返回 HTTP {(int)resp.StatusCode}";
+                    continue;
+                }
+                using var doc = JsonDocument.Parse(body);
+                int probed = doc.RootElement.TryGetProperty("probed", out var pp) && pp.TryGetInt32(out var pv) ? pv : 0;
+                if (SharingHealthSnapshot.TryParse(doc.RootElement) is { } parsed)
+                {
+                    SetSharingHealth(parsed);
+                    return (true, probed, parsed, "");
+                }
+                return (true, probed, CurrentSharingHealth, "");
+            }
+            catch (Exception ex)
+            {
+                lastErr = $"连接登记中心复检失败（{ex.GetType().Name}）";
+            }
+        }
+        return (false, 0, CurrentSharingHealth, string.IsNullOrEmpty(lastErr) ? "登记中心暂不可达" : lastErr);
     }
 
     private async Task RunUdpBeaconLoopAsync(CancellationToken ct)
@@ -764,6 +842,7 @@ public sealed class DiscoveryAndFederationService : IDisposable
         // 查询所有已配置的院内登记中心（主中心 + 协同/备用中心；全部失败时回退 24h 缓存 + 探活）
         var regCandidates = GetRegistryCandidates(cfg);
         var cacheFile = Path.Combine(WorkspaceConfig.DefaultAppDataDir(), "accessible_libs_v2.json");
+        bool blockedBySharingHealth = false;
         if (regCandidates.Count > 0 && _fence.Current.IsAllowedToShare)
         {
             bool anySuccess = false;
@@ -777,9 +856,27 @@ public sealed class DiscoveryAndFederationService : IDisposable
                     using var regReq = TryGetRemoteOrigin(regUrl + "/", out var regOrigin)
                         ? CreateRemoteReadRequest(regOrigin, libsPath, cfg.OwnerName)
                         : new HttpRequestMessage(HttpMethod.Get, $"{regUrl}{libsPath}");
+                    regReq.Headers.TryAddWithoutValidation("X-LanDoc-Client-Version", AppConstants.Version);
                     using var regResp = await GetHttp().SendAsync(regReq, ct);
                     regResp.EnsureSuccessStatusCode();
                     var json = await regResp.Content.ReadAsStringAsync(ct);
+                    SharingHealthSnapshot? healthFromHub = null;
+                    try
+                    {
+                        using var hDoc = JsonDocument.Parse(json);
+                        healthFromHub = SharingHealthSnapshot.TryParse(hDoc.RootElement);
+                    }
+                    catch { }
+                    if (healthFromHub is not null)
+                    {
+                        SetSharingHealth(healthFromHub);
+                        if (healthFromHub.CrossLibraryPaused)
+                        {
+                            blockedBySharingHealth = true;
+                            anySuccess = true;
+                            break;
+                        }
+                    }
                     var mergeResult = MergeRegistryPayload(json, "registry", selfIp, selfPort, merged);
                     // 结构不对（不是 JSON / 没有 libraries 数组）或条目全部类型不符 → 视为本中心失败，走缓存回退；
                     // 原来 ptP.GetInt32() 抛异常时 anySuccess 已置 true 且缓存已写，结果整轮空列表（复审 E-6(c)）。
@@ -790,6 +887,13 @@ public sealed class DiscoveryAndFederationService : IDisposable
                     anySuccess = true;
                 }
                 catch { }
+            }
+
+            if (blockedBySharingHealth || CurrentSharingHealth.CrossLibraryPaused)
+            {
+                // v1.3.9：中心已判定本设备单向通信异常并暂停跨库检索 ——
+                // 明确禁用 24h 本地缓存回退与 UDP 同网段补录，仅返回本机库。
+                return merged.Values.Where(x => x.IsSelf).ToList();
             }
 
             if (!anySuccess && File.Exists(cacheFile) && (DateTime.UtcNow - File.GetLastWriteTimeUtc(cacheFile)).TotalHours <= 24)
@@ -912,8 +1016,9 @@ public sealed class DiscoveryAndFederationService : IDisposable
             }
         }
 
-        // 花名册优先：中心没有的 key 才用 UDP 条目补
-        ApplyUdpEntries(merged, udpEntries);
+        // 花名册优先：中心没有的 key 才用 UDP 条目补（跨库已暂停时不补录同网段远端库）
+        if (!CurrentSharingHealth.CrossLibraryPaused)
+            ApplyUdpEntries(merged, udpEntries);
 
         return merged.Values
             .OrderByDescending(x => x.IsSelf)
@@ -1302,9 +1407,16 @@ public sealed class DiscoveryAndFederationService : IDisposable
             retrySet.Contains(PeerAuthService.MakePublicLibKey(l.Key)) ||
             retrySet.Contains(l.OwnerName) ||
             retrySet.Contains(BaseOwner(l.OwnerName));
-        var remoteLibraries = isOwner
+        bool crossLibraryPaused = isOwner && CurrentSharingHealth.CrossLibraryPaused;
+        var remoteLibraries = isOwner && !crossLibraryPaused
             ? await GetAccessibleLibrariesAsync(includeSelf: false, ct)
-            : TestLibraryOverride ?? [];
+            : (crossLibraryPaused ? [] : TestLibraryOverride ?? []);
+        // GetAccessibleLibrariesAsync 可能刚从中心同步到最新 paused 状态，再复核一次
+        if (isOwner && CurrentSharingHealth.CrossLibraryPaused)
+        {
+            crossLibraryPaused = true;
+            remoteLibraries = [];
+        }
         // 有中心花名册时，未验签的 UDP 条目不作为检索目标（复审 E-2）
         var targets = remoteLibraries.Where(l => l.Online && MatchesNode(l) && MatchesRetry(l) && IsSearchTarget(l)).ToList();
 
@@ -1610,7 +1722,9 @@ public sealed class DiscoveryAndFederationService : IDisposable
             timedOut,
             answeredKeys,
             departmentScope ? "department" : "all",
-            requestId, traces.Select(t => t.Failure).OfType<SearchFailure>().ToList())
+            requestId, traces.Select(t => t.Failure).OfType<SearchFailure>().ToList(),
+            CrossLibraryPaused: crossLibraryPaused,
+            SharingHealth: crossLibraryPaused ? CurrentSharingHealth : null)
         { Traces = traces.ToArray() };
     }
 

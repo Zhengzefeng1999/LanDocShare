@@ -278,7 +278,10 @@ public static class LibraryServerBuilder
             var libs = GetAuthorizedLocalLibraries(ctx, q.GetValueOrDefault("lib", ""));
             int total = libs.Sum(x => x.Index.Stats(includeWithdrawn: dec.IsOwner));
             var primary = libs.FirstOrDefault().Index;
-            primary?.RecordAudit(ip, dec.AuditName, "/api/health", 200, count: total);
+            // v1.3.9：中心周期性反向探活携带 probe=1，不写入普通访问审计流水避免刷屏
+            bool isProbe = q.GetValueOrDefault("probe", "").Trim() == "1";
+            if (!isProbe)
+                primary?.RecordAudit(ip, dec.AuditName, "/api/health", 200, count: total);
             return Results.Json(new
             {
                 status = "online",
@@ -745,7 +748,13 @@ public static class LibraryServerBuilder
             if (!dec.IsOwner && Uri.TryCreate(host.Config.RegistryUrl, UriKind.Absolute, out var directory) &&
                 directory.Scheme is "http" or "https" && string.IsNullOrEmpty(directory.UserInfo))
                 directoryUrl = directory.AbsoluteUri;
-            return Results.Json(new { count = libs.Count, libraries = libs, directoryUrl });
+            return Results.Json(new
+            {
+                count = libs.Count,
+                libraries = libs,
+                directoryUrl,
+                sharingHealth = dec.IsOwner ? host.Federation.CurrentSharingHealth : null
+            });
         });
 
         app.MapGet("/api/v2/federated/search", async (HttpContext ctx) =>
@@ -767,12 +776,43 @@ public static class LibraryServerBuilder
             // 同时仍联合查询所有可访问的同事部门共享库。Paused / 围栏锁定 → 本机共享库为空。
             var scopeParam = (q.GetValueOrDefault("scope", "") ?? "").Trim();
             bool departmentOnly = scopeParam.Equals("department", StringComparison.OrdinalIgnoreCase);
+            bool excludeSelf = scopeParam.Equals("others", StringComparison.OrdinalIgnoreCase);
             var filterTokens = new List<string>();
             if (!string.IsNullOrWhiteSpace(libsParam))
                 filterTokens.AddRange(libsParam.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
             if (!string.IsNullOrWhiteSpace(ownersParam))
                 filterTokens.AddRange(ownersParam.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
             IReadOnlyCollection<string>? filter = filterTokens.Count == 0 ? null : filterTokens;
+
+            // v1.3.9：本设备因单向通信异常暂停跨库检索时：
+            // 1) 明确只查他人（scope=others 或仅点名了非本机同事库）直接返回 403 + 结构化提示；
+            // 2) 默认联合检索仍返回本机结果，但跳过远端库并带 crossLibraryPaused=true + sharingHealth 供界面与 Skill 提示。
+            if (dec.IsOwner && host.Federation.CurrentSharingHealth.CrossLibraryPaused)
+            {
+                var selfOwner = (host.Config.OwnerName ?? "").Trim();
+                var selfNode = GetCurrentNode(ctx, true);
+                var selfLibNames = GetAuthorizedLocalLibraries(ctx)
+                    .SelectMany(l => new[] { l.Profile.Id, l.Profile.Name })
+                    .Where(s => !string.IsNullOrWhiteSpace(s))
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                bool targetsOnlyRemote = excludeSelf ||
+                    (filterTokens.Count > 0 && filterTokens.All(tok =>
+                        !tok.Equals("self", StringComparison.OrdinalIgnoreCase) &&
+                        !tok.Equals(selfNode.Key, StringComparison.OrdinalIgnoreCase) &&
+                        !tok.Equals(selfOwner, StringComparison.OrdinalIgnoreCase) &&
+                        !selfLibNames.Contains(tok)));
+                if (targetsOnlyRemote)
+                {
+                    var sh = host.Federation.CurrentSharingHealth;
+                    return Results.Json(new
+                    {
+                        ok = false,
+                        error = sh.Message,
+                        sharing_health_blocked = true,
+                        sharingHealth = sh
+                    }, statusCode: 403);
+                }
+            }
 
             // v1.3.2 #11：「仅补查超时库」——retryTimedOut=1 + retryTargets=<逗号分隔 LibKey/库主姓名>
             // + originalBroadcast=1（原查询是泛搜 → 补查也不得按点名记审计）。
@@ -891,6 +931,18 @@ public static class LibraryServerBuilder
 
             if (!dec.IsOwner)
                 return Results.Json(new { error = "请直接打开目标知识库，由目标库验证访问权限" }, statusCode: 403);
+
+            if (host.Federation.CurrentSharingHealth.CrossLibraryPaused)
+            {
+                var sh = host.Federation.CurrentSharingHealth;
+                return Results.Json(new
+                {
+                    ok = false,
+                    error = sh.Message,
+                    sharing_health_blocked = true,
+                    sharingHealth = sh
+                }, statusCode: 403);
+            }
 
             var remote = await host.Federation.FetchRemoteTablesAsync(selector, docPath, libraryId, ctx.RequestAborted, docRef);
             if (remote is null)
@@ -1567,6 +1619,7 @@ public static class LibraryServerBuilder
                     totalConfigured = sharing.TotalConfigured
                 },
                 activePairingCodes = isAdminRole ? host.Auth.GetActivePairingCodes() : Array.Empty<PendingPairingCode>(),
+                sharingHealth = host.Federation.CurrentSharingHealth,
                 libraries = states
             });
         });
@@ -2147,10 +2200,23 @@ public static class LibraryServerBuilder
                 if (sourceStructureChanged)
                     host.Coordinator.ScanLibraryWithState(incoming.Id);   // 只排这一个库，不牵连其它库
             }
-            // 挂载库：mountChanged 时 ReloadLibraries 已重建索引并登记 _mountNeedsFirstSync，这里无需再触发。
-            _ = host.Federation.SendHeartbeatOnceAsync();
+            bool newlyEnabledDeptShare =
+                !host.Config.Paused &&
+                incoming.Enabled &&
+                incoming.Scope == ShareScope.Department &&
+                (existingLib is null || !existingLib.Enabled || existingLib.Scope != ShareScope.Department);
 
-            return Results.Json(new { ok = true, library = incoming });
+            if (host.GetSharedLibraries().Count == 0)
+                host.Federation.ClearSharingHealthBlockOptimistically();
+
+            object? sharingPreflight = null;
+            if (newlyEnabledDeptShare)
+                sharingPreflight = await RunSharingEnablePreflightAsync(host, ctx.RequestAborted);
+            else
+                // 挂载库：mountChanged 时 ReloadLibraries 已重建索引并登记 _mountNeedsFirstSync，这里无需再触发。
+                _ = host.Federation.SendHeartbeatOnceAsync();
+
+            return Results.Json(new { ok = true, library = incoming, sharingPreflight });
         });
 
         app.MapPost("/api/v2/admin/libraries/delete", async (HttpContext ctx) =>
@@ -2163,6 +2229,9 @@ public static class LibraryServerBuilder
             host.Config.Libraries.RemoveAll(l => l.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
             host.SaveConfig();
             host.Coordinator.ReloadLibraries();
+            if (host.GetSharedLibraries().Count == 0)
+                host.Federation.ClearSharingHealthBlockOptimistically();
+            _ = host.Federation.SendHeartbeatOnceAsync();
             return Results.Json(new { ok = true });
         });
 
@@ -3003,6 +3072,7 @@ public static class LibraryServerBuilder
             List<string> warnings;
             WorkspaceConfig applied;
             bool restartHub;
+            bool resumedSharing;
             await host.SettingsLock.WaitAsync(ctx.RequestAborted);
             try
             {
@@ -3061,6 +3131,7 @@ public static class LibraryServerBuilder
                 // P1-17：是否需要（重）启中心在本处只做判定；真正同步等待收敛移到 SettingsLock 之外（下方）。
                 restartHub = cfg.EnableHubServer || patch.EnableHubServer.HasValue || patch.HubPort.HasValue ||
                              patch.HubCertPath is not null || patch.HubCertPassword is not null;
+                resumedSharing = previous.Paused && !cfg.Paused;
                 applied = cfg;
             }
             finally
@@ -3075,10 +3146,167 @@ public static class LibraryServerBuilder
             if (restartHub)
                 await host.EnsureHubStateAsync(applied.EnableHubServer, applied.HubPort, CancellationToken.None);
             if (!string.IsNullOrWhiteSpace(host.HubError)) warnings.Add(host.HubError);
-            _ = host.Federation.SendHeartbeatOnceAsync();
+            if (applied.Paused || host.GetSharedLibraries().Count == 0)
+                host.Federation.ClearSharingHealthBlockOptimistically();
 
-            return Results.Json(new { ok = true, fence = host.Fence.Current, warnings });
+            object? sharingPreflight = null;
+            if (resumedSharing && host.GetSharedLibraries().Count > 0)
+                sharingPreflight = await RunSharingEnablePreflightAsync(host, ctx.RequestAborted);
+            else
+                _ = host.Federation.SendHeartbeatOnceAsync();
+
+            return Results.Json(new { ok = true, fence = host.Fence.Current, warnings, sharingPreflight });
         });
+
+        // ---------------- v1.3.9 双向共享健康诊断、即时复检、防火墙修复与一键暂停逃生出口 ----------------
+
+        app.MapGet("/api/v2/admin/sharing-health/diagnose", async (HttpContext ctx) =>
+        {
+            if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
+            var diag = await FirewallDiagnosticService.DiagnoseAsync(
+                Environment.ProcessPath ?? "",
+                host.ListeningPort > 0 ? host.ListeningPort : host.Config.Port,
+                host.Fence.Current.ActiveIp,
+                host.Config.Fence.AllowedIntranetCidrs,
+                ctx.RequestAborted);
+            return Results.Json(new
+            {
+                ok = true,
+                sharingHealth = host.Federation.CurrentSharingHealth,
+                diagnosis = diag
+            });
+        });
+
+        app.MapPost("/api/v2/admin/sharing-health/probe-now", async (HttpContext ctx) =>
+        {
+            if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
+            var (ok, probed, health, err) = await host.Federation.ProbeSelfOnHubAsync(ctx.RequestAborted);
+            if (!ok)
+                return Results.Json(new { ok = false, error = err, sharingHealth = health }, statusCode: 502);
+            return Results.Json(new { ok = true, probed, sharingHealth = health });
+        });
+
+        app.MapPost("/api/v2/admin/sharing-health/repair-firewall", async (HttpContext ctx) =>
+        {
+            if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
+            var repair = await FirewallDiagnosticService.TryRepairElevatedAsync(
+                Environment.ProcessPath ?? "",
+                host.ListeningPort > 0 ? host.ListeningPort : host.Config.Port,
+                host.Config.Fence.AllowedIntranetCidrs,
+                ctx.RequestAborted);
+            SharingHealthSnapshot health = host.Federation.CurrentSharingHealth;
+            if (repair.Ok)
+            {
+                var (_, _, updated, _) = await host.Federation.ProbeSelfOnHubAsync(ctx.RequestAborted);
+                health = updated;
+            }
+            return Results.Json(new
+            {
+                ok = repair.Ok,
+                userCancelled = repair.UserCancelled,
+                message = repair.Message,
+                repairCommand = repair.RepairCommand,
+                sharingHealth = health
+            });
+        });
+
+        app.MapPost("/api/v2/admin/sharing-health/pause-sharing", async (HttpContext ctx) =>
+        {
+            if (!isAdmin(ctx)) return Results.Json(new { error = "forbidden" }, statusCode: 403);
+            await host.SettingsLock.WaitAsync(ctx.RequestAborted);
+            try
+            {
+                var copy = host.Config.CopyForSettings();
+                copy.Paused = true;
+                host.ApplySettings(copy);
+            }
+            finally
+            {
+                host.SettingsLock.Release();
+            }
+            host.Federation.ClearSharingHealthBlockOptimistically();
+            await host.Federation.SendHeartbeatOnceAsync(ctx.RequestAborted);
+            return Results.Json(new
+            {
+                ok = true,
+                paused = true,
+                sharingHealth = host.Federation.CurrentSharingHealth,
+                message = "已暂时关闭对外共享并同步至中心，跨库检索已立即恢复。"
+            });
+        });
+
+        // 方案 1（轻量预检）：开启或恢复部门共享时，限时执行「本机防火墙诊断 + 中心反向复检」，
+        // 绝不阻塞保存；若发现入站受阻则随响应返回预检提示供界面立即引导一键修复。
+        static async Task<object> RunSharingEnablePreflightAsync(LanDocRuntimeHost runtime, CancellationToken ct)
+        {
+            using var preflightCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            preflightCts.CancelAfter(TimeSpan.FromSeconds(4));
+
+            var diagTask = FirewallDiagnosticService.DiagnoseAsync(
+                Environment.ProcessPath ?? "",
+                runtime.ListeningPort > 0 ? runtime.ListeningPort : runtime.Config.Port,
+                runtime.Fence.Current.ActiveIp,
+                runtime.Config.Fence.AllowedIntranetCidrs,
+                preflightCts.Token);
+
+            bool probeAttempted = false;
+            bool probeReachable = false;
+            SharingHealthSnapshot health = runtime.Federation.CurrentSharingHealth;
+            if (!string.IsNullOrWhiteSpace(runtime.Config.RegistryUrl) && runtime.Fence.Current.IsAllowedToShare)
+            {
+                try
+                {
+                    var (probeOk, probed, latestHealth, _) = await runtime.Federation.ProbeSelfOnHubAsync(preflightCts.Token);
+                    health = latestHealth;
+                    if (probeOk && probed > 0)
+                    {
+                        probeAttempted = true;
+                        probeReachable = latestHealth.Status == "ok";
+                    }
+                }
+                catch { }
+            }
+
+            FirewallDiagnosisDto? diag = null;
+            try { diag = await diagTask; } catch { }
+
+            bool ok;
+            string reason;
+            if (probeAttempted && probeReachable)
+            {
+                ok = true;
+                reason = "双向共享预检通过，其他同事可以正常访问您的资料库。";
+            }
+            else if (probeAttempted && !probeReachable)
+            {
+                ok = false;
+                reason = !string.IsNullOrWhiteSpace(health.Message)
+                    ? $"已开启部门共享，但中心反向检测未连通：{health.Message}"
+                    : "已开启部门共享，但中心暂时无法反向访问本机资料库（常见原因：Windows 防火墙阻止入站连接），建议立即修复。";
+            }
+            else if (diag is not null && !diag.InboundReady)
+            {
+                ok = false;
+                reason = $"已开启部门共享，但本机防火墙预检未就绪：{diag.DiagnosticNote}";
+            }
+            else
+            {
+                ok = true;
+                reason = "本机入站防火墙预检未发现阻止规则。";
+            }
+
+            return new
+            {
+                checkedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                @checked = true,
+                ok,
+                reason,
+                probeAttempted,
+                probeReachable,
+                diagnosis = diag,
+                sharingHealth = health
+            };
+        }
 
         // ---------------- 已废弃：手动指定同事授权接口（统一收敛为中心花名册「部门共享」） ----------------
 
@@ -3187,10 +3415,12 @@ public static class LibraryServerBuilder
             if (!isAdmin(ctx) || !host.IsCurrentUserAdmin)
                 return Results.Json(new { error = "forbidden" }, statusCode: 403);
             var online = new Dictionary<string, string>();
+            IReadOnlyList<object>? reachabilityNodes = null;
             if (host.Config.EnableHubServer)
             {
                 foreach (var entry in host.HubStore.GetOnlineLibraryEntries(1000))
                     online[PeerAuthService.MakePublicLibKey(entry.Key)] = entry.Name;
+                reachabilityNodes = host.HubStore.GetReachabilitySummary();
             }
             else
             {
@@ -3199,7 +3429,7 @@ public static class LibraryServerBuilder
                     online[PeerAuthService.MakePublicLibKey(peer.Key)] = peer.OwnerName;
             }
             ctx.Response.Headers.CacheControl = "no-store";
-            return Results.Json(host.HubStore.Searches.Summarize(online));
+            return Results.Json(host.HubStore.Searches.Summarize(online, reachabilityNodes));
         });
 
         app.MapGet("/api/v2/admin/audit", (HttpContext ctx) =>

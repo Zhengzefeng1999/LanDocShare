@@ -46,7 +46,7 @@ internal sealed class SearchJournal(string directory)
         public DateTimeOffset Last;
     }
 
-    public object Summarize(IReadOnlyDictionary<string, string> online)
+    public object Summarize(IReadOnlyDictionary<string, string> online, IReadOnlyList<object>? reachabilityNodes = null)
     {
         var day = DateOnly.FromDateTime(DateTime.Today);
         var groups = new Dictionary<string, Counts>();
@@ -79,21 +79,23 @@ internal sealed class SearchJournal(string directory)
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { incomplete = true; }
         }
         foreach (var key in online.Keys) groups.TryAdd(key, new());
+        var nodes = groups.OrderByDescending(x => x.Value.Total).Select(pair =>
+        {
+            var c = pair.Value;
+            return new
+            {
+                libKey = pair.Key, name = online.GetValueOrDefault(pair.Key, pair.Key),
+                online = online.ContainsKey(pair.Key), total = c.Total, answered = c.Answered,
+                avgMs = c.Answered > 0 ? (long?)Math.Round((double)c.Elapsed / c.Answered) : null,
+                timeout = c.Timeout, denied = c.Denied, queued = c.Queued, limited = c.Limited,
+                retries = c.Retries, last = c.Total > 0 ? (DateTimeOffset?)c.Last : null
+            };
+        }).ToList();
         return new
         {
             incomplete,
-            nodes = groups.OrderByDescending(x => x.Value.Total).Select(pair =>
-            {
-                var c = pair.Value;
-                return new
-                {
-                    libKey = pair.Key, name = online.GetValueOrDefault(pair.Key, pair.Key),
-                    online = online.ContainsKey(pair.Key), total = c.Total, answered = c.Answered,
-                    avgMs = c.Answered > 0 ? (long?)Math.Round((double)c.Elapsed / c.Answered) : null,
-                    timeout = c.Timeout, denied = c.Denied, queued = c.Queued, limited = c.Limited,
-                    retries = c.Retries, last = c.Total > 0 ? (DateTimeOffset?)c.Last : null
-                };
-            }).ToList()
+            nodes,
+            reachabilityNodes = reachabilityNodes ?? []
         };
     }
 }

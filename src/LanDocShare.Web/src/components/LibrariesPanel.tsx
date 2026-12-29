@@ -17,16 +17,19 @@ import {
   apiFetch,
   DashboardLibraryItem,
   FailureRow,
+  FirewallDiagnosisInfo,
   getEffectiveShareScope,
   LibraryProfile,
   pickNativePath,
-  ScanOneResult
+  ScanOneResult,
+  SharingPreflightResult
 } from '../api';
 
 interface Props {
   dashboard: AdminDashboard;
   onRefresh: () => void;
   onNotify: (msg: string) => void;
+  onOpenFirewallPreflight?: (note: string, diag?: FirewallDiagnosisInfo) => void;
 }
 
 const REASON_LABELS: Record<string, string> = {
@@ -196,7 +199,7 @@ function lookupOwn<T>(map: Record<string, T>, key: string | null | undefined, fa
   return Object.prototype.hasOwnProperty.call(map, k) ? map[k] : fallback;
 }
 
-export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify }) => {
+export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, onOpenFirewallPreflight }) => {
   const [editing, setEditing] = useState<LibraryProfile | null>(null);
   const [folderInput, setFolderInput] = useState('');
   const [dbInspect, setDbInspect] = useState<{ count: number; hint: string; error: string } | null>(null);
@@ -488,7 +491,7 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
       }
       if (extraRelocations.length > 0) payload.folderRelocations = extraRelocations;
       if (target.mode === 'SourceFolders' && storageRoot.trim()) payload.storageRootDir = storageRoot.trim();
-      await apiFetch('/api/v2/admin/libraries/save', { method: 'POST', body: JSON.stringify(payload) });
+      const saveRes = await apiFetch<{ ok: boolean; sharingPreflight?: SharingPreflightResult }>('/api/v2/admin/libraries/save', { method: 'POST', body: JSON.stringify(payload) });
       onNotify(
         target.mode === 'MountedIndex'
           ? '已保存挂载配置，索引进度可在知识库列表查看（只在新建或换库时做一次增量同步，不重扫其它库）'
@@ -501,6 +504,9 @@ export const LibrariesPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify
       setFolderRelocations([]);
       setRelocatePrompt(null);
       onRefresh();
+      if (saveRes.sharingPreflight?.checked && !saveRes.sharingPreflight.ok) {
+        onOpenFirewallPreflight?.(saveRes.sharingPreflight.reason, saveRes.sharingPreflight.diagnosis ?? undefined);
+      }
     } catch (err: any) {
       onNotify(err.message || '保存失败');
     } finally {

@@ -68,6 +68,9 @@ export interface FedMeta {
   timedOutTargets?: { ownerName: string; libName: string; libKey: string }[];
   /** v1.3.2 #11 / v1.3.4 #4：本轮成功应答的库（脱敏 LibKey），补查合并时据此精确移除 unreachable */
   answeredLibKeys?: string[];
+  /** v1.3.9：本设备因单向通信异常暂停跨库检索时为 true，本次仅返回本机结果 */
+  crossLibraryPaused?: boolean;
+  sharingHealthMessage?: string;
   /**
    * v1.3.4 #4：首轮检索条件的不可变快照。
    * 「仅补查超时库」必须用它、绝不能读用户随后改过的输入框——否则补查会用新词查旧库，
@@ -507,6 +510,8 @@ export const SearchWorkspace: React.FC<Props> = ({
           titleModeUnsupportedLibraries?: string[];
           timedOutTargets?: { ownerName: string; libName: string; libKey: string }[];
           answeredLibKeys?: string[];
+          crossLibraryPaused?: boolean;
+          sharingHealth?: { message?: string } | null;
         }>(
           `/api/v2/federated/search?q=${encodeURIComponent(q)}&owners=${encodeURIComponent(ownersParam)}&ext=${encodeURIComponent(extFilter)}&strict=${useStrict ? '1' : '0'}${fieldParam}`,
           { signal: controller.signal }
@@ -523,6 +528,8 @@ export const SearchWorkspace: React.FC<Props> = ({
           titleModeUnsupported: res.titleModeUnsupportedLibraries || [],
           timedOutTargets: res.timedOutTargets || [],
           answeredLibKeys: res.answeredLibKeys || [],
+          crossLibraryPaused: !!res.crossLibraryPaused,
+          sharingHealthMessage: res.sharingHealth?.message || '',
           // v1.3.4 #4：首轮条件快照（补查只认它，不认用户后来改过的输入框）
           round: {
             query: q,
@@ -1102,6 +1109,13 @@ export const SearchWorkspace: React.FC<Props> = ({
               <p className="mt-1 text-xs text-slate-400">
                 严格遵守资料安全边界：仅返回多处上下文命中片段与报告内嵌成果表，不开放原文查看与下载
               </p>
+            </div>
+          )}
+
+          {fedMeta?.crossLibraryPaused && (
+            <div className="mb-3 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-900 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200">
+              <strong>跨库检索已暂停（仅显示本机结果）：</strong>
+              {fedMeta.sharingHealthMessage || '您的资料库存在单向通信异常，请按页面顶部提示修复防火墙或暂时关闭共享。'}
             </div>
           )}
 

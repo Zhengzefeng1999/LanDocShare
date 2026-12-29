@@ -47,6 +47,16 @@ public sealed class RegisteredLibraryEntry
     /// 旧数据没有这个字段 → 默认 true（兼容）。
     /// </summary>
     public bool Verified { get; set; } = true;
+    /// <summary>v1.3.9：登记设备标识（同设备切换有线/Wi-Fi 时清理旧 IP 残留，并按设备隔离异常限制）。</summary>
+    public string DeviceId { get; set; } = "";
+    /// <summary>v1.3.9：中心反向探测状态：unknown | reachable | degraded | unreachable | auth_issue | tls_issue。</summary>
+    public string ReachabilityState { get; set; } = "unknown";
+    public int ConsecutiveProbeFailures { get; set; }
+    public double FirstProbeFailureUnix { get; set; }
+    public double LastProbeUnix { get; set; }
+    public double LastProbeOkUnix { get; set; }
+    public string LastProbeError { get; set; } = "";
+    public int LastProbeLatencyMs { get; set; }
 }
 
 /// <summary>
@@ -59,6 +69,27 @@ public sealed class RegistryHubStore
 {
     public const double OnlineTtlSeconds = 300.0;
     public const double ForgetTtlSeconds = 1800.0;
+    // v1.3.9：中心反向可达性探测默认参数
+    public const double ProbeIntervalHealthySeconds = 180.0;
+    public const double ProbeIntervalRetrySeconds = 30.0;
+    public const int UnreachableFailureThreshold = 3;
+    public const double UnreachableGraceSeconds = 120.0;
+    public const double HubWarmupGraceSeconds = 90.0;
+    public const int GlobalTripMinNodes = 3;
+    public const double GlobalTripFailureRatio = 0.5;
+    public const string CrossLibraryPauseMinVersion = "1.3.9";
+
+    /// <summary>测试可注入当前时间戳（Unix 秒）；生产为空。</summary>
+    internal Func<double>? NowUnixOverrideForTest { get; set; }
+    /// <summary>测试可注入反向探活实现；生产使用中心签名请求 GET /api/health?probe=1。</summary>
+    internal Func<RegisteredLibraryEntry, CancellationToken, Task<ReverseProbeOutcome>>? ReverseProbeOverrideForTest { get; set; }
+    internal double StartedAtUnix { get; set; }
+    internal double UnreachableGraceSecondsOverrideForTest { get; set; } = -1;
+    internal double HubWarmupGraceSecondsOverrideForTest { get; set; } = -1;
+
+    private double NowUnix() => NowUnixOverrideForTest?.Invoke() ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    private double EffectiveUnreachableGraceSeconds() => UnreachableGraceSecondsOverrideForTest >= 0 ? UnreachableGraceSecondsOverrideForTest : UnreachableGraceSeconds;
+    private double EffectiveHubWarmupGraceSeconds() => HubWarmupGraceSecondsOverrideForTest >= 0 ? HubWarmupGraceSecondsOverrideForTest : HubWarmupGraceSeconds;
 
     private readonly string _stateDir;
     private readonly string _registryFile;
@@ -155,6 +186,7 @@ public sealed class RegistryHubStore
         _rosterMetaFile = Path.Combine(_stateDir, "roster_meta.json");
         _auditFile = Path.Combine(_stateDir, "hub-audit.log");
         _identity = identity;
+        StartedAtUnix = NowUnix();
         LoadRosterMeta();
         LoadFromDisk();
         LoadUsersFromDisk();
@@ -453,13 +485,38 @@ public sealed class RegistryHubStore
                 throw new UnauthorizedAccessException("未认证的登记请求：请使用已入册账号的固定 IP 或已绑定设备登录后重新登记");
             }
         }
+        var deviceId = ExtractDevice(headers).Trim();
+        if (deviceId.Length == 0 && payload.TryGetProperty("device_id", out var devP) && devP.ValueKind == JsonValueKind.String)
+            deviceId = (devP.GetString() ?? "").Trim();
+        if (deviceId.Length > 80) deviceId = deviceId[..80];
+
+        var isHttps = payload.TryGetProperty("https", out var scheme) && scheme.ValueKind == JsonValueKind.True;
+        var nowUnix = NowUnix();
+
+        // v1.3.9：同一 DeviceId 切换有线/Wi-Fi 或更换端口后，立刻清理旧 ip:port 残留条目，
+        // 避免中心对旧 IP 连续超时而把用户自己锁死。
+        if (!string.IsNullOrEmpty(deviceId))
+        {
+            foreach (var oldKv in _entries)
+            {
+                if (!oldKv.Key.Equals(key, StringComparison.OrdinalIgnoreCase) &&
+                    !oldKv.Value.BridgedFromPeer &&
+                    !string.IsNullOrWhiteSpace(oldKv.Value.DeviceId) &&
+                    oldKv.Value.DeviceId.Equals(deviceId, StringComparison.OrdinalIgnoreCase))
+                {
+                    _entries.TryRemove(oldKv.Key, out _);
+                }
+            }
+        }
+
+        _entries.TryGetValue(key, out var prevEntry);
         var entry = new RegisteredLibraryEntry
         {
             Key = key,
             Name = name,
             Ip = normIp,
             Port = port,
-            Https = payload.TryGetProperty("https", out var scheme) && scheme.ValueKind == JsonValueKind.True,
+            Https = isHttps,
             LibName = libName,
             LibNames = libNames,
             SharedLibraries = sharedLibraries,
@@ -470,10 +527,24 @@ public sealed class RegistryHubStore
             AllowCidrs = allowCidrs,
             DenyCidrs = denyCidrs,
             AllowPeople = allowPeople,
-            LastSeenUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            LastSeenUnix = nowUnix,
             BridgedFromPeer = false,
-            Verified = verified
+            Verified = verified,
+            DeviceId = deviceId.Length > 0 ? deviceId : (prevEntry?.DeviceId ?? "")
         };
+
+        // 同一端点续心跳且仍处于活跃共享时，继承已有的反向探测状态；
+        // 若用户暂停共享、切为仅本机自用或变更协议，立即清零异常状态。
+        if (prevEntry is not null && !prevEntry.BridgedFromPeer && prevEntry.Https == entry.Https && IsEntryActivelySharing(entry))
+        {
+            entry.ReachabilityState = string.IsNullOrWhiteSpace(prevEntry.ReachabilityState) ? "unknown" : prevEntry.ReachabilityState;
+            entry.ConsecutiveProbeFailures = prevEntry.ConsecutiveProbeFailures;
+            entry.FirstProbeFailureUnix = prevEntry.FirstProbeFailureUnix;
+            entry.LastProbeUnix = prevEntry.LastProbeUnix;
+            entry.LastProbeOkUnix = prevEntry.LastProbeOkUnix;
+            entry.LastProbeError = prevEntry.LastProbeError ?? "";
+            entry.LastProbeLatencyMs = prevEntry.LastProbeLatencyMs;
+        }
 
         _entries[key] = entry;
         PruneExpired();
@@ -607,14 +678,25 @@ public sealed class RegistryHubStore
         string method = "GET",
         string pathAndQuery = "/libraries",
         IReadOnlyList<string>? allowedViewerCidrs = null)
+        => GetVisibleLibrariesCore(viewerIp, viewerName, headers, method, pathAndQuery, allowedViewerCidrs, out _, out _);
+
+    internal List<Dictionary<string, object>> GetVisibleLibrariesCore(
+        string? viewerIp,
+        string viewerName,
+        IReadOnlyDictionary<string, string>? headers,
+        string method,
+        string pathAndQuery,
+        IReadOnlyList<string>? allowedViewerCidrs,
+        out string resolvedViewerName,
+        out bool viewerProven)
     {
         if (PruneExpired() > 0) SaveToDisk();
-        double now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        double now = NowUnix();
         var normViewer = viewerIp is not null ? NetworkUtils.NormalizeIp(viewerIp) : null;
         bool viewerInRoster = false;
         // 身份由「设备签名」或「固定 IP」证明，而不是 URL 里自报的姓名（复审 A-4）
-        bool viewerProven = false;
-        string resolvedViewerName = (viewerName ?? "").Trim();
+        viewerProven = false;
+        resolvedViewerName = (viewerName ?? "").Trim();
 
         if (normViewer is not null)
         {
@@ -653,8 +735,17 @@ public sealed class RegistryHubStore
             if (normViewer is not null && !AudienceAllows(e, normViewer, resolvedViewerName, viewerInRoster, viewerProven, allowedViewerCidrs, viewerHasLocalToken))
                 continue;
 
+            // v1.3.9：已确认持续单向不可达的共享节点，暂时移出其他同事的正常检索目标（避免拖慢全院搜索）；
+            // 本人（Ip 匹配）仍可见自身状态用于诊断。
+            bool isSelfEntry = normViewer is not null && e.Ip == normViewer;
+            if (!isSelfEntry && !viewerHasLocalToken && IsEntryActivelySharing(e) &&
+                e.ReachabilityState.Equals("unreachable", StringComparison.OrdinalIgnoreCase))
+                continue;
+
             double age = Math.Max(0, now - e.LastSeenUnix);
             var dt = DateTimeOffset.FromUnixTimeSeconds((long)e.LastSeenUnix).ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+            bool online = age <= OnlineTtlSeconds &&
+                          !(IsEntryActivelySharing(e) && e.ReachabilityState.Equals("unreachable", StringComparison.OrdinalIgnoreCase));
             list.Add(new Dictionary<string, object>
             {
                 ["key"] = e.Key,
@@ -670,9 +761,11 @@ public sealed class RegistryHubStore
                 ["scope"] = e.Scope ?? "",
                 ["last_seen"] = dt,
                 ["age_seconds"] = Math.Round(age, 1),
-                ["online"] = age <= OnlineTtlSeconds,
+                ["online"] = online,
                 ["https"] = e.Https,
                 ["verified"] = e.Verified,
+                ["reachability"] = string.IsNullOrWhiteSpace(e.ReachabilityState) ? "unknown" : e.ReachabilityState,
+                ["device_id"] = e.DeviceId ?? "",
                 ["url"] = new UriBuilder(e.Https ? "https" : "http", e.Ip, e.Port).Uri.AbsoluteUri
             });
         }
@@ -812,7 +905,7 @@ public sealed class RegistryHubStore
 
     private int PruneExpired()
     {
-        double now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        double now = NowUnix();
         int removed = 0;
         foreach (var kv in _entries)
         {
@@ -1574,7 +1667,413 @@ public sealed class RegistryHubStore
             !e.Scope.Equals("Department", StringComparison.OrdinalIgnoreCase))
             return false;
         if (e.BridgedFromPeer && !e.Verified) return false;   // 未验签的桥接条目不当检索目标
+        if (IsEntryActivelySharing(e) && e.ReachabilityState.Equals("unreachable", StringComparison.OrdinalIgnoreCase))
+            return false;                                     // v1.3.9：持续单向不可达节点暂时移出中心代查目标
         return true;
+    }
+
+    // ==================== v1.3.9 双向共享可达性探测与健康评估 ====================
+
+    /// <summary>
+    /// 该登记条目是否「实际声明对外部门共享」。
+    /// 绝不把 0 库、全「仅本机自用」或已暂停共享的节点当成活跃共享，避免无库用户被误判拦截。
+    /// </summary>
+    public static bool IsEntryActivelySharing(RegisteredLibraryEntry e)
+    {
+        if (e.BridgedFromPeer) return false;
+        if (!e.Scope.Equals("Department", StringComparison.OrdinalIgnoreCase)) return false;
+        if (e.AllowCidrs is null || e.AllowCidrs.Count == 0) return false;
+        if (e.SharedLibraries is not null)
+            return e.SharedLibraries.Count > 0;
+        return !string.IsNullOrWhiteSpace(e.LibNames) || e.DocCount > 0;
+    }
+
+    public bool ShouldProbeEntry(RegisteredLibraryEntry e, double? nowUnix = null)
+    {
+        var now = nowUnix ?? NowUnix();
+        if (!IsEntryActivelySharing(e)) return false;
+        if (now - e.LastSeenUnix > OnlineTtlSeconds) return false;
+        if (e.Port is <= 0 or >= 65536 || string.IsNullOrWhiteSpace(e.Ip) || e.Ip == "0.0.0.0") return false;
+        if (e.LastProbeUnix <= 0) return true;
+        var interval = e.ReachabilityState.Equals("reachable", StringComparison.OrdinalIgnoreCase)
+            ? ProbeIntervalHealthySeconds
+            : ProbeIntervalRetrySeconds;
+        return now - e.LastProbeUnix >= interval;
+    }
+
+    public void ApplyProbeOutcome(string key, ReverseProbeOutcome outcome, double? nowUnix = null, bool bypassWarmup = false)
+    {
+        if (!_entries.TryGetValue(key, out var e)) return;
+        var now = nowUnix ?? NowUnix();
+        if (!IsEntryActivelySharing(e))
+        {
+            e.ReachabilityState = "unknown";
+            e.ConsecutiveProbeFailures = 0;
+            e.FirstProbeFailureUnix = 0;
+            e.LastProbeError = "";
+            return;
+        }
+
+        e.LastProbeUnix = now;
+        switch (outcome.Kind)
+        {
+            case ReverseProbeKind.Ok:
+                e.ReachabilityState = "reachable";
+                e.ConsecutiveProbeFailures = 0;
+                e.FirstProbeFailureUnix = 0;
+                e.LastProbeOkUnix = now;
+                e.LastProbeError = "";
+                e.LastProbeLatencyMs = Math.Max(0, outcome.LatencyMs);
+                break;
+
+            case ReverseProbeKind.AuthIssue:
+                // 收到 401/403 证明 TCP/HTTP 双向网络已通，不归为防火墙单向拦截
+                e.ReachabilityState = "auth_issue";
+                e.ConsecutiveProbeFailures = 0;
+                e.FirstProbeFailureUnix = 0;
+                e.LastProbeError = outcome.ErrorCode;
+                break;
+
+            case ReverseProbeKind.TlsIssue:
+                e.ReachabilityState = "tls_issue";
+                e.ConsecutiveProbeFailures = 0;
+                e.FirstProbeFailureUnix = 0;
+                e.LastProbeError = outcome.ErrorCode;
+                break;
+
+            case ReverseProbeKind.ServiceError:
+                e.ReachabilityState = "degraded";
+                e.LastProbeError = outcome.ErrorCode;
+                break;
+
+            case ReverseProbeKind.NetworkError:
+                if (!bypassWarmup && now - StartedAtUnix < EffectiveHubWarmupGraceSeconds())
+                {
+                    e.LastProbeError = outcome.ErrorCode;
+                    return;
+                }
+                e.ConsecutiveProbeFailures++;
+                if (e.FirstProbeFailureUnix <= 0) e.FirstProbeFailureUnix = now;
+                e.LastProbeError = outcome.ErrorCode;
+                bool graceElapsed = (now - e.FirstProbeFailureUnix) >= EffectiveUnreachableGraceSeconds();
+                e.ReachabilityState = (e.ConsecutiveProbeFailures >= UnreachableFailureThreshold && graceElapsed)
+                    ? "unreachable"
+                    : "degraded";
+                break;
+        }
+    }
+
+    public async Task<ReverseProbeOutcome> ExecuteReverseProbeAsync(RegisteredLibraryEntry entry, CancellationToken ct = default)
+    {
+        if (ReverseProbeOverrideForTest is not null)
+            return await ReverseProbeOverrideForTest(entry, ct).ConfigureAwait(false);
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            var scheme = entry.Https ? "https" : "http";
+            var baseUri = new UriBuilder(scheme, entry.Ip, entry.Port).Uri;
+            const string pathAndQuery = "/api/health?probe=1";
+            var target = $"{baseUri.Host}:{baseUri.Port}".ToLowerInvariant();
+            using var req = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, pathAndQuery));
+            var signed = _identity.SignOutboundHeaders("GET", pathAndQuery, SelfOwnerName, target, null);
+            foreach (var (hk, hv) in signed)
+                req.Headers.TryAddWithoutValidation(hk, hv);
+
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromMilliseconds(2500));
+            using var resp = await RegistryHubServerHost.PeerProxyHttp.SendAsync(req, cts.Token).ConfigureAwait(false);
+            sw.Stop();
+            int status = (int)resp.StatusCode;
+            if (status == 200)
+            {
+                var body = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
+                try
+                {
+                    using var doc = JsonDocument.Parse(body);
+                    if (doc.RootElement.TryGetProperty("service", out var svc) &&
+                        string.Equals(svc.GetString(), "landoc", StringComparison.OrdinalIgnoreCase))
+                        return new ReverseProbeOutcome(ReverseProbeKind.Ok, "", (int)sw.ElapsedMilliseconds);
+                }
+                catch { }
+                return new ReverseProbeOutcome(ReverseProbeKind.ServiceError, "invalid_health_body", (int)sw.ElapsedMilliseconds);
+            }
+            if (status == 401) return new ReverseProbeOutcome(ReverseProbeKind.AuthIssue, "auth_401", (int)sw.ElapsedMilliseconds);
+            if (status == 403) return new ReverseProbeOutcome(ReverseProbeKind.AuthIssue, "forbidden_403", (int)sw.ElapsedMilliseconds);
+            return new ReverseProbeOutcome(ReverseProbeKind.ServiceError, $"http_{status}", (int)sw.ElapsedMilliseconds);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return new ReverseProbeOutcome(ReverseProbeKind.NetworkError, "timeout");
+        }
+        catch (HttpRequestException ex)
+        {
+            if (ContainsTlsException(ex))
+                return new ReverseProbeOutcome(ReverseProbeKind.TlsIssue, "tls_error");
+            return new ReverseProbeOutcome(ReverseProbeKind.NetworkError, "connection_failed");
+        }
+        catch (Exception ex) when (ContainsTlsException(ex))
+        {
+            return new ReverseProbeOutcome(ReverseProbeKind.TlsIssue, "tls_error");
+        }
+        catch
+        {
+            return new ReverseProbeOutcome(ReverseProbeKind.NetworkError, "connection_failed");
+        }
+    }
+
+    private static bool ContainsTlsException(Exception? ex)
+    {
+        while (ex is not null)
+        {
+            if (ex is System.Security.Authentication.AuthenticationException) return true;
+            ex = ex.InnerException;
+        }
+        return false;
+    }
+
+    public async Task<int> RunReverseProbeBatchAsync(bool forceAllActive = false, CancellationToken ct = default)
+    {
+        var now = NowUnix();
+        var candidates = _entries.Values
+            .Where(e => forceAllActive
+                ? (IsEntryActivelySharing(e) && now - e.LastSeenUnix <= OnlineTtlSeconds && e.Port is > 0 and < 65536 && !string.IsNullOrWhiteSpace(e.Ip) && e.Ip != "0.0.0.0")
+                : ShouldProbeEntry(e, now))
+            .ToList();
+        if (candidates.Count == 0) return 0;
+
+        var outcomes = new ConcurrentBag<(RegisteredLibraryEntry Entry, ReverseProbeOutcome Outcome)>();
+        await Parallel.ForEachAsync(candidates, new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = ct }, async (entry, token) =>
+        {
+            var outcome = await ExecuteReverseProbeAsync(entry, token).ConfigureAwait(false);
+            outcomes.Add((entry, outcome));
+        }).ConfigureAwait(false);
+
+        var list = outcomes.ToList();
+        int netErrors = list.Count(x => x.Outcome.Kind == ReverseProbeKind.NetworkError);
+        bool globalTrip = list.Count >= GlobalTripMinNodes && ((double)netErrors / list.Count) >= GlobalTripFailureRatio;
+        if (globalTrip)
+        {
+            Audit("reachability.global-trip", "", "", "", "skipped",
+                $"中心本轮探测 {list.Count} 个活跃共享节点中 {netErrors} 个网络失败（达到熔断阈值），跳过本轮失败累计");
+        }
+
+        foreach (var (entry, outcome) in list)
+        {
+            if (globalTrip && outcome.Kind == ReverseProbeKind.NetworkError)
+                continue;
+            ApplyProbeOutcome(entry.Key, outcome, NowUnix(), bypassWarmup: false);
+        }
+        SaveToDisk();
+        return list.Count;
+    }
+
+    public async Task<bool> ProbeSingleEntryAsync(string key, bool bypassWarmup = true, CancellationToken ct = default)
+    {
+        if (!_entries.TryGetValue(key, out var entry)) return false;
+        if (!IsEntryActivelySharing(entry)) return false;
+        var outcome = await ExecuteReverseProbeAsync(entry, ct).ConfigureAwait(false);
+        ApplyProbeOutcome(key, outcome, NowUnix(), bypassWarmup: bypassWarmup);
+        SaveToDisk();
+        return outcome.Kind == ReverseProbeKind.Ok;
+    }
+
+    public async Task<(int Probed, SharingHealthSnapshot Health)> ProbeSelfForCallerAsync(
+        string? callerIp, string? callerDeviceId, string? callerName, string? callerVersion, CancellationToken ct = default)
+    {
+        var now = NowUnix();
+        var normIp = string.IsNullOrWhiteSpace(callerIp) ? "" : NetworkUtils.NormalizeIp(callerIp);
+        var normDev = (callerDeviceId ?? "").Trim();
+        static bool MatchesDeviceOrFallbackIp(RegisteredLibraryEntry e, string dev, string ip)
+        {
+            if (!string.IsNullOrEmpty(dev) && !string.IsNullOrWhiteSpace(e.DeviceId))
+                return e.DeviceId.Equals(dev, StringComparison.OrdinalIgnoreCase);
+            return !string.IsNullOrEmpty(ip) && e.Ip.Equals(ip, StringComparison.OrdinalIgnoreCase);
+        }
+
+        var targets = _entries.Values
+            .Where(e => IsEntryActivelySharing(e) && now - e.LastSeenUnix <= OnlineTtlSeconds &&
+                        MatchesDeviceOrFallbackIp(e, normDev, normIp))
+            .ToList();
+        int probed = 0;
+        foreach (var t in targets)
+        {
+            await ProbeSingleEntryAsync(t.Key, bypassWarmup: true, ct).ConfigureAwait(false);
+            probed++;
+        }
+        return (probed, EvaluateCallerSharingHealth(callerIp, callerDeviceId, callerName, callerVersion));
+    }
+
+    internal (bool Authorized, string CallerName) AuthorizeProbeSelfRequest(
+        string? callerIp, IReadOnlyDictionary<string, string>? headers, string method, string pathAndQuery)
+    {
+        var normIp = string.IsNullOrWhiteSpace(callerIp) ? "" : NetworkUtils.NormalizeIp(callerIp);
+        bool rosterHasMember;
+        HubUserAccount? acc = null;
+        lock (_usersLock)
+        {
+            rosterHasMember = HasActiveRosterUnsafe();
+            if (rosterHasMember && headers is not null)
+            {
+                acc = _users.Values
+                    .Where(u => u.DeletedAtUnix == 0 && u.Enabled)
+                    .FirstOrDefault(u => VerifyUserDeviceHeadersUnsafe(u, method, pathAndQuery, headers, out _, null, requireV2ForBody: false));
+            }
+            if (acc is null && rosterHasMember && !string.IsNullOrEmpty(normIp))
+            {
+                acc = _users.Values.FirstOrDefault(u => u.DeletedAtUnix == 0 && u.Enabled &&
+                    u.StaticIps.Any(sip => NetworkUtils.NormalizeIp(sip) == normIp));
+            }
+        }
+        if (!rosterHasMember)
+            return (true, acc?.Username ?? "");
+        if (NetworkUtils.IsLoopback(normIp) && IsLocalAdminToken(headers))
+            return (true, acc?.Username ?? SelfOwnerName);
+        if (acc is not null)
+            return (true, acc.Username);
+        return (false, "");
+    }
+
+    public SharingHealthSnapshot EvaluateCallerSharingHealth(
+        string? callerIp,
+        string? callerDeviceId,
+        string? callerName,
+        string? callerVersion = null,
+        bool applyVersionGate = true)
+    {
+        var now = NowUnix();
+        var normIp = string.IsNullOrWhiteSpace(callerIp) ? "" : NetworkUtils.NormalizeIp(callerIp);
+        var normDev = (callerDeviceId ?? "").Trim();
+        var resolvedName = (callerName ?? "").Trim();
+        var checkedAt = DateTimeOffset.FromUnixTimeSeconds((long)now).ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+
+        var activeEntries = _entries.Values
+            .Where(e => IsEntryActivelySharing(e) && now - e.LastSeenUnix <= OnlineTtlSeconds)
+            .ToList();
+
+        // 双方都携带非空 DeviceId 时严格按 DeviceId 判定，绝不因 Wi-Fi DHCP 复用同一 IP 误伤另一台设备；
+        // 仅当任一方缺少 DeviceId（如纯 Skill 无设备头或老客户端）时回退按 IP 匹配。
+        bool IsCurrentDeviceEntry(RegisteredLibraryEntry e)
+        {
+            if (!string.IsNullOrEmpty(normDev) && !string.IsNullOrWhiteSpace(e.DeviceId))
+                return e.DeviceId.Equals(normDev, StringComparison.OrdinalIgnoreCase);
+            return !string.IsNullOrEmpty(normIp) && e.Ip.Equals(normIp, StringComparison.OrdinalIgnoreCase);
+        }
+
+        static SharingHealthNodeInfo ToNode(RegisteredLibraryEntry e, bool isCurrent)
+        {
+            var probeAt = e.LastProbeUnix > 0
+                ? DateTimeOffset.FromUnixTimeSeconds((long)e.LastProbeUnix).ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")
+                : "";
+            return new SharingHealthNodeInfo(
+                Key: e.Key,
+                DeviceId: e.DeviceId ?? "",
+                OwnerName: e.Name,
+                LibName: e.LibName,
+                Reachability: string.IsNullOrWhiteSpace(e.ReachabilityState) ? "unknown" : e.ReachabilityState,
+                ConsecutiveFailures: e.ConsecutiveProbeFailures,
+                LastProbeError: e.LastProbeError ?? "",
+                LastProbeAt: probeAt,
+                LastProbeLatencyMs: e.LastProbeLatencyMs,
+                IsCurrentDevice: isCurrent);
+        }
+
+        var currentEntries = activeEntries.Where(IsCurrentDeviceEntry).ToList();
+        var currentUnreachable = currentEntries
+            .Where(e => e.ReachabilityState.Equals("unreachable", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        if (currentUnreachable.Count > 0)
+        {
+            var effVer = !string.IsNullOrWhiteSpace(callerVersion)
+                ? callerVersion.Trim()
+                : (currentUnreachable.Select(e => e.Version).FirstOrDefault(v => !string.IsNullOrWhiteSpace(v)) ?? "");
+            bool canPause = !applyVersionGate ||
+                            string.IsNullOrWhiteSpace(effVer) ||
+                            SemVerHelper.Compare(effVer, CrossLibraryPauseMinVersion) >= 0;
+            var nodes = currentUnreachable.Select(e => ToNode(e, true)).ToList();
+            var msg = canPause
+                ? "您的电脑可以连接院内登记中心，但其他同事持续无法访问您已共享的资料库（常见原因：Windows 防火墙阻止入站连接、网卡为公用网络或网络隔离）。为提醒及时处理，已暂时暂停本设备的跨库检索，本机检索不受影响；修复后将自动恢复，若暂时不便修复也可先关闭共享以立即恢复查他人库。"
+                : "您的资料库持续无法被其他同事访问，已暂时移出全院检索目标。请升级客户端至最新版并修复防火墙共享连接。";
+            return new SharingHealthSnapshot(
+                Status: canPause ? "blocked" : "degraded",
+                CrossLibraryPaused: canPause,
+                ReasonCode: "inbound_unreachable",
+                Message: msg,
+                AffectedNodes: nodes,
+                CheckedAt: checkedAt);
+        }
+
+        var currentIssues = currentEntries
+            .Where(e => e.ReachabilityState is "degraded" or "auth_issue" or "tls_issue")
+            .ToList();
+        if (currentIssues.Count > 0)
+        {
+            var first = currentIssues[0];
+            var (reasonCode, msg) = first.ReachabilityState switch
+            {
+                "auth_issue" => ("auth_issue", "其他设备已能连通您的资料库，但身份校验或部门花名册同步存在异常（非防火墙拦截）。请在工作台同步部门名单后重新检测。"),
+                "tls_issue" => ("tls_issue", "中心访问您的 HTTPS 资料库时遇到证书校验异常，请联系管理员核对证书配置。"),
+                _ => ("inbound_degraded", $"中心反向检测您的共享资料库暂未连通（连续失败 {first.ConsecutiveProbeFailures} 次），正在复检；若持续异常将暂停本设备的跨库检索。")
+            };
+            return new SharingHealthSnapshot(
+                Status: "degraded",
+                CrossLibraryPaused: false,
+                ReasonCode: reasonCode,
+                Message: msg,
+                AffectedNodes: currentIssues.Select(e => ToNode(e, true)).ToList(),
+                CheckedAt: checkedAt);
+        }
+
+        // 同账号其他设备异常：仅提醒，绝不连坐锁死当前正常设备
+        if (!string.IsNullOrEmpty(resolvedName))
+        {
+            var otherUnreachable = activeEntries
+                .Where(e => !IsCurrentDeviceEntry(e) &&
+                            IsSelfLibraryName(e.Name, resolvedName) &&
+                            e.ReachabilityState.Equals("unreachable", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (otherUnreachable.Count > 0)
+            {
+                var keys = string.Join("、", otherUnreachable.Select(e => e.Key));
+                return new SharingHealthSnapshot(
+                    Status: "degraded",
+                    CrossLibraryPaused: false,
+                    ReasonCode: "other_device_unreachable",
+                    Message: $"您名下的另一台设备（{keys}）已开启共享但其他同事持续无法访问，已暂时移出他人检索目标；当前设备检索不受影响。",
+                    AffectedNodes: otherUnreachable.Select(e => ToNode(e, false)).ToList(),
+                    CheckedAt: checkedAt);
+            }
+        }
+
+        return new SharingHealthSnapshot("ok", false, "", "", [], checkedAt);
+    }
+
+    public List<object> GetReachabilitySummary()
+    {
+        var now = NowUnix();
+        return _entries.Values
+            .Where(e => IsEntryActivelySharing(e) && now - e.LastSeenUnix <= OnlineTtlSeconds)
+            .OrderBy(e => e.ReachabilityState.Equals("unreachable", StringComparison.OrdinalIgnoreCase) ? 0 :
+                          e.ReachabilityState.Equals("degraded", StringComparison.OrdinalIgnoreCase) ? 1 : 2)
+            .ThenBy(e => e.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(e => (object)new
+            {
+                key = e.Key,
+                libKey = PeerAuthService.MakePublicLibKey(e.Key),
+                name = e.Name,
+                libName = e.LibName,
+                deviceId = e.DeviceId ?? "",
+                version = e.Version,
+                reachability = string.IsNullOrWhiteSpace(e.ReachabilityState) ? "unknown" : e.ReachabilityState,
+                consecutiveFailures = e.ConsecutiveProbeFailures,
+                lastProbeError = e.LastProbeError ?? "",
+                lastProbeAt = e.LastProbeUnix > 0
+                    ? DateTimeOffset.FromUnixTimeSeconds((long)e.LastProbeUnix).ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")
+                    : "",
+                lastProbeLatencyMs = e.LastProbeLatencyMs
+            })
+            .ToList();
     }
 
     /// <param name="verifiedSelfName">
@@ -1585,7 +2084,7 @@ public sealed class RegistryHubStore
     public List<Dictionary<string, object>> GetOnlineLibrariesForSkill(int max = 200, string verifiedSelfName = "")
     {
         if (PruneExpired() > 0) SaveToDisk();
-        double now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        double now = NowUnix();
         var list = new List<Dictionary<string, object>>();
         foreach (var e in _entries.Values)
         {
@@ -1640,7 +2139,7 @@ public sealed class RegistryHubStore
     public List<RegisteredLibraryEntry> GetOnlineLibraryEntries(int max = 200)
     {
         if (PruneExpired() > 0) SaveToDisk();
-        double now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        double now = NowUnix();
         return _entries.Values
             .Where(e => now - e.LastSeenUnix <= OnlineTtlSeconds && SkillVisibleLibrary(e))
             .OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase)
@@ -2594,7 +3093,8 @@ public static class RegistryHubServerHost
         RegistryHubStore store,
         Func<WorkspaceConfig> getConfig,
         int port,
-        System.Security.Cryptography.X509Certificates.X509Certificate2? certificate = null)
+        System.Security.Cryptography.X509Certificates.X509Certificate2? certificate = null,
+        bool enableBackgroundProbe = true)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
@@ -2639,6 +3139,24 @@ public static class RegistryHubServerHost
         }
 
         var app = builder.Build();
+        if (enableBackgroundProbe)
+        {
+            app.Lifetime.ApplicationStarted.Register(() =>
+            {
+                var stopping = app.Lifetime.ApplicationStopping;
+                _ = Task.Run(async () =>
+                {
+                    while (!stopping.IsCancellationRequested)
+                    {
+                        try { await Task.Delay(TimeSpan.FromSeconds(15), stopping).ConfigureAwait(false); }
+                        catch (OperationCanceledException) { break; }
+                        try { await store.RunReverseProbeBatchAsync(forceAllActive: false, stopping).ConfigureAwait(false); }
+                        catch (OperationCanceledException) { break; }
+                        catch { }
+                    }
+                }, stopping);
+            });
+        }
         // P3：中心的基础安全响应头。中心是全院唯一的信任锚，页面里既渲染库名也渲染 URL，
         // 不加 nosniff 就允许浏览器把响应当脚本执行、不加 X-Frame-Options 就能被第三方站点套 iframe
         // 做点击劫持（诱导管理员点「删除账号」）。
@@ -2838,7 +3356,18 @@ public static class RegistryHubServerHost
             // 复审 A-4：未签名的「按姓名查询」每来源每分钟最多 30 次（签名请求来自正常客户端心跳，不计）
             if (!string.IsNullOrWhiteSpace(name) && !ctx.Request.Headers.ContainsKey("X-LanDoc-Sig") && !nameQueryLimiter.Allow(ip))
                 return Results.Json(new { error = "too many name queries, slow down" }, statusCode: 429);
-            var libs = store.GetVisibleLibraries(ip, name, ExtractHeaders(ctx), ctx.Request.Method, pathAndQuery, getConfig().Fence.AllowedIntranetCidrs);
+            var headers = ExtractHeaders(ctx);
+            var libs = store.GetVisibleLibrariesCore(ip, name, headers, ctx.Request.Method, pathAndQuery, getConfig().Fence.AllowedIntranetCidrs,
+                out var resolvedCallerName, out var callerProven);
+            var callerDev = headers.TryGetValue("X-LanDoc-Device", out var dv) ? dv : "";
+            var callerVer = headers.TryGetValue("X-LanDoc-Client-Version", out var cv) ? cv : "";
+            var sharingHealth = store.EvaluateCallerSharingHealth(ip, callerDev, callerProven ? resolvedCallerName : "", callerVer);
+            if (sharingHealth.CrossLibraryPaused)
+            {
+                // 保持 200 OK + 结构化 sharing_health，避免触发客户端把 403 当成中心宕机而回退 24h 缓存；
+                // 下发列表仅保留调用者自己（移除所有他人库）。
+                libs = libs.Where(x => string.Equals(Convert.ToString(x["ip"]), ip, StringComparison.OrdinalIgnoreCase)).ToList();
+            }
             var (release, flavor) = store.GetPublishedReleaseWithFlavor(getConfig());
             var payload = new
             {
@@ -2851,6 +3380,7 @@ public static class RegistryHubServerHost
                 update_flavor = release.Available ? flavor : "",
                 roster_version = store.RosterVersion,
                 server_time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                sharing_health = sharingHealth,
                 libraries = libs
             };
             // 复审 A-2：响应带签名头（X-LanDoc-Device/Ts/Sig/Nonce），对端中心桥接时验签；老客户端忽略这些头
@@ -2873,6 +3403,12 @@ public static class RegistryHubServerHost
                 var (bodyJson, bodySha) = await ReadRawBodyAsync(ctx);
                 using var doc = JsonDocument.Parse(bodyJson);
                 var entry = store.Register(ip, doc.RootElement, ExtractHeaders(ctx), ctx.Request.Method, ctx.Request.Path + ctx.Request.QueryString.Value, bodySha);
+                if (enableBackgroundProbe && RegistryHubStore.IsEntryActivelySharing(entry) && entry.LastProbeUnix <= 0)
+                {
+                    var keyToProbe = entry.Key;
+                    _ = Task.Run(() => store.ProbeSingleEntryAsync(keyToProbe, bypassWarmup: false, app.Lifetime.ApplicationStopping));
+                }
+                var sharingHealth = store.EvaluateCallerSharingHealth(ip, entry.DeviceId, entry.Name, entry.Version);
                 var (release, flavor) = store.GetPublishedReleaseWithFlavor(getConfig());
                 var latestVer = release.Available ? release.Version : AppConstants.Version;
                 bool upgrade = release.Available && SemVerHelper.Compare(latestVer, entry.Version) > 0;
@@ -2894,7 +3430,8 @@ public static class RegistryHubServerHost
                     verified = entry.Verified,
                     // 中心自己的软件版本：客户端据此决定后续请求用 v2 签名还是旧格式（老中心不认识 v2 签名）
                     hub_version = AppConstants.Version,
-                    roster_version = store.RosterVersion
+                    roster_version = store.RosterVersion,
+                    sharing_health = sharingHealth
                 });
             }
             catch (UnauthorizedAccessException ex)
@@ -3385,18 +3922,41 @@ public static class RegistryHubServerHost
             });
         });
 
+        app.MapPost("/api/v2/hub/probe-self", async (HttpContext ctx) =>
+        {
+            if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
+            var headers = ExtractHeaders(ctx);
+            var pathAndQuery = ctx.Request.Path + ctx.Request.QueryString.Value;
+            var (authorized, callerName) = store.AuthorizeProbeSelfRequest(ip, headers, ctx.Request.Method, pathAndQuery);
+            if (!authorized)
+                return Results.Json(new { ok = false, error = "未认证的复检请求，请登录后重试" }, statusCode: 403);
+            var callerDev = headers.TryGetValue("X-LanDoc-Device", out var dv) ? dv : "";
+            var callerVer = headers.TryGetValue("X-LanDoc-Client-Version", out var cv) ? cv : "";
+            var (probed, health) = await store.ProbeSelfForCallerAsync(ip, callerDev, callerName, callerVer, ctx.RequestAborted).ConfigureAwait(false);
+            return Results.Json(new
+            {
+                ok = true,
+                probed,
+                sharing_health = health
+            });
+        });
+
         app.MapGet("/api/v2/hub/skill/libs", (HttpContext ctx) =>
         {
             if (!GuardCidr(ctx, out var ip)) return Results.Json(new { error = "cidr not allowed" }, statusCode: ctx.Response.StatusCode);
             var id = ResolveSkillIdentity(ctx, ip);
             if (id.Fail is not null) return id.Fail;
+            var sharingHealth = store.EvaluateCallerSharingHealth(ip, null, id.Name, RegistryHubStore.CrossLibraryPauseMinVersion, applyVersionGate: false);
             var libs = store.GetOnlineLibrariesForSkill(200, id.Name);
+            if (sharingHealth.CrossLibraryPaused)
+                libs = libs.Where(x => x.TryGetValue("is_self", out var s) && s is bool b && b).ToList();
             return Results.Json(new
             {
                 ok = true,
                 username = id.Name,
                 authMode = id.Mode,
                 count = libs.Count,
+                sharing_health = sharingHealth,
                 // v1.3.2 #5：每条附 is_self（按中心已验真身份 id.Name 判定）；其余字段不变
                 libraries = libs
             });
@@ -3415,6 +3975,21 @@ public static class RegistryHubServerHost
             if (query.Length == 0) return Results.Json(new { ok = false, error = "q required" }, statusCode: 400);
             if (query.Length > 200) query = query[..200];
             var libSelector = (q["lib"].ToString() ?? "").Trim();
+            var sharingHealth = store.EvaluateCallerSharingHealth(ip, null, id.Name, RegistryHubStore.CrossLibraryPauseMinVersion, applyVersionGate: false);
+            if (sharingHealth.CrossLibraryPaused)
+            {
+                bool onlySelfSelected = !string.IsNullOrEmpty(libSelector) && RegistryHubStore.IsSelfLibraryName(libSelector, id.Name);
+                if (!onlySelfSelected)
+                {
+                    return Results.Json(new
+                    {
+                        ok = false,
+                        sharing_health_blocked = true,
+                        sharing_health = sharingHealth,
+                        error = sharingHealth.Message
+                    }, statusCode: 403);
+                }
+            }
             var extFilter = (q["ext"].ToString() ?? "").Trim();
             int limit = int.TryParse(q["limit"].ToString(), out var lim) ? Math.Clamp(lim, 1, 20) : 8;
             // v1.3.4 #6：field=all|title。以前完全没有读这个参数——纯 Skill 通道的「仅标题」在中心这一跳被静默丢掉。
@@ -3527,6 +4102,18 @@ public static class RegistryHubServerHost
             var entry = store.GetOnlineLibraryEntries().FirstOrDefault(e => RegistryHubStore.MatchesLibSelector(e, libSelector));
             if (entry is null)
                 return Results.Json(new { ok = false, error = "未找到该知识库（可能已下线）" }, statusCode: 404);
+
+            var sharingHealth = store.EvaluateCallerSharingHealth(ip, null, id.Name, RegistryHubStore.CrossLibraryPauseMinVersion, applyVersionGate: false);
+            if (sharingHealth.CrossLibraryPaused && !RegistryHubStore.IsSelfLibraryName(entry.Name, id.Name))
+            {
+                return Results.Json(new
+                {
+                    ok = false,
+                    sharing_health_blocked = true,
+                    sharing_health = sharingHealth,
+                    error = sharingHealth.Message
+                }, statusCode: 403);
+            }
 
             // P2-3：纯 Skill 中心代理一律普通成员 → 拒绝含路径分隔符的 path=（防目录名枚举预言机），
             // 不再原样转发给同事库；精确取表请用 doc_ref。
@@ -3668,7 +4255,7 @@ public static class RegistryHubServerHost
     // 套接字 TIME_WAIT 堆积、句柄数上涨，中心机高峰期会被自己的代理拖垮。
     // 禁代理 / 禁 Cookie / 禁自动重定向与原 CreateIntranetHttpClient 语义一致；
     // 同事库自签名 HTTPS 的 TLS 校验策略也与原行为一致（不做指纹固定，交给系统信任链）。
-    private static readonly HttpClient PeerProxyHttp = new(new System.Net.Http.SocketsHttpHandler
+    internal static readonly HttpClient PeerProxyHttp = new(new System.Net.Http.SocketsHttpHandler
     {
         PooledConnectionLifetime = TimeSpan.FromMinutes(2),
         UseProxy = false,

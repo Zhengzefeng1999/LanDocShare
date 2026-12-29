@@ -334,6 +334,7 @@ public sealed class LanDocRuntimeHost : IAsyncDisposable
 
         Fence.StatusChanged += _ => RuntimeStatusChanged?.Invoke();
         Coordinator.StateChanged += () => RuntimeStatusChanged?.Invoke();
+        Federation.SharingHealthChanged += _ => RuntimeStatusChanged?.Invoke();
     }
 
     public int GetSharedDocCount()

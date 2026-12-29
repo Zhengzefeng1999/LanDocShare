@@ -259,14 +259,28 @@ public static class McpEndpointHandler
                 return count == 0 ? $"当前节点未命中「{q}」。" : sbLocal.ToString();
             }
 
+            if (isOwner && federation.CurrentSharingHealth.CrossLibraryPaused && !string.IsNullOrWhiteSpace(owner))
+            {
+                bool isSelfTarget = owner.Equals(currentNode.OwnerName, StringComparison.OrdinalIgnoreCase) ||
+                                    owner.Equals("self", StringComparison.OrdinalIgnoreCase) ||
+                                    readableLibraries.Any(l => l.Profile.Name.Equals(owner, StringComparison.OrdinalIgnoreCase) ||
+                                                               l.Profile.Id.Equals(owner, StringComparison.OrdinalIgnoreCase));
+                if (!isSelfTarget)
+                    return $"【共享单向通信异常】{federation.CurrentSharingHealth.Message}";
+            }
+
             IReadOnlyCollection<string>? filter = string.IsNullOrWhiteSpace(owner) ? null : [owner!];
             var fed = await federation.SearchAcrossLibrariesAsync(currentNode, readableLibraries, isOwner, q, filter, null, 8, 20, strictAnd: false, ct: ct,
                 pathIsolation: !fullPaths);
             Record(toolName, q, fed.Results.Count, false, owner ?? "");
+            var pausedNotice = fed.CrossLibraryPaused
+                ? $"【提示：本设备存在共享单向通信异常，已暂停跨库检索，以下仅含本机结果】{fed.SharingHealth?.Message}\n\n"
+                : "";
             if (fed.Results.Count == 0)
-                return $"已检索 {fed.LibrariesAnswered}/{fed.LibrariesQueried} 个在线知识库，未找到包含「{q}」的文档。";
+                return $"{pausedNotice}已检索 {fed.LibrariesAnswered}/{fed.LibrariesQueried} 个在线知识库，未找到包含「{q}」的文档。";
 
             var sb = new StringBuilder();
+            if (pausedNotice.Length > 0) sb.Append(pausedNotice);
             sb.AppendLine($"「{q}」在 {fed.LibrariesAnswered}/{fed.LibrariesQueried} 个在线库中共命中 {fed.Results.Count} 条（耗时 {fed.ElapsedMs} ms）：\n");
             int idxNo = 1;
             foreach (var r in fed.Results)
@@ -298,6 +312,8 @@ public static class McpEndpointHandler
             if (!LibraryServerBuilder.IsCurrentNode(currentNode, selector))
             {
                 if (!isOwner) return "请直接连接目标知识库，由目标库验证访问权限。";
+                if (federation.CurrentSharingHealth.CrossLibraryPaused)
+                    return $"【共享单向通信异常】{federation.CurrentSharingHealth.Message}";
                 var remote = await federation.FetchRemoteTablesAsync(selector, path, libId, ct, docRef);
                 Record(toolName, "", remote is null ? 0 : 1, false, libId);
                 return remote is null ? "未能从目标知识库获取表格（路径不存在或无权限）。" : remote.Value.GetRawText();

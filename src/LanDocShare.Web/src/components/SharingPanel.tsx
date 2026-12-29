@@ -20,6 +20,7 @@ import {
   buildSharingSummary,
   countNodeSharedLibs,
   DiscoveredLib,
+  FirewallDiagnosisInfo,
   resolveNodeSharedLibraries,
 } from '../api';
 import { SearchHealth } from './SearchHealth';
@@ -30,9 +31,10 @@ interface Props {
   onRefresh: () => void;
   onNotify: (msg: string) => void;
   onJumpToSearchLib: (ownerName: string) => void;
+  onOpenFirewallPreflight?: (note: string, diag?: FirewallDiagnosisInfo) => void;
 }
 
-export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, onJumpToSearchLib }) => {
+export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, onJumpToSearchLib, onOpenFirewallPreflight }) => {
   // P2-15 同一口径（fail-closed）：isAdmin 字段缺失一律按「非管理员」处理，绝不缺省 true。
   const isAdmin = dashboard.account?.isAdmin === true;
   const isSuperAdmin = dashboard.account?.isSuperAdmin ?? false;
@@ -41,6 +43,21 @@ export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, 
   const [discovered, setDiscovered] = useState<DiscoveredLib[]>([]);
   const [loadingDisc, setLoadingDisc] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  // v1.3.9 方案 1：本机入站防火墙就绪状态（只读自检，零中心流量，未共享用户也能提前看到）
+  const [localDiag, setLocalDiag] = useState<FirewallDiagnosisInfo | null>(null);
+  const [loadingLocalDiag, setLoadingLocalDiag] = useState(false);
+
+  const loadLocalInboundReadiness = () => {
+    setLoadingLocalDiag(true);
+    apiFetch<{ ok: boolean; diagnosis?: FirewallDiagnosisInfo }>('/api/v2/admin/sharing-health/diagnose')
+      .then((res) => { if (res.diagnosis) setLocalDiag(res.diagnosis); })
+      .catch(() => {})
+      .finally(() => setLoadingLocalDiag(false));
+  };
+
+  useEffect(() => {
+    if (subTab === 'myshare') loadLocalInboundReadiness();
+  }, [subTab]);
   // 复审第十轮 F-15：首载期间不再闪现「暂无在线」空态；连点「刷新列表」时只认最新一次响应
   const [discState, setDiscState] = useState<'idle' | 'loading' | 'done' | 'error'>('idle');
   const discSeqRef = React.useRef(0);
@@ -390,6 +407,64 @@ export const SharingPanel: React.FC<Props> = ({ dashboard, onRefresh, onNotify, 
               <Download className={`h-3.5 w-3.5 ${syncing ? 'animate-bounce' : ''}`} />
               {syncing ? '同步中…' : '从中心同步名单'}
             </button>
+          </div>
+
+          {/* v1.3.9 方案 1：本机入站就绪预检状态（未开启共享时也能提前知道防火墙是否放行） */}
+          <div
+            className={`mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
+              localDiag && !localDiag.inboundReady
+                ? 'border-amber-300 bg-amber-50/80 text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200'
+                : 'border-slate-200 bg-slate-50/70 text-slate-700 dark:border-zinc-800 dark:bg-zinc-800/40 dark:text-zinc-300'
+            }`}
+          >
+            <div className="min-w-0 flex-1">
+              <span className="font-semibold">本机入站连接预检：</span>
+              {loadingLocalDiag && !localDiag ? (
+                <span className="text-slate-400">正在检查本机防火墙规则…</span>
+              ) : localDiag ? (
+                localDiag.inboundReady ? (
+                  <span className="text-emerald-700 dark:text-emerald-400">
+                    已就绪（防火墙：{localDiag.firewallProfilesEnabled || '未知'} · 网络：{localDiag.networkCategory}）
+                  </span>
+                ) : (
+                  <span>
+                    <strong className="text-amber-800 dark:text-amber-300">
+                      {hasDeptShared ? '检测到防火墙可能阻止他人访问' : '防火墙尚未放行（不影响查他人库，将来开启共享前需修复）'}
+                    </strong>
+                    {' · '}
+                    {localDiag.diagnosticNote}
+                  </span>
+                )
+              ) : (
+                <span className="text-slate-400">暂未读取到本机防火墙状态</span>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                disabled={loadingLocalDiag}
+                onClick={loadLocalInboundReadiness}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+              >
+                {loadingLocalDiag ? '检查中…' : '刷新预检'}
+              </button>
+              {localDiag && (
+                <button
+                  type="button"
+                  onClick={() => onOpenFirewallPreflight?.(
+                    localDiag.inboundReady ? '' : localDiag.diagnosticNote,
+                    localDiag
+                  )}
+                  className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold ${
+                    localDiag.inboundReady
+                      ? 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300'
+                      : 'bg-amber-600 text-white hover:bg-amber-700'
+                  }`}
+                >
+                  {localDiag.inboundReady ? '查看详情' : '修复 / 查看详情'}
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">

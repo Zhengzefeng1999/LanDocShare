@@ -1305,6 +1305,9 @@ public sealed class LibraryIndex : IDisposable
         };
         var conn = new SqliteConnection(builder.ToString());
         conn.Open();
+        // v1.3.9：为连接配置 32 MB 内存页缓存与内存临时排序（纯进程内堆内存，无 mmap 文件句柄占用风险），
+        // 明显降低 2~3 万篇超大库在冷查及多轮 FTS/短词排序时的磁盘回读。
+        ExecuteNonQuery(conn, "PRAGMA cache_size=-32768; PRAGMA temp_store=MEMORY;");
         return conn;
     }
 
@@ -2446,9 +2449,10 @@ public sealed class LibraryIndex : IDisposable
         string FtsPhrase(string term)
             => titleOnly ? $"title : \"{term.Replace("\"", "\"\"")}\"" : $"\"{term.Replace("\"", "\"\"")}\"";
 
-        // 1) FTS5 主索引精确 AND 查询（并叠加短词、路径和排除词 SQL 精确过滤）
+        // 1) FTS5 主索引精确 AND 查询：longTerms 已由 FTS5 trigram MATCH 精确命中 title/content，
+        //    只需在 SQL WHERE 中补验 shortTerms（<3 字）和排除词，避免对所有 FTS 候选逐行扫描 documents.content。
         var matchAnd = string.Join(" AND ", longTerms.Select(FtsPhrase));
-        foreach (var row in RunFtsCandidateQuery(matchAnd, include, exclude, dirFilter, candidateCap, includeWithdrawn, extension, titleOnly, ct))
+        foreach (var row in RunFtsCandidateQuery(matchAnd, shortTerms, exclude, dirFilter, candidateCap, includeWithdrawn, extension, titleOnly, ct))
             collected.TryAdd(row.RelPath, (row.Title, row.Ext, row.Score, row.Content, row.Withdrawn, row.TableCount));
 
         // 2) 若有长词出现在文件夹路径（rel_path，不在 FTS 正文表里）中且命中不足，补跑一次 FTS5 OR 候选 + 全词（含路径）AND 过滤
@@ -2523,7 +2527,7 @@ public sealed class LibraryIndex : IDisposable
         for (int i = 0; i < longTerms.Length; i++)
         {
             var p = $"$pl{i}";
-            pathLongClauses.Add($"instr(lower(documents.rel_path), lower({p})) > 0");
+            pathLongClauses.Add(InstrExpr("documents.rel_path", p, longTerms[i]));
             cmd.Parameters.AddWithValue(p, longTerms[i]);
         }
 
@@ -2531,13 +2535,13 @@ public sealed class LibraryIndex : IDisposable
         for (int i = 0; i < requiredAllTerms.Length; i++)
         {
             var p = $"$req{i}";
-            sbWhere.Append($" AND (instr(lower(documents.title), lower({p})) > 0 OR instr(lower(documents.rel_path), lower({p})) > 0 OR instr(lower(documents.content), lower({p})) > 0)");
+            sbWhere.Append($" AND {TermMatchClause(p, requiredAllTerms[i], titleOnly: false)}");
             cmd.Parameters.AddWithValue(p, requiredAllTerms[i]);
         }
         for (int i = 0; i < excludeTerms.Length; i++)
         {
             var p = $"$exc{i}";
-            sbWhere.Append($" AND NOT (instr(lower(documents.title), lower({p})) > 0 OR instr(lower(documents.rel_path), lower({p})) > 0 OR instr(lower(documents.content), lower({p})) > 0)");
+            sbWhere.Append($" AND NOT ({TermMatchClause(p, excludeTerms[i], titleOnly: false)})");
             cmd.Parameters.AddWithValue(p, excludeTerms[i]);
         }
         if (!string.IsNullOrWhiteSpace(dirFilter))
@@ -2609,13 +2613,13 @@ public sealed class LibraryIndex : IDisposable
             for (int i = 0; i < requiredAllTerms.Length; i++)
             {
                 var p = $"$req{i}";
-                sbWhere.Append($" AND {TermMatchClause(p, titleOnly)}");
+                sbWhere.Append($" AND {TermMatchClause(p, requiredAllTerms[i], titleOnly)}");
                 cmd.Parameters.AddWithValue(p, requiredAllTerms[i]);
             }
             for (int i = 0; i < excludeTerms.Length; i++)
             {
                 var p = $"$exc{i}";
-                sbWhere.Append($" AND NOT ({TermMatchClause(p, titleOnly)})");
+                sbWhere.Append($" AND NOT ({TermMatchClause(p, excludeTerms[i], titleOnly)})");
                 cmd.Parameters.AddWithValue(p, excludeTerms[i]);
             }
 
@@ -2756,80 +2760,111 @@ public sealed class LibraryIndex : IDisposable
         var cols = GetColumns(conn, "documents");
         bool hasWithdrawn = cols.Contains("withdrawn");
         bool hasTableCount = cols.Contains("table_count");
-
-        using var cmd = conn.CreateCommand();
-        var termClauses = new List<string>();
-        for (int i = 0; i < terms.Length; i++)
-        {
-            var p = $"$t{i}";
-            termClauses.Add(TermMatchClause(p, titleOnly));
-            cmd.Parameters.AddWithValue(p, terms[i]);
-        }
-
-        var where = new StringBuilder("(" + string.Join(useOr ? " OR " : " AND ", termClauses) + ")");
-        for (int i = 0; i < excludeTerms.Length; i++)
-        {
-            var p = $"$ex{i}";
-            where.Append($" AND NOT ({TermMatchClause(p, titleOnly)})");
-            cmd.Parameters.AddWithValue(p, excludeTerms[i]);
-        }
-        if (!string.IsNullOrWhiteSpace(dirFilter))
-        {
-            where.Append(" AND instr(documents.rel_path, $dir) = 1");
-            cmd.Parameters.AddWithValue("$dir", dirFilter.Trim('/', '\\') + "/");
-        }
-        if (!includeWithdrawn && hasWithdrawn)
-            where.Append(" AND documents.withdrawn = 0");
-        AddExtensionFilter(cmd, where, extension);
-        where.Append(DirectMountTableFilterSql(cols));   // P1-15：直连挂载时统一过滤表格类文件
-
         string wCol = hasWithdrawn ? "documents.withdrawn" : "0";
         string tcCol = hasTableCount ? "documents.table_count" : "-1";
 
-        cmd.CommandText = $"""
-            SELECT documents.rel_path, documents.title, COALESCE(documents.ext, ''),
-                   documents.content, {wCol}, {tcCol}
-            FROM documents
-            WHERE {where}
-            ORDER BY (instr(lower(documents.title), lower($t0)) > 0) DESC, length(documents.content) ASC
-            LIMIT $scanCap
-            """;
-        cmd.Parameters.AddWithValue("$scanCap", Math.Max(limit * 8, 200));
-
+        int scanCap = Math.Max(limit * 8, 200);
         var scored = new List<SearchHitDto>();
-        using var r = ExecuteReaderCancellable(cmd, ct);
-        while (r.Read())
-        {
-            var rel = r.GetString(0);
-            var title = r.GetString(1);
-            var ext = r.GetString(2);
-            var raw = r.IsDBNull(3) ? "" : r.GetString(3);
-            bool withdrawn = r.GetInt32(4) != 0;
-            int tc = r.GetInt32(5);
-            if (tc < 0) tc = CountTablesFast(raw);
+        var titleHitT0 = InstrExpr("documents.title", "$t0", terms[0]);
 
-            double relevance = 0;
-            foreach (var term in terms)
+        void CollectSubstringRows(string whereClause, string orderByClause, int rowLimit)
+        {
+            if (rowLimit <= 0) return;
+            using var cmd = conn.CreateCommand();
+            for (int i = 0; i < terms.Length; i++)
+                cmd.Parameters.AddWithValue($"$t{i}", terms[i]);
+            for (int i = 0; i < excludeTerms.Length; i++)
+                cmd.Parameters.AddWithValue($"$ex{i}", excludeTerms[i]);
+            if (!string.IsNullOrWhiteSpace(dirFilter))
+                cmd.Parameters.AddWithValue("$dir", dirFilter.Trim('/', '\\') + "/");
+            if (extension.Length > 0)
+                cmd.Parameters.AddWithValue("$ext", extension);
+            cmd.Parameters.AddWithValue("$scanCap", rowLimit);
+
+            cmd.CommandText = $"""
+                SELECT documents.rel_path, documents.title, COALESCE(documents.ext, ''),
+                       documents.content, {wCol}, {tcCol}
+                FROM documents
+                WHERE {whereClause}
+                ORDER BY {orderByClause}
+                LIMIT $scanCap
+                """;
+
+            using var r = ExecuteReaderCancellable(cmd, ct);
+            while (r.Read())
             {
-                if (title.Equals(term, StringComparison.OrdinalIgnoreCase)) relevance += 18.0;
-                else if (title.Contains(term, StringComparison.OrdinalIgnoreCase)) relevance += 10.0;
-                else if (!titleOnly && rel.Contains(term, StringComparison.OrdinalIgnoreCase)) relevance += 5.0;
+                var rel = r.GetString(0);
+                var title = r.GetString(1);
+                var ext = r.GetString(2);
+                var raw = r.IsDBNull(3) ? "" : r.GetString(3);
+                bool withdrawn = r.GetInt32(4) != 0;
+                int tc = r.GetInt32(5);
+                if (tc < 0) tc = CountTablesFast(raw);
+
+                double relevance = 0;
+                foreach (var term in terms)
+                {
+                    if (title.Equals(term, StringComparison.OrdinalIgnoreCase)) relevance += 18.0;
+                    else if (title.Contains(term, StringComparison.OrdinalIgnoreCase)) relevance += 10.0;
+                    else if (!titleOnly && rel.Contains(term, StringComparison.OrdinalIgnoreCase)) relevance += 5.0;
+                    if (!titleOnly)
+                    {
+                        int bodyHits = CountOccurrencesBounded(raw, term, maxCount: 25);
+                        relevance += Math.Log2(1 + bodyHits) * 2.5;
+                    }
+                }
+                // v1.3.2 #2：仅标题模式下不拿正文算共现/摘要，避免把正文内容当成“标题命中”的依据。
+                var snippets = titleOnly ? [$"<<{title}>>"] : BuildMultiWindowSnippets(raw, terms);
                 if (!titleOnly)
                 {
-                    int bodyHits = CountOccurrencesBounded(raw, term, maxCount: 25);
-                    relevance += Math.Log2(1 + bodyHits) * 2.5;
+                    int maxCooccur = ComputeMaxWindowDistinctTerms(raw, terms, windowChars: 220);
+                    if (maxCooccur >= 2) relevance += 4.5 * (maxCooccur - 1);
                 }
-            }
-            // v1.3.2 #2：仅标题模式下不拿正文算共现/摘要，避免把正文内容当成“标题命中”的依据。
-            var snippets = titleOnly ? [$"<<{title}>>"] : BuildMultiWindowSnippets(raw, terms);
-            if (!titleOnly)
-            {
-                int maxCooccur = ComputeMaxWindowDistinctTerms(raw, terms, windowChars: 220);
-                if (maxCooccur >= 2) relevance += 4.5 * (maxCooccur - 1);
-            }
 
-            double bm25LikeScore = -Math.Round(Math.Max(1.0, relevance), 2);
-            scored.Add(new SearchHitDto(rel, title, ext, bm25LikeScore, titleOnly ? title : string.Join(" … ", snippets), snippets, tc, withdrawn));
+                double bm25LikeScore = -Math.Round(Math.Max(1.0, relevance), 2);
+                scored.Add(new SearchHitDto(rel, title, ext, bm25LikeScore, titleOnly ? title : string.Join(" … ", snippets), snippets, tc, withdrawn));
+            }
+        }
+
+        var sharedTail = new StringBuilder();
+        for (int i = 0; i < excludeTerms.Length; i++)
+            sharedTail.Append($" AND NOT ({TermMatchClause($"$ex{i}", excludeTerms[i], titleOnly)})");
+        if (!string.IsNullOrWhiteSpace(dirFilter))
+            sharedTail.Append(" AND instr(documents.rel_path, $dir) = 1");
+        if (!includeWithdrawn && hasWithdrawn)
+            sharedTail.Append(" AND documents.withdrawn = 0");
+        if (extension.Length > 0)
+            sharedTail.Append(" AND ltrim(lower(documents.ext), '.') = $ext");
+        sharedTail.Append(DirectMountTableFilterSql(cols));   // P1-15：直连挂载时统一过滤表格类文件
+
+        if (!titleOnly && !useOr)
+        {
+            // v1.3.9：两阶段标题优先扫描（与原 ORDER BY (title命中$t0) DESC, length(content) ASC LIMIT $scanCap 严格等价）：
+            // 阶段 1 先只筛选标题命中 $t0 的文档——SQLite 无需为其余 98% 不命中标题的文档读出巨大的 content 溢出页；
+            // 若已攒满 scanCap（例如大库高频词「防洪」「水库」），直接跳过阶段 2 全表正文扫描。
+            var phase1Where = new StringBuilder(titleHitT0);
+            for (int i = 1; i < terms.Length; i++)
+                phase1Where.Append($" AND {TermMatchClause($"$t{i}", terms[i], titleOnly: false)}");
+            phase1Where.Append(sharedTail);
+            CollectSubstringRows(phase1Where.ToString(), "length(documents.content) ASC", scanCap);
+
+            int remaining = scanCap - scored.Count;
+            if (remaining > 0)
+            {
+                var termClauses = new List<string> { $"({InstrExpr("documents.rel_path", "$t0", terms[0])} OR {InstrExpr("documents.content", "$t0", terms[0])})" };
+                for (int i = 1; i < terms.Length; i++)
+                    termClauses.Add(TermMatchClause($"$t{i}", terms[i], titleOnly: false));
+                var phase2Where = $"NOT ({titleHitT0}) AND (" + string.Join(" AND ", termClauses) + ")" + sharedTail;
+                CollectSubstringRows(phase2Where, "length(documents.content) ASC", remaining);
+            }
+        }
+        else
+        {
+            var termClauses = new List<string>();
+            for (int i = 0; i < terms.Length; i++)
+                termClauses.Add(TermMatchClause($"$t{i}", terms[i], titleOnly));
+            var where = "(" + string.Join(useOr ? " OR " : " AND ", termClauses) + ")" + sharedTail;
+            CollectSubstringRows(where, $"({titleHitT0}) DESC, length(documents.content) ASC", scanCap);
         }
 
         return scored
@@ -2846,13 +2881,30 @@ public sealed class LibraryIndex : IDisposable
     }
 
     /// <summary>
+    /// v1.3.9：SQLite 内置 lower() 仅折叠 ASCII A-Z；若检索词不含 ASCII 字母（如纯中文/数字词），
+    /// 直接用 instr(col, param) 与 instr(lower(col), lower(param)) 完全等价，且避免对整篇正文拷贝转小写。
+    /// </summary>
+    private static bool HasAsciiLetter(string s)
+    {
+        foreach (var ch in s)
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'))
+                return true;
+        return false;
+    }
+
+    private static string InstrExpr(string column, string param, string term)
+        => HasAsciiLetter(term)
+            ? $"instr(lower({column}), lower({param})) > 0"
+            : $"instr({column}, {param}) > 0";
+
+    /// <summary>
     /// v1.3.2 #2：词命中条件（全文 / 仅标题两种口径）。
     /// 仅标题模式只碰 documents.title——路径与正文绝不参与，否则“仅标题”就成了摆设。
     /// </summary>
-    private static string TermMatchClause(string param, bool titleOnly)
+    private static string TermMatchClause(string param, string term, bool titleOnly)
         => titleOnly
-            ? $"instr(lower(documents.title), lower({param})) > 0"
-            : $"(instr(lower(documents.title), lower({param})) > 0 OR instr(lower(documents.rel_path), lower({param})) > 0 OR instr(lower(documents.content), lower({param})) > 0)";
+            ? InstrExpr("documents.title", param, term)
+            : $"({InstrExpr("documents.title", param, term)} OR {InstrExpr("documents.rel_path", param, term)} OR {InstrExpr("documents.content", param, term)})";
 
     /// <summary>
     /// v1.3.2 #11：带取消令牌的读取。请求超时 / 客户端断开时 <paramref name="ct"/> 取消 → cmd.Cancel()，

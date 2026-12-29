@@ -4009,7 +4009,7 @@ public static class RegistryHubServerHost
             var unreachable = new List<string>();
             int answered = 0;
             var requestId = Guid.NewGuid().ToString("N");
-            var budget = TimeSpan.FromSeconds(8);
+            var budget = TimeSpan.FromSeconds(9);
             var clock = System.Diagnostics.Stopwatch.StartNew();
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
             cts.CancelAfter(budget);
@@ -4265,8 +4265,8 @@ public static class RegistryHubServerHost
         MaxConnectionsPerServer = 16
     })
     {
-        // 总超时只是兑底；单次请求的真实超时由各自的 linked CTS 控制（搜索 8s / 取表 4s）。
-        Timeout = TimeSpan.FromSeconds(10),
+        // 总超时只是兜底；单次请求的真实超时由各自的 linked CTS 控制（搜索 9s / 取表 4s）。
+        Timeout = TimeSpan.FromSeconds(12),
         MaxResponseContentBufferSize = MaxPeerResponseBytes
     };
 

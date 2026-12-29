@@ -620,4 +620,74 @@ public sealed class V139BidirectionalSharingHealthTests : IDisposable
             FirewallDiagnosticService.DiagnoseOverrideForTest = prevDiagOverride;
         }
     }
+
+    [Fact]
+    public void LatencyBook_LargeLibrary_KeepsHighFloorAfterWarmHit_And_FastSkipsWhenDead()
+    {
+        var book = new LatencyBook();
+        const string largeUrl = "http://10.91.1.197:8768/";
+        const string normalUrl = "http://10.91.1.50:8766/";
+        const string deadLargeUrl = "http://10.91.1.199:8768/";
+
+        // 超大库（≥1万篇）：首次预算即 6000ms；热缓存 250ms 命中后仍保底 6000ms（避免下次冷查被 2s 掐断）
+        Assert.Equal(TimeSpan.FromMilliseconds(6000), book.GetTimeoutFor(largeUrl, docCount: 28047));
+        book.Record(largeUrl, 250, ok: true);
+        Assert.Equal(TimeSpan.FromMilliseconds(6000), book.GetTimeoutFor(largeUrl, docCount: 28047));
+        // 超大库超时 1 次即给满 7500ms
+        book.Record(largeUrl, 6000, ok: false, connectFailed: false);
+        Assert.Equal(TimeSpan.FromMilliseconds(LatencyBook.MaxMs), book.GetTimeoutFor(largeUrl, docCount: 28047));
+
+        // 普通库（<1万篇）：维持 2500ms 首次、2000ms 健康下限
+        Assert.Equal(TimeSpan.FromMilliseconds(2500), book.GetTimeoutFor(normalUrl, docCount: 500));
+        book.Record(normalUrl, 250, ok: true);
+        Assert.Equal(TimeSpan.FromMilliseconds(2000), book.GetTimeoutFor(normalUrl, docCount: 500));
+
+        // 离线超大库（连接层失败 ≥2）：依然快速降到 MinMs=600ms，不拖慢联合检索
+        for (int i = 0; i < 4; i++)
+            book.Record(deadLargeUrl, 5, ok: false, connectFailed: true);
+        Assert.Equal(TimeSpan.FromMilliseconds(LatencyBook.MinMs), book.GetTimeoutFor(deadLargeUrl, docCount: 28047));
+    }
+
+    [Fact]
+    public void LibraryIndex_ShortTermTwoPhase_And_FtsOptimization_PreserveExactSemantics()
+    {
+        var dir = Path.Combine(_root, "idx-opt");
+        var profile = new LibraryProfile
+        {
+            Id = "opt-lib",
+            Name = "测试库",
+            Mode = LibraryMode.SourceFolders,
+            DataDir = dir,
+            SourceFolders = [dir],
+            Enabled = true,
+            Scope = ShareScope.Department
+        };
+        using var idx = new LibraryIndex(profile);
+        idx.UpsertDocument("a/title_hit.md", "流域防洪规划报告", "md", Path.Combine(dir, "a.md"), 100, 1, "基本概况说明");
+        idx.UpsertDocument("b/body_only.md", "水资源综合评估", "md", Path.Combine(dir, "b.md"), 100, 1, "本节分析流域防洪标准与水库调度方案。");
+        idx.UpsertDocument("c/excluded.md", "防洪草稿", "md", Path.Combine(dir, "c.md"), 100, 1, "草稿版本防洪内容");
+        idx.UpsertDocument("d/ascii_case.md", "图纸说明", "md", Path.Combine(dir, "d.md"), 100, 1, "提供 AutoCAD 标准图框");
+
+        // 1) 纯中文 2 字短词（无 ASCII，跳过 lower()，两阶段标题+正文混合命中 + 排除词生效）
+        var r1 = idx.Search("防洪 -草稿", limit: 10);
+        Assert.Equal(2, r1.Results.Count);
+        Assert.Equal("a/title_hit.md", r1.Results[0].Path);
+        Assert.Contains(r1.Results, h => h.Path == "b/body_only.md");
+        Assert.DoesNotContain(r1.Results, h => h.Path == "c/excluded.md");
+
+        // 2) 含 ASCII 短词：保持大小写不敏感
+        var r2 = idx.Search("cad", limit: 10);
+        Assert.Single(r2.Results);
+        Assert.Equal("d/ascii_case.md", r2.Results[0].Path);
+
+        // 3) 长词 + 短词混合：FTS5 命中长词 + SQL 过滤短词
+        var r3 = idx.Search("防洪标准 水库", limit: 10);
+        Assert.Single(r3.Results);
+        Assert.Equal("b/body_only.md", r3.Results[0].Path);
+
+        // 4) 仅标题模式不命中纯正文文档
+        var r4 = idx.Search("防洪", limit: 10, field: LibraryIndex.SearchFieldTitle);
+        Assert.DoesNotContain(r4.Results, h => h.Path == "b/body_only.md");
+        Assert.Contains(r4.Results, h => h.Path == "a/title_hit.md");
+    }
 }

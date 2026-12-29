@@ -145,3 +145,19 @@
    - 旧版客户端（`< 1.3.9`）异常 → 移出他人检索目标，但旧版自身 `crossLibraryPaused = false`（灰度兼容）。
 5. **纯 Skill 与本机回环 Skill**：两种通道在 `blocked` 下均返回明确中文告警，本机 `--scope self` 仍正常可用。
 6. **审计防刷屏**：`/api/health?probe=1` 返回 `200` 且不新增普通访问审计记录。
+
+---
+
+## 七、同步合入：超大库冷查询防超时与检索优化（2026-12-29 现网排查）
+
+现网排查发现某万篇级共享库（2.8 万篇，网络与防火墙均正常，`/api/health` 38ms）在冷查 2 字中文词时因全表扫描 `documents.content` 耗时约 5.4s，而被客户端 `LatencyBook`（热缓存命中后压回 2s 下限，上限 4s、总预算 6s）反复掐断。v1.3.9 同步合入两层修复：
+
+1. **客户端与中心超时预算分级**：
+   - `LatencyBook` 新增 `LargeLibraryDocThreshold = 10_000` 与 `LargeLibraryFloorMs = 6000`：文档量 ≥ 1 万篇的共享库首次及健康下限均保持 `6000 ms`，热缓存命中不再将其压回 2s；离线/连接拒绝仍保留 `MinMs = 600 ms` 快速跳过。
+   - 单库上限 `LatencyBook.MaxMs` 放宽至 `7500 ms`（3 次超时退避因子 `1.5` 可触达上限），联合检索与中心 Skill 代理总预算同步放宽至 `9 s`，传输层 `HttpClient` 超时放宽至 `12 s`。
+   - 用户点击「仅补查超时库」（`isRetry == true`）时直接给满单库上限 `7500 ms`。
+2. **库端 SQLite / 查询低风险优化（语义 100% 不变）**：
+   - `OpenPrimaryConnection` 启用 `PRAGMA cache_size=-32768; PRAGMA temp_store=MEMORY;`（纯进程内堆内存，不引入 Windows `mmap` 文件句柄占用风险）。
+   - 不含 ASCII 字母的纯中文/数字检索词跳过 `lower(col)`，直接使用 `instr(col, param) > 0`，避免对整篇正文拷贝转小写。
+   - FTS5 `matchAnd` 主查询仅对 `<3` 字短词与排除词追加 SQL `WHERE`，避免对所有 FTS 候选重复扫描 `documents.content`。
+   - 1~2 字短词全文 AND 检索改为两阶段「标题优先」扫描：先筛标题命中 `$t0` 的行（跳过未命中标题行的 `content` 溢出页读取），攒满 `scanCap` 即直接返回，不足时再补查正文/路径命中行，与原排序结果严格等价。

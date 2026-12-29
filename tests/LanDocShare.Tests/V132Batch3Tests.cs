@@ -187,9 +187,11 @@ public sealed class V132Batch3Tests : IDisposable
     public void LatencyBook_UsesNewWiderBudget()
     {
         Assert.Equal(2500, LatencyBook.InitialMs);
-        Assert.Equal(4000, LatencyBook.MaxMs);
+        Assert.Equal(7500, LatencyBook.MaxMs);
         Assert.Equal(600, LatencyBook.MinMs);
         Assert.Equal(2000, LatencyBook.HealthyFloorMs);
+        Assert.Equal(10_000, LatencyBook.LargeLibraryDocThreshold);
+        Assert.Equal(6000, LatencyBook.LargeLibraryFloorMs);
 
         var book = new LatencyBook();
         const string url = "http://10.0.0.9:8766/";
@@ -203,9 +205,13 @@ public sealed class V132Batch3Tests : IDisposable
         book.Record(url, 1500, ok: true);
         Assert.Equal(TimeSpan.FromMilliseconds(2000), book.GetTimeoutFor(url));
 
-        // 再测到 4000 ms → EWMA 1662 → ×3 = 4986 → 封顶 4000
+        // 再测到 4000 ms → EWMA 1662 → ×3 = 4986（未触达 7500 上限）
         book.Record(url, 4000, ok: true);
-        Assert.Equal(TimeSpan.FromMilliseconds(4000), book.GetTimeoutFor(url));
+        Assert.Equal(TimeSpan.FromMilliseconds(1662 * 3.0), book.GetTimeoutFor(url));
+
+        // 连续极慢 → 封顶 7500
+        book.Record(url, 10000, ok: true);
+        Assert.Equal(TimeSpan.FromMilliseconds(7500), book.GetTimeoutFor(url));
 
         // 连不上：压到 600 ms 下限
         const string dead = "http://10.0.0.10:8766/";
@@ -213,7 +219,7 @@ public sealed class V132Batch3Tests : IDisposable
         Assert.Equal(TimeSpan.FromMilliseconds(600), book.GetTimeoutFor(dead));
 
         // 总预算必须大于单库上限（否则慢库全被记成「总预算用完」）
-        Assert.Equal(TimeSpan.FromSeconds(6), DiscoveryAndFederationService.OverallSearchBudget);
+        Assert.Equal(TimeSpan.FromSeconds(9), DiscoveryAndFederationService.OverallSearchBudget);
         Assert.True(DiscoveryAndFederationService.OverallSearchBudget > TimeSpan.FromMilliseconds(LatencyBook.MaxMs));
     }
 

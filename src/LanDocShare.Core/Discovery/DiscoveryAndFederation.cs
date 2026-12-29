@@ -126,42 +126,53 @@ public sealed class LatencyBook
     /// 冷启动首查要 1.8~2.3 s（含 FTS 首建缓存），2.0 s 卡在边缘，用户侧表现为「有时报未响应」。
     /// </summary>
     public const double InitialMs = 2500;
-    /// <summary>预算上限（整体预算见 OverallSearchBudget）。</summary>
-    public const double MaxMs = 4000;
+    /// <summary>预算上限（整体预算见 OverallSearchBudget）。v1.3.9 上调到 7500 ms 以容忍 2~3 万篇超大库冷查。</summary>
+    public const double MaxMs = 7500;
     /// <summary>「连都连不上」的库（进程没起/端口不通）的最小预算：快速跳过，不拖慢整次检索。</summary>
     public const double MinMs = 600;
     /// <summary>健康库（有历史成功记录）的下限：实测值的 3 倍，但不低于 2000 ms。</summary>
     public const double HealthyFloorMs = 2000;
+    /// <summary>v1.3.9：超大库阈值（≥1 万篇文档）。冷查 1~2 字短词或大表扫描可达 4~6 s，不能被热缓存的 200 ms 拉回 2 s 下限。</summary>
+    public const int LargeLibraryDocThreshold = 10_000;
+    /// <summary>v1.3.9：超大库（≥1 万篇文档）的首次预算与健康下限。</summary>
+    public const double LargeLibraryFloorMs = 6000;
     private const double ResetAfterSeconds = 120;
 
     /// <summary>
     /// 1.2.27 起「超时」和「连不上」分开对待（现网踩到的坑：一个稳定要 0.9 s 的库一次超时后预算被减半到 0.6 s，
     /// 之后 10 分钟内永远来不及应答，联合检索里一直显示未响应）：
     /// 超时 = 对方活着只是慢 → 下次给更多时间（逐步放宽到上限）；连不上 = 对方多半没起 → 缩小预算快速跳过。
+    /// v1.3.9 新增 <paramref name="docCount"/>：超大库（≥1 万篇）即使刚命中过热缓存（200 ms），
+    /// 预算下限也保持在 <see cref="LargeLibraryFloorMs"/>，避免换一个冷查询词立刻在 2 s 被掐断；
+    /// 若该大库确实「连不上」（ConnectFails ≥ 2），依然按 <see cref="MinMs"/> 快速跳过。
     /// </summary>
-    public TimeSpan GetTimeoutFor(string url)
+    public TimeSpan GetTimeoutFor(string url, int docCount = 0)
     {
+        bool isLarge = docCount >= LargeLibraryDocThreshold;
+        double initial = isLarge ? LargeLibraryFloorMs : InitialMs;
+        double floor = isLarge ? LargeLibraryFloorMs : HealthyFloorMs;
+
         if (!_stats.TryGetValue(url, out var entry))
-            return TimeSpan.FromMilliseconds(InitialMs);
+            return TimeSpan.FromMilliseconds(initial);
 
         if (entry.EwmaMs > 0 && entry.LastFailUnix == 0)
-            return TimeSpan.FromMilliseconds(Math.Clamp(entry.EwmaMs * 3.0, HealthyFloorMs, MaxMs));
+            return TimeSpan.FromMilliseconds(Math.Clamp(entry.EwmaMs * 3.0, floor, MaxMs));
 
         if (entry.LastFailUnix > 0)
         {
             if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() - entry.LastFailUnix >= ResetAfterSeconds)
                 return entry.EwmaMs > 0
-                    ? TimeSpan.FromMilliseconds(Math.Clamp(entry.EwmaMs * 3.0, HealthyFloorMs, MaxMs))
-                    : TimeSpan.FromMilliseconds(InitialMs);
+                    ? TimeSpan.FromMilliseconds(Math.Clamp(entry.EwmaMs * 3.0, floor, MaxMs))
+                    : TimeSpan.FromMilliseconds(initial);
             if (entry.ConnectFails >= 2)
                 return TimeSpan.FromMilliseconds(Math.Max(MinMs, InitialMs / Math.Pow(2, entry.ConnectFails)));
             if (entry.ConnectFails == 1)
-                return TimeSpan.FromMilliseconds(Math.Clamp(entry.EwmaMs * 3, InitialMs, MaxMs));
+                return TimeSpan.FromMilliseconds(Math.Clamp(entry.EwmaMs * 3, initial, MaxMs));
             if (entry.Timeouts > 0)
-                return TimeSpan.FromMilliseconds(Math.Min(MaxMs, Math.Max(InitialMs, entry.EwmaMs * 3) * Math.Pow(1.25, entry.Timeouts)));
+                return TimeSpan.FromMilliseconds(Math.Min(MaxMs, Math.Max(initial, entry.EwmaMs * 3) * Math.Pow(1.5, entry.Timeouts)));
         }
 
-        return TimeSpan.FromMilliseconds(InitialMs);
+        return TimeSpan.FromMilliseconds(initial);
     }
 
     /// <param name="connectFailed">true = 连接层失败（拒绝/无法路由/DNS）；false 且 ok=false = 连上了但在预算内没回（超时）。</param>
@@ -379,8 +390,8 @@ public sealed class DiscoveryAndFederationService : IDisposable
         {
             if (_peerHttp is null)
             {
-                // v1.3.2 #11：单库预算上限 4 s → 传输层要留足余量，否则超时分类会混上一层“非我方预算造成的取消”。
-                _peerHttp = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(8),
+                // v1.3.9：单库预算上限 7.5 s、总预算 9 s → 传输层留 12 s 余量，避免混入非本库预算造成的取消。
+                _peerHttp = NetworkUtils.CreateIntranetHttpClient(TimeSpan.FromSeconds(12),
                     maxConnectionsPerServer: 32, allowAutoRedirect: false);
                 // 只能在「尚未发起任何请求」时设置：HttpClient 一旦发过请求，
                 // 再改 MaxResponseContentBufferSize 会抛 InvalidOperationException。
@@ -1493,7 +1504,10 @@ public sealed class DiscoveryAndFederationService : IDisposable
                 var pathAndQuery = $"/api/search?q={Uri.EscapeDataString(query)}&limit={perLibLimit}&name={Uri.EscapeDataString(cfg.OwnerName ?? "")}&ext={Uri.EscapeDataString(extFilter ?? "")}{strictParam}{fieldParam}" +
                                    (libSelectorParam.Length == 0 ? "" : $"&lib={Uri.EscapeDataString(libSelectorParam)}");
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                var timeLimit = _latency.GetTimeoutFor(lib.Url);
+                // v1.3.9：按文档量区分超大库下限；用户显式「仅补查超时库」时直接给满单库上限，避免二次超时。
+                var timeLimit = isRetry
+                    ? TimeSpan.FromMilliseconds(LatencyBook.MaxMs)
+                    : _latency.GetTimeoutFor(lib.Url, lib.DocCount);
                 timeoutCts.CancelAfter(timeLimit);
 
                 try
@@ -1806,11 +1820,11 @@ public sealed class DiscoveryAndFederationService : IDisposable
     }
 
     /// <summary>
-    /// v1.3.2 #11：单库预算上限 4 s（见 LatencyBook.MaxMs），整体预算 6 s——两者必须配套，
-    /// 否则总预算先到点时所有慢库都会被记成「总预算用完」，用户看到的仍是一片未响应。
-    /// 对端 HttpClient 超时 8 s 再给一层余量（见 GetPeerHttp）。
+    /// v1.3.9：单库预算上限 7.5 s（见 LatencyBook.MaxMs），整体预算 9 s——两者必须配套，
+    /// 否则总预算先到点时超大库冷查询会被记成「总预算用完」，用户看到的仍是一片未响应。
+    /// 对端 HttpClient 超时 12 s 再给一层余量（见 GetPeerHttp）。
     /// </summary>
-    public static readonly TimeSpan OverallSearchBudget = TimeSpan.FromSeconds(6);
+    public static readonly TimeSpan OverallSearchBudget = TimeSpan.FromSeconds(9);
 
     private static double NormalizeScore(double score, double bestScore) => Math.Round(score < 0 ? Math.Clamp(score / bestScore, 0.05, 1.0) : 0.5, 4);
 
